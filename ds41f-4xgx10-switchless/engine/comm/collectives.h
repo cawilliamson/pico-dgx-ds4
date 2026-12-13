@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "comm/grid_blocks.h"
 #include "comm/ring.h"
 
 namespace comm {
@@ -64,6 +65,13 @@ struct AgSeg {
 };
 constexpr int kMaxAgSegs = 6;
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16);
+// comm::grid_blocks (grid_blocks.h): the blocks of a grid-barrier collective on a given number of SMs
+// The same collective (the same posts, the same bytes) for gathers that run beside other streams' kernels on the same SMs: its
+// blocks ask for the largest shared-memory split (an SM runs blocks of one split at a time, and a waiting block under a small
+// split keeps a kernel that needs a large one, such as a GEMM, off its SM), and they wait for the contributions with relaxed
+// loads and __nanosleep(sleep_ns) between polls, then one acquire fence, instead of wait_all's acquire load every turn (measured
+// to make no difference: the split is what matters). Every other collective is unchanged.
+void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t sleep_ns);
 
 // All-to-all by rows: quarter k of each segment (rows [k rows, (k + 1) rows) of in, row stride ld_in
 // bytes) goes to rank k, and rank k's quarter for this rank lands at out + (k rows + r) ld_out. Rows are
@@ -87,6 +95,12 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
 // posting piece i + 1 and before reading piece i, at i = piece (negative: npieces - 4, where the short last
 // piece reuses i's send buffer). ns 0: off. Waits for st.
 void test_stall(uint32_t ns, int block, int piece, cudaStream_t st);
+// Test only: every multi-buffer all-gather that follows records, in rec ([cap][6], launch order), block 0's globaltimer at its
+// first instruction, after its first post, when its first collective's contributions have arrived and after its last copy-out,
+// and its chunk count; count[0] counts them. rec null: off. test_stamp queues a one-thread kernel that records the time the
+// stream reached it in stamps ([cap]; count[1]). Waits for st.
+void test_probe(unsigned long long* rec, unsigned long long* stamps, unsigned int* count, unsigned int cap, cudaStream_t st);
+void test_stamp(cudaStream_t st);
 #endif
 
 // Per row, the best (value, index) of the four ranks: larger value wins, ties go to the lower index.
@@ -103,9 +117,18 @@ void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, 
 void argmax_rows_row(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, const void* table, int base,
                      int table_rows, int row_u4, int vocab, void* rows_out, cudaStream_t st);
 
+// Loads every kernel of the collectives now (cudaFuncGetAttributes on each). CUDA loads a kernel at its first launch by
+// default (lazy loading), and a load may serialize kernel execution (CUDA Programming Guide, "Lazy Loading"): a caller whose
+// collectives run beside other streams' kernels loads them before its first such run. Returns the kernels loaded; ms (when
+// set) gets the call's host time. Each call after the first only asks for the attributes again.
+int load_kernels(double* ms = nullptr);
+
 // Launch shape the collectives use (one 16-byte chunk per thread where possible). All blocks of a
 // kernel that waits must be resident at once, hence at most 48 blocks.
-int grid_for(size_t bytes);
+int grid_for(size_t bytes);                  // tests: the blocks for `bytes`, no cap
+int grid_for(size_t bytes, cudaStream_t st);  // a main collective's: through launch_blocks
+// A main collective's blocks at its launch on `st`: at most the one ceiling (grid_blocks.h), captured into a graph or not
+int launch_blocks(int blocks, cudaStream_t st);
 int block_for(size_t bytes);
 
 }  // namespace comm

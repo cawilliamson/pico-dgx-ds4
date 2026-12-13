@@ -1,10 +1,5 @@
-# Priority flow control for RoCE on a DGX Spark's ConnectX-7 fabric rails (../NETWORK.md, "Each Spark"): DSCP 0 and DSCP
-# 26 (AF31) to priority 3, PFC on priority 3, on both PCIe functions of the one 200G port. The card switches to DSCP
-# trust when the first DSCP entry is added. It matches the switch: traffic class 3 with PFC, DSCP 0 and 26 mapped into
-# it. These settings do not survive a reboot or a driver reload on their own; this unit puts them back at every boot.
-# Setting PFC can restart the port's link once (a few seconds), and both rails are functions of that one port: a
-# command that lands while it settles fails ("Attribute write: Protocol error"), so each is tried up to 15 times, a
-# second apart; one that keeps failing fails the unit.
+# PFC for RoCE on both CX-7 rails: DSCP 0 and 26 to priority 3, PFC on priority 3 (matches the switch).
+# Not persistent across reboot or driver reload, so applied at boot. Each command retries: setting PFC may bounce the link.
 [Unit]
 Description=RoCE priority flow control (DSCP 0/26 -> priority 3, PFC on priority 3) on the CX-7 fabric rails
 After=network-online.target sys-subsystem-net-devices-enp1s0f0np0.device sys-subsystem-net-devices-enP2p1s0f0np0.device

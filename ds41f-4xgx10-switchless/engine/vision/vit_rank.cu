@@ -29,9 +29,18 @@ void write_span_rows(const DevWeights& w, void* work, const Grid& g, int first, 
   span_rows(blocks_view(ptr<bf16>(work, L.g2), g.merged(), AQ), w.start, w.newline, w.end, g.lh, g.lw, first, count, dst, st);
 }
 
-int RankRun::gather_count(int b0, int b1, int nblocks) {
+void write_span_rows_quarter(const DevWeights& w, void* work, const Grid& g, int rank, int first, int count, bf16* dst,
+                             cudaStream_t st) {
+  if (rank < 0 || rank >= kRanks) die("write_span_rows_quarter: rank %d", rank);
+  const Split L(g.patches(), g.merged());
+  // this rank's own block of the aligner's output: [m][1280], span columns [1280 rank, 1280 rank + 1280)
+  span_rows_cols(rows_view(ptr<bf16>(work, L.g2) + (size_t)rank * g.merged() * AQ, AQ), w.start, w.newline, w.end, g.lh, g.lw,
+                 first, count, rank * AQ, AQ, dst, st);
+}
+
+int RankRun::gather_count(int b0, int b1, int nblocks, bool quarter_span) {
   if (b1 < 0) b1 = nblocks;
-  return (b0 == 0 ? 1 : 0) + 4 * (b1 - b0) + (b1 == nblocks ? 2 : 0);
+  return (b0 == 0 ? 1 : 0) + 4 * (b1 - b0) + (b1 == nblocks ? (quarter_span ? 1 : 2) : 0);
 }
 
 RankRun::RankRun(const RankRunConfig& c) : c_(c) {
@@ -42,7 +51,7 @@ RankRun::RankRun(const RankRunConfig& c) : c_(c) {
   nblocks_ = (int)c.w->blocks.size();
   b1_ = c_.b1 < 0 ? nblocks_ : c_.b1;
   if (c_.b0 < 0 || c_.b0 >= b1_ || b1_ > nblocks_) die("RankRun: blocks [%d, %d) of %d", c_.b0, b1_, nblocks_);
-  if (c_.b0 == 0 && c_.rank == 0 && !c_.pixels) die("RankRun: rank 0 needs the image's pixels to begin at block 0");
+  if (c_.b0 == 0 && c_.rank == 0 && !c_.pixels && !c_.pixels_staged) die("RankRun: rank 0 needs the image's pixels to begin at block 0");
   bi_ = c_.b0;
   stage_ = c_.b0 == 0 ? kPix : kO;
   embed_pending_ = c_.b0 == 0;
@@ -82,7 +91,7 @@ bool RankRun::step(GatherPoint* g) {
     case kPix: {
       // every rank zeroes its own block; rank 0 writes the padded image into block 0; the gather brings block 0 to all
       const size_t pb = pixel_block_bytes(n);
-      if (!(i == 0 && c_.pixels == PIX)) {  // else the caller wrote block 0 (RankRunConfig::pixels)
+      if (!(i == 0 && (c_.pixels_staged || c_.pixels == PIX))) {  // else the caller wrote block 0 (RankRunConfig::pixels)
         CUDA_CHECK(cudaMemsetAsync(PIX + (size_t)i * pb, 0, pb, st));
         if (i == 0) CUDA_CHECK(cudaMemcpyAsync(PIX, c_.pixels, (size_t)n * kPatchK, cudaMemcpyDeviceToDevice, st));
       }
@@ -140,7 +149,15 @@ bool RankRun::step(GatherPoint* g) {
       return issue(G1, (size_t)m * AQ, "g");
     }
     case kG2: {
+      if (c_.g1_sum) digest_to(blocks_view(G1, m, AQ), m, kLm, ptr<uint64_t>(work, L.dig), c_.g1_sum, st);  // G1 landed
       gemm(blocks_view(G1, m, AQ), w.a2w, w.a2b, rows_out(G2 + i * (size_t)m * AQ, AQ), m, AQ, kLm, st);
+      if (c_.quarter_span) {  // no gather: this rank's quarter of every span row, from its own block
+        if (c_.span)
+          span_rows_cols(rows_view(G2 + i * (size_t)m * AQ, AQ), w.start, w.newline, w.end, gr.lh, gr.lw, 0, gr.rows(), i * AQ,
+                         AQ, c_.span, st);
+        stage_ = kEnd;
+        return false;
+      }
       stage_ = kTail;
       return issue(G2, (size_t)m * AQ, "aligner");
     }
@@ -171,7 +188,7 @@ void run_lockstep(const DevWeights* w, const Image& img, void* const works[kRank
     c.w = &w[r], c.rank = r, c.grid = img.grid, c.work = works[r];
     c.pixels = r == 0 ? img.pixels : nullptr;
     c.span = spans ? spans[r] : nullptr;
-    c.wrong = wrong, c.st = st, c.b0 = opts.b0, c.b1 = opts.b1;
+    c.wrong = wrong, c.st = st, c.b0 = opts.b0, c.b1 = opts.b1, c.quarter_span = opts.quarter_span;
     c.trace = r == 0 ? opts.trace : nullptr;
     runs.emplace_back(c);
   }

@@ -32,12 +32,12 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 | Holder | What it holds | Gives way |
 |---|---|---|
 | a running request's conversation | its list of chunks and its reservation | never; its chunks move to other numbers when a tenant's change needs their place |
-| a running request's image rows | chunks, inside its reservation (204 rows a chunk) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
+| a running request's image rows | chunks, inside its reservation (each rank's quarters of 819 rows a chunk number) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
 | a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first |
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |
 | the Engram row cache | groups lent out | by groups, down to its floor, last |
-| the image encoder's work area | two groups lent out | never while the engine runs |
+| the image encoder's work area | three groups lent out (472 MiB used) | with `--leases`, 30 s after the last image request; never while a request may encode |
 
 A running request is in flight and not paused between turns. Everything else in the store is cache, and it gives way in one
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
@@ -56,17 +56,21 @@ demand): G groups of 178 MiB`).
 |---|---|---|---|
 | 0, windows | device | on demand | a request's factor: the 2M and 4M windows' graphs and score buffers, opened when first needed |
 | 1, Engram cache | host | cache | `--engram-cache-mib`, between `--engram-cache-min-mib` and `--engram-cache-max-mib`; live from the dashboard |
-| 3, work area | device | required | the image encoder's buffers, two groups, taken once at start |
-| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB a Spark), taken once after start |
+| 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses are kept 30 s |
+| 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken at the first image request and given back 30 s after the last |
+| 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB a Spark), taken at the start and kept |
 
-The prefill rows tenant is the first to give way. It is asked for only when the store's top 23 groups (the groups at the end of the store, which a take would have to empty) hold nothing in use and the
-free groups are at least the set's 23 plus `--prefill-loan-high-groups` (8), so 8 stay free after the take; it never evicts a
-conversation. When the free groups fall under `--prefill-loan-low-groups` (2) it goes back at the first moment no prompt is processed on
-it, before any cached conversation is evicted, and is asked for again only at the set plus the high mark. A failed allocation on
+The prefill rows tenant is taken at the start and kept, and it is the last to give way. It goes back only for a consumer that would
+otherwise wait or fail, after the free chunks, the cache that is on the SSD, the idle lines, the cache at rest that had to be copied
+first (all of it: the copy is repeated while the consumer is short), the windows no request needs and the Engram cache down to its
+floor (by default its floor is its size, so it gives nothing); it never goes back for a bookmark's room. After that it is not asked for again before a cool-off (60 s, doubled each time it is sent back again soon,
+up to 15 min), and then only when no request is in flight and the store has the set's chunks plus what a take must leave: the
+larger of the store's high mark (the larger of 256 MiB and 1/16 of the store) and the largest ask any consumer made in the last ten
+minutes. A failed allocation on
 any Spark is undone on every Spark and not retried for 300 s. The set's rules are in the README's
-[Long prompts processed 16,384 rows at a time](../README.md#long-prompts-processed-16384-rows-at-a-time).
+[Long prompts](../README.md#long-prompts).
 
-Tenant ids 2 and 5 to 7 are unused; 8 to 15 are reserved for models.
+Tenant ids 5 to 7 are unused; 8 to 15 are reserved for models.
 
 A hand-over is a collective every rank joins; it runs at a run boundary, between decode runs.
 A take that cannot be satisfied does one of three things: `no room` (the store could not still hold one conversation of
@@ -97,7 +101,7 @@ dropped), a **governor** (the process sheds load when its reading passes the cap
 | glibc heap | 1 GiB | | estimate: the engine caps glibc's arenas at 2 and trims after each checkpoint, which keeps the heap small but is not a byte limit |
 | Engram cache still to grow | its size less what it holds | `--engram-cache-mib` | hard cap: the cache never holds more than its size; what it has still to grow is counted in the offer |
 | front-end process (rank 0) | 840 MiB (the default); 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
-| image process outside the engine (rank 0) | 512 MiB (media worker) or 1,260 MiB (encoder container) | `--media-mib`, `--encoder-mib` | hard cap: its container's memory limit |
+| image process outside the engine (every rank with the media worker, rank 0 with the container) | the media worker: its idle line, 128 MiB; the encoder container: 1,260 MiB | `--media-idle-mib`; `--encoder-mib` | hard cap: its container's memory limit. The worker's share of each image request is lent with that request's lease from tenant 2 and its limit raised to match, then given back ([media.md](media.md#the-memory-lend)) |
 | front-end output queue (rank 0) | 64 MiB a connection | | refusal: the connection is dropped past it |
 | request frames (rank 0) | twice `--frame-stage-mib` (400) | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |
 | server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: idle conversations' ids go to files past it: at every request's end (a file for the request's conversation and one for its base, then up to 8 files or 4 MiB more), and while idle the rest |
@@ -158,7 +162,8 @@ keep G free.
 | `--pool-pick smaller\|larger` | smaller | which one decides when both are given |
 | `--pool-slack-gib G` | 0.75 | the kernel-drift line |
 | `--front-mib N` | no default: 0 refuses a `--pool-free-gib` start | the front-end process's cap (give `dsfront serve` the same `--front-mib`; `dsfront serve --front-mib 0` is not watched) |
-| `--media-mib N` / `--encoder-mib N` | 512 / 1,260 | the image process's cap |
+| `--media-idle-mib N` | 128 | with `--leases` and `--memlimit-socket` (the helper): the media worker's line outside the store, its idle line (its share of an image request is lent with the request's lease) |
+| `--media-mib N` / `--encoder-mib N` | 2,048 / 1,260 | the image process's line outside the store: the encoder container's; the media worker's only when nothing lends it memory (with `--leases` and the helper, served, its line is `--media-idle-mib`, 128, and the rest is lent with each lease) |
 | `--frame-stage-mib N` | 400 | the largest request frame |
 | `--ids-host-mib N` | 1,024 | token ids kept in memory before idle conversations' ids go to files |
 | `--grow-ahead N` | 131,072 | the response horizon a request reserves |

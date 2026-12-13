@@ -116,16 +116,49 @@ int main() {
         "red: requests decoding, the rotation or a prompt queued or being read: no command between a prompt's chunks");
   check(!idle_ok(false, false, false, true, false, false) && !idle_ok(false, false, false, false, true, false) && !idle_ok(false, false, false, false, false, true),
         "red: an admitted request, a waiting one or a submit arriving: nothing at an admission");
-  // ride_due: tiered at or above the high mark never; under it every 250 ms; max whenever work is pending; a pause or a flip waiting: not due
-  check(!ride_due(kTiered, 500, m, true, 10, 0, false, false), "red: tiered with the ready blocks at the high mark: no ride");
-  check(!ride_due(kTiered, 800, m, true, 10, 0, false, false), "tiered above the high mark: no ride");
-  check(ride_due(kTiered, 499, m, true, 10, 0, false, false), "red: tiered under the high mark, 10 s since the last: a ride");
-  check(!ride_due(kTiered, 499, m, true, 0.2, 0, false, false) && ride_due(kTiered, 499, m, true, 0.25, 0, false, false), "tiered under the high mark: every 250 ms, not before");
-  check(ride_due(kMax, 8000, m, true, 10, 0, false, false), "red: max rides whenever work is pending, whatever the ready blocks");
-  check(!ride_due(kMax, 8000, m, false, 10, 0, false, false), "max with no work pending: no ride");
-  check(!ride_due(kMax, 8000, m, true, 10, 0, true, false) && !ride_due(kMax, 8000, m, true, 10, 0, false, true), "a pause being asked, or a flip no step read yet: not due");
-  check(ride_due(kOff, 100, m, true, 10, 0, false, false) && !ride_due(kOff, 800, m, true, 10, 0, false, false),
-        "off images by tiered's gate (the same disk tier): under the high mark a ride, at it none");
+  // ride_due: a decoding run carries nothing for the store, in any mode, however short the pool and whoever waits (red with -DPICO_RIDES:
+  // the gate of before rides under the high mark, in max, and for a waiter)
+  {
+    bool any = false;
+    for (const Mode md : {kOff, kTiered, kMax})
+      for (const int64_t ready : {0ll, 100ll, 249ll, 499ll, 500ll, 8000ll})
+        for (const bool waiter : {false, true}) any = any || ride_due(md, ready, m, true, 10, 0, false, false, kRideMs, waiter);
+    check(!any, "red: no ride is due inside a decoding run: any mode, any ready count, a waiter or none");
+    check(!ride_due(kTiered, 499, m, true, 10, 0, false, false), "red: tiered under the high mark: no ride (it rode every 250 ms)");
+    check(!ride_due(kMax, 8000, m, true, 10, 0, false, false), "red: max with work pending: no ride");
+    check(!ride_due(kTiered, 800, m, true, 10, 0, false, false, kRideMs, true), "red: a request waiting: no ride (its admission makes its room)");
+  }
+  // the copy at a request's end: the budget, and what the conversation did not need of it
+  check(kRestUnits == 32 && rest_leftover(32, 8) == 24 && rest_leftover(32, 32) == 0 && rest_leftover(32, 40) == 0 && rest_leftover(32, 0) == 32,
+        "a request's end images at most 32 units; what its conversation did not need goes to another at rest");
+  {
+    // "always working": 8 conversations, a request ending every 0.3 s in turn and the next beginning at once, the pool not short, the engine never
+    // idle, 600 s. Each turn leaves 8 units without a copy (4 tail pieces, the new piece and bookmark, the end bookmark's 2); one conversation in
+    // 8 is new and long (250 units). After each end: the units of conversations at rest that still have no copy.
+    int dirty[8] = {}, worst = 0;
+    long copied = 0;
+    int turn = 0;
+    for (double t = 0; t < 600; t += 0.3, ++turn) {
+      const int k = turn % 8;
+      dirty[k] += turn < 8 && k == 7 ? 250 : 8;  // the conversation whose request ends now
+      // the rule of before (-DPICO_RIDES): rides only under the high mark (the pool is not short: none), idle passes only with nothing in flight (never)
+      const bool rides = ride_due(kTiered, 2000, m, true, t, 0, false, false);
+      int budget = rides ? kRidePieces : 0;
+#ifndef PICO_RIDES
+      budget = kRestUnits;
+#endif
+      const int own = std::min(budget, dirty[k]);
+      dirty[k] -= own, copied += own;
+      int left = rest_leftover(budget, own);
+      for (int j = 0; j < 8 && left > 0; ++j) {
+        const int o = std::min(left, dirty[j]);
+        dirty[j] -= o, left -= o, copied += o;
+      }
+      if (t > 60) for (int j = 0; j < 8; ++j) worst = std::max(worst, dirty[j]);
+    }
+    std::printf("     always working: %ld units copied in 600 s; the most left without a copy on one conversation after the first minute: %d\n", copied, worst);
+    check(worst == 0, "red: always working, never idle, the pool not short: every conversation at rest has its copy (before: none was ever written)");
+  }
   check(ride_pieces(300, m) == kRidePieces && ride_pieces(249, m) == kRideRaised, "four pieces a ride, 64 under the low mark");
   // the four ranks settle up to the smallest reading, and the budget is the smallest room
   {
@@ -145,11 +178,6 @@ int main() {
   check(!idle_ok(true, false, false, false, true, false, true) && !idle_ok(false, false, true, false, true, false, true) && !idle_ok(false, false, false, true, true, false, true) &&
             !idle_ok(false, false, false, false, true, true, true),
         "a waiter beside decoders, a reader, an admitted request or an arriving one is not idle");
-  check(ride_due(kTiered, 800, m, true, 10, 0, false, false, kRideMs, true), "red: tiered with the ready blocks above the high mark and a request waiting: a ride");
-  check(ride_due(kOff, 800, m, true, 10, 0, false, false, kRideMs, true) && ride_due(kMax, 800, m, true, 10, 0, false, false, kRideMs, true), "off and max likewise");
-  check(!ride_due(kTiered, 800, m, false, 10, 0, false, false, kRideMs, true) && !ride_due(kTiered, 800, m, true, 0.1, 0, false, false, kRideMs, true) &&
-            !ride_due(kTiered, 800, m, true, 10, 0, true, false, kRideMs, true),
-        "a waiter with no work pending, inside the pace, or with a pause being asked: not due");
   check(ride_pieces(900, m, kRidePieces, true) == kRideRaised && ride_pieces(900, m, kRidePieces, false) == kRidePieces, "red: a waiter raises a ride to 64 pieces");
   // a rotation that cannot move is the imager's reason, as a waiting request is
   check(rot_stalled(0, 4, false), "red: no flight taken, four put back for the pool, no prompt being read: the rotation is stalled");
@@ -173,13 +201,11 @@ int main() {
   check(!all_wait(false, false, false, false, false), "nothing waits: not all wait");
   check(all_wait(true, true, false, false, false), "the stall (a stalled rotation, no prompt queued): kept");
   check(pool_waiter(false, 0, true) && !pool_waiter(false, 0, false), "red: pool_waiter: a prompt that waits at its start is a waiter");
-  check(pool_waiter(false, 0, false, true) && !pool_waiter(false, 0, false, false), "red: pool_waiter: a tenant's grow that waits for room is a waiter (the imager rides past the high mark for it)");
-  {  // with a grow waiting, rides go on at the raised size past the high mark, in every mode
+  check(pool_waiter(false, 0, false, true) && !pool_waiter(false, 0, false, false), "red: pool_waiter: a tenant's grow that waits for room is a waiter");
+  {  // a grow that waits for room is a waiter for the idle imager (idle_ok's waiter_images_only), never a reason to ride a decoding run
     const Marks m{480, 120};
-    check(ride_due(kTiered, m.high + 100, m, true, 10, 0, false, false, kRideMs, pool_waiter(false, 0, false, true)) &&
-              !ride_due(kTiered, m.high + 100, m, true, 10, 0, false, false, kRideMs, pool_waiter(false, 0, false, false)),
-          "red: a grow that waits for room makes the imager ride past the high mark; with none waiting it does not");
-    check(ride_pieces(m.high + 100, m, 4, pool_waiter(false, 0, false, true)) == kRideRaised, "red: and a ride then queues the raised 64 pieces");
+    check(!ride_due(kTiered, m.high + 100, m, true, 10, 0, false, false, kRideMs, pool_waiter(false, 0, false, true)),
+          "red: a grow that waits for room does not make a decoding run carry the imager");
   }
   // the pause rule, one pure function
   {
@@ -210,8 +236,8 @@ int main() {
     PauseIn one;
     one.wait = true, one.can_begin = true;
     check(pause_for_others(one), "red (control: false as built): one decoder, a request that can begin: ended");
-    check(run_window(true, false, 335, 1000) == 0 && run_window(true, true, 335, 1000) == 335 && run_window(false, false, 0, 1000) == 1000, "red: run_window: 0 for a front that only waits, else today's");
-    {  // night 12-09 A6: run()'s pass queues a crossing's resume in pieces, then decodes req 2 alone in a run the loop started (no window)
+    check(run_window(true, false, 335, 1000) == 0 && run_window(true, true, 335, 1000) == 335 && run_window(false, false, 0, 1000) == 1000, "red: run_window: 0 for a front that only waits, else the window il_pass gave");
+    {  // run()'s pass queues a crossing's resume in pieces, then decodes req 2 alone in a run the loop started (no window)
       PauseIn r;
       r.pf = true, r.pf_busy = pfq_busy(true, false, false);  // queued, not read, not waiting for the pool
       r.burst_over = window_over(0, 188000, r.pf, r.pf_busy);

@@ -25,7 +25,6 @@ S = sh[0]
 
 
 def survival(s):
-    """Per-draft survival probabilities S_j = prod_{i<=j} sigmoid(conf_i) for sample s."""
     p, row = 1.0, []
     for j in range(5):
         p *= 1 / (1 + math.exp(-conf[s * 5 + j]))

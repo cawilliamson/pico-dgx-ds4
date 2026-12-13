@@ -302,6 +302,25 @@ int main() {
     check(L.settle(true) == lend::kOk && led.owed == 0 && led.groups == 0 && r.numbers() == kN, "red: once the driver can, the owed groups come back");
   }
 
+  // image staging, tenant 2: whole groups toward the leases' bytes, never under the granted ones' floor,
+  // a grow the room does not cover refused whole
+  {
+    const uint64_t gb = 64ull * 2916352;
+    lend::MediaPlan p = lend::media_plan(gb + 1, 0, 0, 8, gb);
+    check(p.status == lend::kPlanGrow && p.groups == 2, "image staging: 1 group and a byte of leases is a grow to 2 groups");
+    p = lend::media_plan(5 * gb, 0, 2, 2, gb);
+    check(p.status == lend::kPlanRefused, "a grow the pool's room (2) does not cover (5) is refused whole: the ask waits");
+    p = lend::media_plan(0, 3, 6, 8, gb);
+    check(p.status == lend::kPlanShrink && p.groups == 3, "with no ask left it shrinks to the granted leases' floor (3), never under it");
+    p = lend::media_plan(2 * gb, 2, 2, 0, gb);
+    check(p.status == lend::kPlanSame && p.groups == 2, "held as wanted: no change");
+    lend::Reading a, c;
+    a.avail = 10ull << 30, c.avail = (10ull << 30) - (1ull << 20);
+    check(lend::proof_outside(a, c, 2ull << 20) == lend::kProofOk, "outside: the memory still the system's within tol");
+    c.avail = 9ull << 30;
+    check(lend::proof_outside(a, c, 2ull << 20) == lend::kProofAvail, "outside: the memory not the system's after the groups left: the proof fails");
+  }
+
   std::printf("%s lend_test: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

@@ -116,7 +116,7 @@ def tags(e, T, step, state, journal):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=64000, help="session A's first prompt")
     ap.add_argument('--phase', choices=['before', 'after', 'probe', 'tags'])
     ap.add_argument('--state', default='')

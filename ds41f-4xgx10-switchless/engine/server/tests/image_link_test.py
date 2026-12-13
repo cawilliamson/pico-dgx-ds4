@@ -149,7 +149,7 @@ def run(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=60000, help="A's prompt")
     ap.add_argument('--q', type=int, default=49152, help="B's fork point: a multiple of 16,384 (a piece edge of every source)")
     ap.add_argument('--log', required=True, help="rank 0's log from the engine's start (engine-test.sh keeps it)")

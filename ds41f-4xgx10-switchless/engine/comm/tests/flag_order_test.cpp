@@ -4,7 +4,7 @@
 // previous use (seq - kSlots, another size and op) a piece at a time (1, 2, 4 and 8 bytes) and after every piece asks the reader:
 //   - ring.cpp's reader (flagword::arrived, over what flagword::stamp sends: kSendBytes, the check word last) must never say "arrived"
 //     while nbytes or op is still the old one, and must say it once every byte has landed;
-//   - the control, the reader before 12-08 (seq alone, acquire) over the 16 bytes it sent, says "arrived" with the old size: the RED.
+//   - the control, the reader before the fix (seq alone, acquire) over the 16 bytes it sent, says "arrived" with the old size: the RED.
 // Host only, no device code: Flag's layout and ring_dev.cuh are unchanged. Exit 0 when every check passes.
 #include <cstddef>
 #include <cstdint>
@@ -49,7 +49,7 @@ int main() {
     char b[200];
     std::snprintf(b, sizeof b, "pieces of %zu bytes: the reader takes the new seq only with its own size and op (%d early), and takes it once whole", piece, bad);
     check(bad == 0 && whole, b);
-    std::snprintf(b, sizeof b, "pieces of %zu bytes: control, the reader before 12-08 took the new seq with the old size %d time(s) [red before]", piece, bad_old);
+    std::snprintf(b, sizeof b, "pieces of %zu bytes: control, the reader before the fix took the new seq with the old size %d time(s) [red before]", piece, bad_old);
     check(bad_old > 0 && whole_old, b);
   }
   check(offsetof(comm::Flag, seq) == 0 && offsetof(comm::Flag, nbytes) == 8 && offsetof(comm::Flag, op) == 12 && sizeof(comm::Flag) == 64,

@@ -90,7 +90,7 @@ conversation again grows from what was written.
   lines hold 4 each (128), the ones that let go none.
 - Test: `store_core_test` (a released line gives back the unwritten chunks and grows them again; imaged and marked, a released
   conversation holds no chunk; a fork at a released conversation's bookmark; a base whose line a fork took), and on four Sparks
-  `b1_release_test.py`.
+  `release_unwritten_test.py`.
 
 **Store traces of a served start replay on any machine.** A start with a disk tier sets three things outside every store operation:
 the allocator's lend zone, the groups of the tenants that are not the store's own, and the store's settings (split, imager, mark). A

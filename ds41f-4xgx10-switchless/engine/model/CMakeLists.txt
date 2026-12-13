@@ -25,10 +25,12 @@ target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(samp_rule_test tests/samp_rule_test.cpp)
 target_include_directories(samp_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 
-# The exact shared steps' settings (exact_rule.h: DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT, _MT, _RS, _GQ, _SH, DSGB10_R16_EXACT: their ranges and the
-# refusals of a value outside them), each with its wrong-rule control; host only, no GPU
+# DSGB10_L2PF_SKIP's parser: every accepted text means what it says; every other text is refused; host only, no GPU
 add_executable(l2pf_skip_test tests/l2pf_skip_test.cpp)
 target_include_directories(l2pf_skip_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# The exact shared steps' settings (exact_rule.h: DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT, _MT, _RS, _GQ, _SH, DSGB10_R16_EXACT: their ranges and the
+# refusals of a value outside them), each with its wrong-rule control; host only, no GPU
 add_executable(exact_rule_test tests/exact_rule_test.cpp)
 target_include_directories(exact_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 

@@ -56,7 +56,7 @@ class FetchTests(unittest.TestCase):
 
     def test_a_rebinding_name_is_connected_by_the_address_that_was_checked(self):
         self.answers["rebind.test"] = [PUBLIC, "127.0.0.1"]
-        with self.assertRaises(OSError):  # the stand-in refuses the connection: nothing is reachable
+        with self.assertRaises(self.enc.Unreachable):  # the stand-in refuses the connection: the host is not reached
             self.enc.fetch({"url": "http://rebind.test:8080/a.png"})
         self.assertEqual(self.connects, [(PUBLIC, 8080)], "the socket is made to the address that passed the check, never by name")
         self.assertEqual(self.resolved, ["rebind.test"], "the name is resolved once")

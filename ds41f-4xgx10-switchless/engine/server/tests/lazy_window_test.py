@@ -95,7 +95,7 @@ def wait_line(path, pat, since, wait_s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--log', required=True, help="the 4M engine's rank 0 log")
     ap.add_argument('--log-1m', default='', help="the log of a 1M start with the same --pool-free-gib (for (s))")
     ap.add_argument('--only', default='s,a,b,c,d,e')

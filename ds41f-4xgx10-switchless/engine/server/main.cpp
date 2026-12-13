@@ -49,13 +49,19 @@
 //                shortened on every rank by what the lines outside it may still take (cap less what they hold at the read:
 //                the glibc heap, rank 0's front-end --front-mib (no default: a --pool-free-gib start refuses without it), the
 //                image process outside the engine (the encoder container, --encoder-mib 1260; with --vision-weights the media
-//                worker, --media-mib 512), the output queue, request frames --frame-stage-mib (400: a larger
-//                frame is answered DONE too-large and not read), the server's token ids --ids-host-mib (1024: past it
+//                worker, --media-mib 2048, on every rank: each Spark runs one; with --leases and --memlimit-socket only its idle line
+//                --media-idle-mib, the rest lent with the leases), the output queue, request frames --frame-stage-mib (400: a larger
+//                frame is answered DONE too-large and not read; and the pulled images' slots), the server's token ids --ids-host-mib (1024: past it
 //                idle conversations' ids go to <disk-dir>/ids), kernel drift --pool-slack-gib (0.75)), so that G GiB stay
 //                free; --front-now-mib and --encoder-now-mib are what the two processes hold at the read (default 0: the
 //                whole cap comes off the store). The store is a whole number of groups of 64 numbers; the start is refused
-//                when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest image request and
-//                the largest window, or when one of the engine's own lines holds more than its cap at the read;
+//                when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest image request (its
+//                --max-image-rows, default 614,400: 600 images of 1,024 rows, DeepSeek's limits; a request over it is refused and
+//                the front-end is told the value), the largest window and, with --vision-weights, the image set's maxima K (the
+//                encoder's work areas and one largest image lease, --lease-max-mib 1434: kept from every other tenant of the pool
+//                and lent to image requests as they come), or when one of the engine's own lines holds more than
+//                its cap at the read; a pulling request (protocol version 8) whose asked image has not come for --pull-timeout-s
+//                (default 120) ends in an error, its room given back (the engine never waits for pixels: the read is pending meanwhile);
 //                LRU,
 //                the evicted spilled to a file of --disk-gib (default 32; 0: none) in --disk-dir (default the
 //                fleet file's RANK<r>_SPILL), prefill in
@@ -94,11 +100,12 @@
 //                quarter of a piece (a bookmark's slice), made in the background on a second stream and never waited for. tiered and max
 //                then mark a conversation that is on no line and has no request in flight: its blocks are free where they lie (ghosts),
 //                host bookkeeping only; a return takes them back when nobody used them, else the four Sparks read their quarters and
-//                exchange them. off marks nothing (a conversation holds its blocks until a take evicts them, clean). Images are queued when
-//                nothing is in flight (--kv-split-budget P (16) pieces a command) and inside a decoding run by rides at most every
-//                --kv-split-ride-ms (250), --kv-split-ride-pieces (4) pieces each (tiered and off only while the ready blocks are under
-//                --kv-split-high, default the room off keeps between requests; --kv-split-low, default half of it, raises a ride to 64
-//                pieces); never between a prompt's chunks. --kv-split-after-s S (0): the idle age before a conversation is imaged, not asked while a request waits for clean blocks;
+//                exchange them. off marks nothing (a conversation holds its blocks until a take evicts them, clean). Images are made when a
+//                request ends, in the pause that end makes (at most 32 units for the conversation that came to rest and the one that waited
+//                longest; an arrival's admission does the same for what was left), when nothing is in flight (--kv-split-budget P (16)
+//                pieces a command), and for a consumer that is short (what it lacks, in its own pause); never during a decoding run and
+//                never between a prompt's chunks. --kv-split-high (default the room off keeps between requests) and --kv-split-low
+//                (default half of it) pace the split without the SSD tier; with the tier nothing reads them. --kv-split-after-s S (0): the idle age before the idle engine images a conversation, not asked while a request waits for clean blocks;
 //                --kv-split-pass-ms N (50): the longest a pass of split commands runs before the loop goes on, with requests in flight at the
 //                highest pressure (down to a fifth of it as the pressure falls; with nothing in flight, 250 ms);
 //                --kv-join-pieces J (64): the pieces one return command brings back;
@@ -125,9 +132,9 @@
 //                --interleave-rows N fixes it), a window at most --interleave-burst-max-ms (1000).
 //                With nobody decoding a long prompt reads in --prefill-rows pieces, or in --prefill-rows-max pieces
 //                (0: off, the default) while the pool lends the second set of row buffers they need (tenant 4: taken at the
-//                start, given back when the pool has fewer than --prefill-loan-low-groups free groups (2) and nothing reads on it,
-//                asked for again when it has the set's groups plus --prefill-loan-high-groups (8) free and its top groups
-//                hold no number in use). Long prompts
+//                start and kept; it goes back only when a request would otherwise wait for memory after the cache and the idle
+//                lines gave what they had, and is asked for again after a cool-off when the pool has its numbers and room
+//                beside them and no request is in flight: server/rows_loan.h). Long prompts
 //                wait in a queue holding nothing; one with at most --interleave-push-rows rows to compute
 //                (default 131072; 0: none) reads beside the one being read, first. The dashboard (and a
 //                CONFIG frame) changes these settings live.
@@ -173,6 +180,19 @@
 //   --profile-from-req N (serve): request N's first command opens nsys's capture range on every rank
 //     (--capture-range=cudaProfilerApi) until the server stops; builds with -DDSGB10_NVTX add NVTX ranges
 //     per turn, chunk, layer and part (model/nvtx.h)
+//   --leases (serve, with --vision-weights; served default, --no-leases: off): image memory lent per request (protocol 9): a pixel request runs on the lease its
+//     front-end staged (kStage) once its final size is held; tenant 2 (image staging) lends the store's groups for the open leases and
+//     keeps unused ones 30 s; a lease's F, E and W are held to its request's end; a front-end below protocol 9 gets its images refused.
+//     --lease-max-mib (1434) is the largest lease. --memlimit-socket PATH (served default ~/dsgb10/run/pico-memlimit.sock; off: none):
+//     this Spark's helper pico-memlimit; a side thread on each rank
+//     raises the media worker's limit (--media-idle-mib 128 + what is lent) after the groups left and lowers it before they come back,
+//     and on rank 0's Spark dsfront's MemoryHigh (--front-mib + S), 2 s a call; a grant waits until every rank's limit covers it.
+//     With the helper the worker's line outside the store is its idle line: a request's share W comes from the store with its lease.
+//     Images are served only with both: a start with --vision-weights and without --leases or without the helper is refused
+//   --vit-beside-sms N (serve, with --vision-weights; 8): while sessions decode, a read in pieces encodes its images whole on a
+//     green context of N SMs (the driver's granule: 8 on GB10) at the lowest priority, its collectives on a ring of its own (port +
+//     2, proxy on core 7), and reads their rows once written; the decoders never stop for it (measured: decode steps up to 6.9 % slower while it runs,
+//     decode's and the encoder's bits equal). 0: every image in place, in units, a mode a start with images refuses
 //   --wave-probe MASK --wave-probe-at POS (with --big): in the prefill chunk at POS, for each layer L of
 //     bit L, time layer L's FFN beside a second attention side (model/wave_probe.cu); a second ring on
 //     the next port, its proxy on core 6. The run's outputs are not the model's.
@@ -208,6 +228,7 @@
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
+#include "comm/grid_blocks.h"
 #include "comm/ring.h"
 #include "common/alloc_seal.h"
 #include "common/byte_account.h"
@@ -232,6 +253,9 @@
 #include "server/golden.h"
 #include "server/ids_file.h"
 #include "server/served.h"
+#include "server/pull.h"
+#include "server/lease.h"
+#include "server/memlimit_client.h"
 #include "server/kept_id.h"
 #include "common/last_words.h"
 #include "server/serve.h"
@@ -373,7 +397,6 @@ struct Args {
   bool profile = false;  // decode: the decode loop is nsys's capture range (--capture-range=cudaProfilerApi)
   bool loop = false, big = false, ced = false, exact = false, graph_sweep = false;
   int ahead = 1, prefill_rows = 0;  // 0: 8192 for serve with CED, else 4096
-  int loan_low_groups = 2, loan_high_extra = 8;  // serve: the lent set goes back under this many free groups; it is asked for at its own groups plus this many
   int prefill_rows_max = 0;         // serve: > prefill_rows: chunks of this many rows on a second set of buffers lent by the pool (0: off)
   int wave_probe = 0, wave_probe_at = -1;
   bool served = false;       // --served: the served settings in a test mode
@@ -406,9 +429,21 @@ struct Args {
   int front_mib = 0;            // serve, rank 0: what the front-end process may hold (dsfront's --front-mib: PICO_FRONT_MIB), a line outside the store; 0 refuses the start
   int front_now_mib = 0;        // serve, rank 0: what it holds at the start (its cgroup's memory.current); 0: unread, the whole cap comes off the store
   int encoder_mib = 1260;       // serve, rank 0: what the image encoder process holds (device and host), a line outside the store
-  int media_mib = 512;          // serve, rank 0, with --vision-weights: the media worker's container cap, a line outside the store
+  // serve, every rank, with --vision-weights: the media worker's container cap on that Spark, a line outside the store. 2048: two decodes
+  // at once of DeepSeek's largest image (8,192 x 8,192: RGBA 268 MB + RGB 268 MB while it converts, ESTIMATED); the real peak of that
+  // decode, measured on a deployment, sets this (and MEDIA_MEMORY in deploy/pico-media.service)
+  int media_mib = 2048;
+  // serve, with --vision-weights: the largest image lease (dsfront's bytes, rank 0's frames and the media workers' calls of one request):
+  // with the work areas it is the image set's maxima K, kept from every other tenant and counted in the start's floor. 1,434: the
+  // largest request DeepSeek's limits allow (a progressive 8K JPEG's pixel call; ESTIMATED), said to the front-end in kCaps
+  int lease_max_mib = 1434;
+  bool leases = false;  // --leases (serve, with --vision-weights): image memory lent per request (protocol 9); a front-end below 9 gets its images refused
+  std::string memlimit_socket;  // --memlimit-socket PATH (with --leases): this Spark's helper pico-memlimit
+  int media_idle_mib = memlimit::kMediaIdleMibDefault;  // --media-idle-mib: the worker's idle line (its limit with nothing lent); 128: its start line and the helper's floor
   int encoder_now_mib = 0;      // serve, rank 0: what it holds at the start; 0: unread
   int frame_stage_mib = 400;    // serve, rank 0: a frame larger than this is not read (DONE too-large); the request frames line is twice this (payload and the request's rows)
+  int64_t max_image_rows = fe::kMaxTotalImageRows;  // serve: the image rows one request may take (the start check holds one such request; said to the front-end in kCaps)
+  double pull_timeout_s = 120;  // serve: a pulling request whose asked image has not come for this long ends in an error (a hung front-end holds no room)
   int ids_host_mib = 1024;      // serve, rank 0: the server's token ids in memory; past it idle conversations' ids go to files under the disk directory
   int64_t pool_tokens = -1;      // serve: the chunk pool holds this many positions of conversation (< 0: not given)
   std::string pool_pick = "smaller";  // serve: with both, the smaller pool or the larger
@@ -437,7 +472,6 @@ struct Args {
   int kv_split_pass_ms = 50;  // --kv-split-pass-ms: the longest a pass of split commands runs with requests in flight
   model::PScan pscan = model::PScan::Off;  // --pscan off|ext|all (model::Options::pscan)
   int kv_split_budget = 16, kv_join_pieces = 64, kv_join_whole_ms = 250;
-  int kv_split_ride_ms = 250, kv_split_ride_pieces = 4;  // the imager's rides inside a decoding run (split_pace.h)  // the split command's size, the join command's size
   int window_idle_s = reclaim::kWindowIdleS;  // serve past 1M: a factor's window freed after this many seconds with no request of it (0: not by time)
   il::Settings il;  // serve: interleaved prefill's settings (--interleave-*)
   bool snap_all = false;
@@ -445,6 +479,7 @@ struct Args {
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
+  int vit_beside_sms = 8;  // --vit-beside-sms N (serve with vision weights): the image encoder beside decode on a green context of N SMs; 0: in place
   std::string vision_weights;  // --vision-weights FILE: this rank's quarter of the image encoder (dsw_convert --vision), loaded before the store is sized
   std::string ablit;          // --ablit FILE: the runtime abliteration (model/ablit.h); requests opt in per request
   int node_stats_port = 9760;  // serve: the dashboard's node sampler on this rank's first link address (0: none)
@@ -479,6 +514,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--weights") a.weights = val();
     else if (s == "--draft-weights") a.draft_weights = val();
     else if (s == "--vision-weights") a.vision_weights = val();
+    else if (s == "--vit-beside-sms") a.vit_beside_sms = std::atoi(val().c_str());
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
@@ -538,8 +574,6 @@ Args parse(int argc, char** argv) {
     else if (s == "--exact") a.exact = true;
     else if (s == "--prefill-rows") a.prefill_rows = std::atoi(val().c_str());
     else if (s == "--prefill-rows-max") a.prefill_rows_max = std::atoi(val().c_str());
-    else if (s == "--prefill-loan-low-groups") a.loan_low_groups = std::atoi(val().c_str());
-    else if (s == "--prefill-loan-high-groups") a.loan_high_extra = std::atoi(val().c_str());
     else if (s == "--top-p") a.top_p = std::atof(val().c_str());
     else if (s == "--top-k") a.top_k = std::atoi(val().c_str());
     else if (s == "--socket") a.socket = val();
@@ -549,9 +583,19 @@ Args parse(int argc, char** argv) {
     else if (s == "--front-now-mib") a.front_now_mib = std::atoi(val().c_str());
     else if (s == "--encoder-now-mib") a.encoder_now_mib = std::atoi(val().c_str());
     else if (s == "--frame-stage-mib") a.frame_stage_mib = std::atoi(val().c_str());
+    else if (s == "--max-image-rows") a.max_image_rows = std::atoll(val().c_str());
+    else if (s == "--pull-timeout-s") a.pull_timeout_s = std::atof(val().c_str());
     else if (s == "--ids-host-mib") a.ids_host_mib = std::atoi(val().c_str());
     else if (s == "--encoder-mib") a.encoder_mib = std::atoi(val().c_str());
     else if (s == "--media-mib") a.media_mib = std::atoi(val().c_str());
+    else if (s == "--lease-max-mib") a.lease_max_mib = std::atoi(val().c_str());
+    else if (s == "--leases") a.leases = true;
+    else if (s == "--no-leases") a.leases = false;
+    else if (s == "--memlimit-socket") {  // a leading ~/ is $HOME; "off": no helper
+      a.memlimit_socket = comm::fleet_path(val());
+      if (a.memlimit_socket == "off") a.memlimit_socket.clear();
+    }
+    else if (s == "--media-idle-mib") a.media_idle_mib = std::atoi(val().c_str());
     else if (s == "--pool-tokens") a.pool_tokens = std::atoll(val().c_str());
     else if (s == "--pool-pick") a.pool_pick = val();
     else if (s == "--slot-gib" || s == "--session-gib" || s == "--session-margin-gib" || s == "--no-vmm")
@@ -598,8 +642,6 @@ Args parse(int argc, char** argv) {
       a.pscan = v == "off" ? model::PScan::Off : v == "ext" ? model::PScan::Ext : model::PScan::All;
     }
     else if (s == "--kv-split-budget") a.kv_split_budget = std::max(2, std::atoi(val().c_str()));  // at least an end bookmark (2 units, split_pace.h kEndUnits): with 1 it never fits and the imager rides empty
-    else if (s == "--kv-split-ride-ms") a.kv_split_ride_ms = std::max(1, std::atoi(val().c_str()));
-    else if (s == "--kv-split-ride-pieces") a.kv_split_ride_pieces = std::max(1, std::atoi(val().c_str()));
     else if (s == "--kv-join-pieces") a.kv_join_pieces = std::max(1, std::atoi(val().c_str()));
     else if (s == "--kv-join-whole-ms") a.kv_join_whole_ms = std::max(0, std::atoi(val().c_str()));
     else if (s == "--window-idle-s") a.window_idle_s = std::atoi(val().c_str());
@@ -664,7 +706,6 @@ Args parse(int argc, char** argv) {
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.prefill_rows_max < 0 || (a.prefill_rows_max > 0 && a.prefill_rows_max < a.prefill_rows))
     die("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
-  if (a.loan_low_groups < 0 || a.loan_high_extra < 0) die("--prefill-loan-low-groups and --prefill-loan-high-groups take 0 or more");
   if (a.prefill_rows_max == a.prefill_rows || a.mode != "serve" || a.exact) a.prefill_rows_max = 0;  // no second set: the engine as it is
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
@@ -722,9 +763,12 @@ Args parse(int argc, char** argv) {
   if (a.mode == "serve" && a.pool_free_gib < 0 && a.pool_tokens < 0)
     die("serve: the chunk pool's size: --pool-free-gib G (leave G GiB free on every Spark) and/or --pool-tokens N "
         "(a pool of N positions of conversation)");
-  if (a.pool_slack_gib < 0 || a.front_mib < 0 || a.encoder_mib < 0 || a.media_mib < 0 || a.front_now_mib < 0 || a.encoder_now_mib < 0 || a.ids_host_mib < 0 ||
+  if (a.pool_slack_gib < 0 || a.front_mib < 0 || a.encoder_mib < 0 || a.media_mib < 0 || a.lease_max_mib < 0 || a.front_now_mib < 0 || a.encoder_now_mib < 0 || a.ids_host_mib < 0 ||
       a.frame_stage_mib < 1)
-    die("--pool-slack-gib, --front-mib, --encoder-mib, --media-mib, --front-now-mib, --encoder-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
+    die("--pool-slack-gib, --front-mib, --encoder-mib, --media-mib, --lease-max-mib, --front-now-mib, --encoder-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
+  if (a.max_image_rows < 1 || a.max_image_rows > (int64_t)fe::kMaxTotalImageRows)
+    die("--max-image-rows must be 1 to %u (600 images of 1,024 rows)", fe::kMaxTotalImageRows);
+  if (!(a.pull_timeout_s >= 1 && a.pull_timeout_s <= 86400)) die("--pull-timeout-s must be 1 to 86400 seconds");
   // the memory left to the host (--pool-free-gib) is sized beside the front-end's cap: without one the store cannot be sized (a start
   // by --pool-tokens alone leaves nothing aside and needs none)
   if (a.mode == "serve" && a.pool_free_gib >= 0)
@@ -843,6 +887,26 @@ int main(int argc, char** argv) {
     if (model::copy::run_env_error(msg, sizeof msg)) die("%s", msg);  // the long copy steps' settings (model/copy.h)
     if (model::rowattn::env_error(msg, sizeof msg)) die("%s", msg);  // the prompt attention by rows (model/row_attn_rule.h)
   }
+  // the encoder beside decode: every kernel is loaded when the context starts, never at its first launch. A lazy load waits for the
+  // running kernels, among them the encoder's gathers that spin for the other ranks, and holds the driver's lock their next launches
+  // need: a kernel first launched beside them (an image prefill piece's inject_quarters on ranks 1-3, say) stops every rank. Set
+  // before the first CUDA call: the runtime reads it at its start (CUDA Programming Guide 4.9.5.1)
+  if (a.mode == "serve" && !a.vision_weights.empty() && a.vit_beside_sms > 0) setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+  // images are served in one tested mode, with the leases and the encoder beside decode; any other start with images
+  // is refused (fault builds: DSGB10_IMAGES_ANY_MODE=1 lets a test run an older mode on purpose)
+  bool images_any_mode = false;
+#ifdef DSGB10_TEST_FAULTS
+  if (const char* e = std::getenv("DSGB10_IMAGES_ANY_MODE")) images_any_mode = std::atoi(e) != 0;
+#endif
+  if (a.mode == "serve" && !a.vision_weights.empty() && !images_any_mode && !lease::images_mode_ok(a.leases, a.vit_beside_sms, !a.memlimit_socket.empty()))
+    refuse_start("the start is refused: images need --leases, the memory helper (--memlimit-socket: without it a media worker's "
+                 "container stays at its idle line) and the encoder beside decode (--vit-beside-sms > 0), the settings they are tested "
+                 "in; without images, start without --vision-weights");
+  if (a.mode == "serve" && !a.vision_weights.empty() && !images_any_mode) {  // and only in the other settings they were tested in
+    const char* w = std::getenv("DSGB10_WIDE");
+    if (const char* why = lease::images_untested(model::kMaxRows, w && *w ? std::atoi(w) : 0, a.kv_split_mode, a.exact))
+      refuse_start("the start is refused: images were not tested with %s; start without it, or without --vision-weights", why);
+  }
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
@@ -891,6 +955,14 @@ int main(int argc, char** argv) {
     comm::Options r2 = ro;
     r2.port = ro.port + 1, r2.proxy_cpu = 6;
     ring2 = std::make_unique<comm::Ring>(r2);
+  }
+  // the image encoder beside decode: a ring of its own for its collectives (never interleaved with decode's),
+  // its proxy on X925 core 7 (5: the ring's, 6: --wave-probe's)
+  std::unique_ptr<comm::Ring> vring;
+  if (a.mode == "serve" && !a.vision_weights.empty() && a.vit_beside_sms > 0) {
+    comm::Options rv = ro;
+    rv.port = ro.port + 2, rv.proxy_cpu = 7;
+    vring = std::make_unique<comm::Ring>(rv);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
   // 3. weights (the DSpark blocks with --spec)
@@ -1043,8 +1115,37 @@ int main(int argc, char** argv) {
                 (unsigned long long)vh.staging_held, vh.device_fell / 1048576.0, vh.host_fell / 1048576.0);    // the encoder in the engine: this rank's quarter, the pinned staging buffer for pixels (made here, so the sizing read below already
     // counts it) and tenant 3, the work area; the area itself is taken by the hand-over below
     m.set_vision(&vision->weights());
+    if (vring) {  // every rank has its green context, or none encodes beside decode (rank 0 decides per image; the others follow)
+      // the main streams keep the SMs their fixed 40-block all-reduces need (comm::kMainFixedGrid: more SMs for the encoder
+      // leave those grids never all resident beside its gathers, a hang)
+      int sms_all = 0, dev = 0;
+      CUDA_CHECK(cudaGetDevice(&dev));
+      CUDA_CHECK(cudaDeviceGetAttribute(&sms_all, cudaDevAttrMultiProcessorCount, dev));
+      if (!comm::beside_sms_ok(sms_all, a.vit_beside_sms))
+        refuse_start("the start is refused: --vit-beside-sms %d leaves %d of the GPU's %d SMs for decode, whose fixed collectives need %d: "
+                     "at most %d", a.vit_beside_sms, sms_all - a.vit_beside_sms, sms_all, comm::kMainFixedGrid, comm::beside_sms_max(sms_all));
+      const uint64_t ok = m.vision_beside_start(a.vit_beside_sms, *vring) ? 1 : 0;
+      uint64_t all[comm::kRanks];
+      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);
+      if (!(all[0] && all[1] && all[2] && all[3])) {
+        m.vision_beside_off(ring);
+        if (!images_any_mode)  // no green context on some rank: images would be encoded in place, a mode not served
+          refuse_start("the start is refused: the image encoder beside decode could not start on every rank (green contexts %llu %llu %llu %llu), "
+                       "and images are served only with it", (unsigned long long)all[0], (unsigned long long)all[1], (unsigned long long)all[2],
+                       (unsigned long long)all[3]);
+        std::printf("rank %d: image encoder beside decode: off (green contexts on ranks 0-3: %llu %llu %llu %llu): images are encoded in place\n",
+                    a.rank, (unsigned long long)all[0], (unsigned long long)all[1], (unsigned long long)all[2], (unsigned long long)all[3]);
+      }
+    }
     std::printf("rank %d: vision encoder: %.1f MiB of pinned staging for pixels; work area to take from the pool: %llu MiB\n", a.rank,
                 model::Model::kVitStageBytes / 1048576.0, (unsigned long long)model::Model::vision_area_mib());
+  }
+  // with the borrowers' limits, every worker's limit goes to its idle line and is waited for before the store is
+  // sized (a start during a burst: what the workers held is the system's again first)
+  if (a.mode == "serve" && a.leases && !a.vision_weights.empty() && !a.memlimit_socket.empty()) {
+    const bool settled = memlimit::settle_idle(a.memlimit_socket, (uint64_t)a.media_idle_mib << 20, 30.0);
+    std::printf("rank %d: the media worker's limit %s its idle line (%d MiB) before the store is sized\n", a.rank,
+                settled ? "is at" : "could not be brought to", a.media_idle_mib);
   }
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;
@@ -1173,7 +1274,7 @@ int main(int argc, char** argv) {
     // the Engram cache still to grow, in ordinary memory: its slots in the display reservation are not counted. A cache made
     // by the hand-over (Model::engram_lend, below) is carved out of the pool after it is made: not counted here
     const bool carved = store && store->cache_max_bytes() > 0;
-    const size_t cache = a.no_engram || carved ? 0 : ((size_t)a.engram_cache_mib << 20) - (store ? store->cache_display_bytes() : 0);
+    const size_t cache = a.no_engram || carved ? 0 : model::rules::engram_ordinary_bytes((uint64_t)a.engram_cache_mib, store ? store->cache_display_bytes() : 0);
     const model::Model::PoolStats p0 = m.pool_stats();
     const uint64_t img = p0.number_bytes, have = p0.numbers;
     // this rank's ledger (pool_rules.h): the lines it holds or may grow to outside the store, each with its cap and what it holds at
@@ -1189,16 +1290,29 @@ int main(int argc, char** argv) {
     const uint64_t split_bytes = rules::split_buffer_bytes(a.kv_split || mo.imager) + rules::imager_buffer_bytes(mo.imager, gather_bytes);
     ledger.set(rules::kSplit, split_bytes, split_bytes, true);  // made before the read below (split_prepare)
     ledger.set(rules::kDrift, (uint64_t)(a.pool_slack_gib * gib), 0, false);
+    // with leases and the helper (--memlimit-socket) the media worker holds only its idle line outside the store: a request's share W is
+    // lent from the store with its lease (tenant 2), and the helper raises the worker's limit by what tenant 2 lends on that rank
+    const uint64_t media_lent_mib = a.leases && vision && !a.memlimit_socket.empty() ? (uint64_t)std::max(a.media_idle_mib, 0) : 0;
     if (a.rank == 0) {
       ledger.set(rules::kFront, (uint64_t)a.front_mib << 20, (uint64_t)a.front_now_mib << 20, true);
       // the image process beside the engine: with --vision-weights the engine encodes images itself (tenant 3 holds its memory
-      // inside the store) and the process is the media worker, capped by its container at --media-mib; without them it is the
-      // encoder container, capped at --encoder-mib
-      ledger.set(rules::kEncoder, rules::image_process_cap(vision != nullptr, a.encoder_mib, a.media_mib), (uint64_t)a.encoder_now_mib << 20, false);  // host part by its container, device part not
+      // inside the store) and the process is the media worker, at its idle line with leases and the helper, else capped by its
+      // container at --media-mib; without them it is the encoder container, capped at --encoder-mib
+      ledger.set(rules::kEncoder, rules::image_process_cap(vision != nullptr, a.encoder_mib, a.media_mib, media_lent_mib), (uint64_t)a.encoder_now_mib << 20, false);  // host part by its container, device part not
       ledger.image_what = vision ? 1 : 2;
       ledger.set(rules::kOutQueue, bounds::kOutCap, 0, true);
-      ledger.set(rules::kFrames, 2 * ((uint64_t)a.frame_stage_mib << 20), 0, true);  // a frame's payload and the request's copy of its rows
+      // a frame's payload and the request's copy of its rows, and the pulling reads' slots (pull.h: two images a read, two reads at most)
+      // with --leases only the text frames stay reserved (two of the largest prompt's ids): an image's frames and pull slots are its lease's
+      // E, lent from the store when asked for
+      ledger.set(rules::kFrames, a.leases && !a.vision_weights.empty() ? 2 * lease::text_frame_max((uint64_t)a.max_ctx)
+                                                                       : 2 * ((uint64_t)a.frame_stage_mib << 20) + pull::kHeldBytesMax, 0, true);
       ledger.set(rules::kIds, (uint64_t)a.ids_host_mib << 20, 0, !disk_dir.empty());  // empty at the start: nothing held yet
+    } else if (vision) {
+      // the media worker runs on every Spark (the front-end spreads the images over them): each rank's own container comes off that
+      // rank's store, at its idle line with leases and the helper (what a request needs beyond it is lent with its lease), else at
+      // --media-mib (the start passes both to every rank)
+      ledger.set(rules::kEncoder, rules::image_process_cap(true, a.encoder_mib, a.media_mib, media_lent_mib), 0, false);
+      ledger.image_what = 1;
     }
     const uint64_t outside = rules::outside_sum(ledger);
     uint64_t by_free = UINT64_MAX, by_tokens = UINT64_MAX;
@@ -1255,15 +1369,32 @@ int main(int argc, char** argv) {
       projected[r] = rules::projected_available(all[r].avail, (pool - have) * img, ledgers[r]);
     }
     const uint64_t whole = ((uint64_t)a.max_ctx * 5 + 16383) / 16384 + 2;  // one conversation of --max-ctx (5 numbers per 16,384 positions) and the guard
+    const uint64_t image_nums = model::imgrows::numbers_for((size_t)a.max_image_rows);  // one largest image request (--max-image-rows): a rank's quarters of its rows (img_rows.h)
+    // the image encoder's work areas leave the pool after this check (the hand-over below, before the Engram cache's): counted here, so an
+    // engine with vision weights never starts with no encoder or with a store under its floor once they are out. work_mib is every work
+    // area the start takes (a second one for two images at once is added here and at the hand-over)
+    const uint64_t work_mib = vision ? model::Model::vision_area_mib() : 0;
+    const uint64_t work_g = rules::work_groups(work_mib << 20, img);
+    // the image set's maxima K: the work areas and one largest lease; every other tenant leaves it, and
+    // the floor counts it as required groups
+    const uint64_t lease_bytes = vision ? (uint64_t)a.lease_max_mib << 20 : 0;
+    const uint64_t lease_g = rules::work_groups(lease_bytes, img);
+    const uint64_t k_g = rules::image_keep_groups(work_mib << 20, lease_bytes, img);
+    // what every tenant of the pool leaves for the requests beside one conversation: with vision weights, one largest image request's rows
+    const uint64_t keep_img = rules::lend_keep(0, image_nums, vision != nullptr);
+    m.set_lend_keep(keep_img, (int)k_g);
     uint64_t engram_groups = 0;
-    if (carved) {
+    if (carved) {  // the groups the cache can take beside the conversation, the image term and the image set's maxima (it is cut to them)
       const uint64_t gb = (uint64_t)model::lend::kGroupNums * img;
-      engram_groups = std::min<uint64_t>(model::lend::sizes((uint64_t)a.engram_cache_mib, store->cache_display_bytes(), engram::kRowBytes, gb).groups,
-                                         model::lend::max_total_groups(pool, whole));
+      const uint64_t room = (uint64_t)model::lend::max_total_groups(pool, whole + keep_img);
+      engram_groups = rules::engram_start_groups(
+          (uint64_t)model::lend::sizes((uint64_t)a.engram_cache_mib, store->cache_display_bytes(), engram::kRowBytes, gb).groups, room, k_g);
     }
     const uint64_t window_groups = a.max_ctx > 65536 * 16 ? (uint64_t)m.window_groups_estimate(64) : 0;  // the largest window a request may open
-    const uint64_t image_nums = model::imgrows::numbers_for(((uint64_t)a.frame_stage_mib << 20) / model::imgrows::kRowBytes);
-    const uint64_t need_min = rules::need_min_numbers(whole, engram_groups, image_nums, window_groups);
+    // and the store must hold the required groups (the image set's maxima, the windows) as the pool lends them: whole groups beside the
+    // numbers every tenant leaves (rules::tenant_floor_numbers)
+    const uint64_t need_min = std::max(rules::need_min_numbers(whole, engram_groups, image_nums, window_groups, k_g),
+                                       rules::tenant_floor_numbers(m.lend_room_numbers(), k_g + window_groups));
     const size_t keep_bytes = a.pool_free_gib >= 0 ? (size_t)(a.pool_free_gib * gib) : 0;
     const rules::StoreCheck chk = rules::store_check(ledgers, pool, need_min);
     if (a.rank == 0) {
@@ -1276,14 +1407,33 @@ int main(int argc, char** argv) {
     }
     if (a.pool_free_gib >= 0 && chk.refuse) {
       if (chk.why == rules::Refuse::OwnLineOver)
-        die("the start is refused: rank %d's own line %s holds %.2f GiB at the read, more than its cap of %.2f GiB (table above)", chk.rank,
+        refuse_start("the start is refused: rank %d's own line %s holds %.2f GiB at the read, more than its cap of %.2f GiB (table above)", chk.rank,
             rules::kLines[chk.line].name, ledgers[chk.rank].now[chk.line] / gib, ledgers[chk.rank].cap[chk.line] / gib);
-      die("the start is refused: the store of %llu numbers cannot hold one conversation of --max-ctx %d, the Engram cache, one largest image request "
-          "and the largest window (%llu numbers; table above; lower --front-mib, --encoder-mib, --frame-stage-mib, --ids-host-mib or --pool-slack-gib, "
-          "or --pool-free-gib)", (unsigned long long)chk.store, a.max_ctx, (unsigned long long)chk.need);
+      rules::FloorTerms ft;
+      ft.store = chk.store, ft.need = chk.need, ft.max_ctx = a.max_ctx, ft.conversation = whole, ft.engram_groups = engram_groups,
+      ft.image_numbers = image_nums, ft.window_groups = window_groups, ft.work_groups = work_g, ft.lease_groups = lease_g,
+      ft.room_whole = m.lend_room_numbers();
+      refuse_start("%s", rules::floor_refusal(ft).c_str());
     }
     srv::mem_watch_init(&ring, keep_bytes);
     srv::split_ride_init(&ring);  // the ride's host all-gather: without it every rank rode alone
+    // the image encoder's work area (model/vit_area.cu): tenant 3, device memory, two groups of the pool, taken once, here, before any
+    // request and before kept conversations are read back, and kept while the engine runs; before the Engram cache's hand-over, which
+    // takes every group the pool can lend beyond the requests' room (the floor counts the work areas: work_g). A take that fails on any
+    // rank fails on all: the engine serves text and answers a pixel request with an error until the next start
+    if (vision && a.leases) {  // --leases: taken at the first image request's admission; kept by K until then
+      m.vision_areas_on_demand();
+      std::printf("rank %d: vision work area: %llu MiB, taken at the first image request (--leases)\n", a.rank, (unsigned long long)work_mib);
+    } else if (vision) {
+      int st = m.tenant_lend(model::lend::kTenantWork, model::Model::kLendBegin, (int64_t)work_mib);
+      while (st == model::Model::kLendPending) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        st = m.tenant_lend(model::lend::kTenantWork, model::Model::kLendPoll, 0);
+      }
+      std::printf("rank %d: vision work area: %llu MiB asked for, %.0f MiB held on this rank (status %d): %s\n", a.rank,
+                  (unsigned long long)model::Model::vision_area_mib(), m.vision_area_held() / 1048576.0, st,
+                  m.vision_state() == 1 ? "the engine encodes images" : "the engine has no image encoder until the next start");
+    }
     // the Engram cache from the pool's groups (model/tenant.cu): the pool is made whole, so the groups that leave are real memory.
     // A size the pool cannot lend is cut to what fits, a failed hand-over leaves the cache empty and the engine serving; the
     // server asks again (a start is never refused by the cache)
@@ -1298,19 +1448,6 @@ int main(int argc, char** argv) {
                   "%llu %% in huge pages)%s\n", a.rank, (unsigned long long)a.engram_cache_mib, (unsigned long long)li.mib,
                   (unsigned long long)li.groups, li.block_bytes / 1048576.0, (unsigned long long)li.huge_pct,
                   st == model::Model::kLendDone ? "" : li.reason[0] ? (std::string("; the hand-over failed: ") + li.reason).c_str() : "; not made now");
-    }
-    // the image encoder's work area (model/vit_area.cu): tenant 3, device memory, two groups of the pool, taken once, here, before any
-    // request and before kept conversations are read back, and kept while the engine runs. A take that fails on any rank fails on all:
-    // the engine serves text and answers a pixel request with an error until the next start
-    if (vision) {
-      int st = m.tenant_lend(model::lend::kTenantWork, model::Model::kLendBegin, (int64_t)model::Model::vision_area_mib());
-      while (st == model::Model::kLendPending) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        st = m.tenant_lend(model::lend::kTenantWork, model::Model::kLendPoll, 0);
-      }
-      std::printf("rank %d: vision work area: %llu MiB asked for, %.0f MiB held on this rank (status %d): %s\n", a.rank,
-                  (unsigned long long)model::Model::vision_area_mib(), m.vision_area_held() / 1048576.0, st,
-                  m.vision_state() == 1 ? "the engine encodes images" : "the engine has no image encoder until the next start");
     }
     // the prefill's second set of row buffers (model/rows_lend.cu): tenant 4, device and pinned host memory, whole groups of the pool, taken
     // here while the pool is empty so that no prompt waits for it; the server gives it back under pressure and asks again when room returns
@@ -1332,7 +1469,7 @@ int main(int argc, char** argv) {
     if (a.rank == 0)  // the pool's tenants (lend.h's table), one line each
       for (const model::Model::TenantRow& t : m.tenant_rows())
         std::printf("store tenant %d, %s (%s, %s): %d groups of %.0f MiB (%.0f MiB held by its body), %d in flight\n", t.id, model::lend::tenant_name(t.id),
-                    t.kind == model::lend::kKindHost ? "host memory" : "device memory",
+                    t.kind == model::lend::kKindHost ? "host memory" : t.kind == model::lend::kKindOutside ? "outside the engine" : "device memory",
                     t.standing == model::lend::kRequired ? "required" : t.standing == model::lend::kCache ? "cache" : "on demand", t.groups,
                     m.group_bytes() / 1048576.0, t.size_bytes / 1048576.0, t.pending);
   }
@@ -1382,6 +1519,22 @@ int main(int argc, char** argv) {
   }
 
   Watchdog wd(a.step_timeout_s, ring);
+  if (vring && m.vision_beside_sms() > 0) {  // an encoder unit's deadline: the watchdog aborts past it, with stacks
+    wd.unit_threads = {pthread_self(), m.vision_worker_thread()};
+    wd.unit_ring = vring.get();
+    wd.unit_started = m.vision_job_clock();
+  }
+  // the borrowers' limits (--leases --memlimit-socket): this rank's side thread to its Spark's helper; every rank makes one (kCmdLimits
+  // gathers all four), rank 0's also sets dsfront's MemoryHigh (--front-mib + S)
+  std::unique_ptr<memlimit::Limiter> limiter;
+  if (a.mode == "serve" && a.leases && !a.vision_weights.empty()) {
+    limiter = std::make_unique<memlimit::Limiter>(a.memlimit_socket, (uint64_t)a.media_idle_mib << 20, a.rank == 0,
+                                                  a.rank == 0 ? (uint64_t)a.front_mib << 20 : 0);
+    if (limiter->on()) g_limiter = limiter.get();
+    if (a.rank == 0)
+      std::printf("rank %d: the borrowers' limits: %s\n", a.rank,
+                  limiter->on() ? ("through the helper at " + a.memlimit_socket + " (2 s timeouts)").c_str() : "no helper (--memlimit-socket): none set");
+  }
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");
@@ -1394,7 +1547,6 @@ int main(int argc, char** argv) {
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;
     so.prefill_rows_max = a.prefill_rows_max;
-    so.loan_low_groups = a.loan_low_groups, so.loan_high_extra = a.loan_high_extra;
     so.small_rows = a.small_rows;
     so.snap_every = a.snap_every;
     // the turn rule is the default; --slice N (given, 0 too) is the test control: the older rule exactly (turns of N tokens, 0: none)
@@ -1411,7 +1563,6 @@ int main(int argc, char** argv) {
     so.kv_split_pass_ms = a.kv_split_pass_ms;
     so.kv_split_budget = a.kv_split_budget;
     so.imager = mo.imager;
-    so.kv_split_ride_ms = a.kv_split_ride_ms, so.kv_split_ride_pieces = a.kv_split_ride_pieces;
     so.kv_join_whole_ms = a.kv_join_whole_ms;
     so.kv_join_pieces = a.kv_join_pieces;
     so.window_idle_s = a.window_idle_s;
@@ -1427,6 +1578,9 @@ int main(int argc, char** argv) {
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
     so.frame_stage_bytes = (uint64_t)a.frame_stage_mib << 20;
+    so.max_image_rows = (uint64_t)a.max_image_rows;
+    so.pull_timeout_s = a.pull_timeout_s;
+    so.leases = a.leases && vision != nullptr, so.lease_max_bytes = (uint64_t)a.lease_max_mib << 20;
     so.ids_dir = disk_dir.empty() ? "" : idsfile::dir_for(disk_dir, disk_tag);
     so.ids_tag = disk_tag;
     so.ids_host_bytes = (uint64_t)a.ids_host_mib << 20;

@@ -72,7 +72,7 @@ SpillFile::SpillFile(const std::string& base, size_t bytes, size_t staging, bool
     if (e) die("spill: reserving %.1f GiB for %s: %s", size_ / 1073741824.0, path_.c_str(), std::strerror(e));
   }
   staging = std::max<size_t>(staging / kPoolGrain * kPoolGrain, 2 * kReadBuf);
-  CUDA_CHECK(cudaHostAlloc(&stage_, staging, cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc(&stage_, staging, cudaHostAllocMapped));  // mapped for the device: an image's kernels write their block here (stage)
   stage_pool_.size = staging;
   stage_pool_.free.emplace(0, staging);
   for (int i = 0; i < 2; ++i) {
@@ -152,8 +152,9 @@ bool SpillFile::shrink(size_t bytes) {
   return true;
 }
 
-uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_t st) {
-  const size_t n = Pool::round(bytes);
+// A staging slot of `bytes` for the file's `off`, queued as a write of the flush that is open on st: its offset in staging. Waits while
+// staging is full.
+size_t SpillFile::slot(size_t n, size_t off, cudaStream_t st) {
   if (off + n > size_) die("spill: a write of %zu bytes at %zu past the file's %zu", n, off, size_);
   size_t at;
   for (;;) {
@@ -169,15 +170,30 @@ uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_
   }
   if (!pending_.empty() && pend_st_ != st) die("spill: a write on stream %p while writes of stream %p are not flushed", (void*)st, (void*)pend_st_);
   pend_st_ = st;
-  if (pending_.empty()) {  // a flush's first copy: timed from here
+  if (pending_.empty()) {  // a flush's first write: timed from here
     CUDA_CHECK(cudaEventCreate(&start_));
     CUDA_CHECK(cudaEventRecord(start_, st));
     batch_ = 0;
   }
-  CUDA_CHECK(cudaMemcpyAsync(stage_ + at, src, n, cudaMemcpyDeviceToHost, st));
   pending_.push_back(Job{++seq_, at, off, n, nullptr, false});
   batch_ += n;
+  return at;
+}
+
+uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_t st) {
+  const size_t n = Pool::round(bytes);
+  const size_t at = slot(n, off, st);
+  CUDA_CHECK(cudaMemcpyAsync(stage_ + at, src, n, cudaMemcpyDeviceToHost, st));
   return seq_;
+}
+
+// The slot itself, for a caller whose kernels on st write the block where it is written from: no copy to staging. The memory is pinned and
+// mapped for the device; the kernels must be queued on st before the flush (its event is what the writer waits for).
+void* SpillFile::stage(size_t bytes, size_t off, cudaStream_t st, uint64_t* seq) {
+  const size_t n = Pool::round(bytes);
+  const size_t at = slot(n, off, st);
+  *seq = seq_;
+  return stage_ + at;
 }
 
 void SpillFile::begin(cudaStream_t st) {
@@ -240,14 +256,24 @@ void SpillFile::writer() {
   double t_landed = 0;
   for (;;) {
     Job j;
+    size_t run = 1, bytes = 0;  // j and the jobs of its flush that follow it both in the file and in staging: one write (kMergeMax bytes at most)
     {
       std::unique_lock<std::mutex> l(mu_);
       cv_.wait(l, [&] { return stop_ || !q_.empty(); });
       if (q_.empty()) return;  // stopping, and every flushed write is in the file
-      j = q_.front();
+      const Job first = q_.front();
+      bytes = first.n;
+      while (run < q_.size()) {
+        const Job& a = q_[run - 1];
+        const Job& b = q_[run];
+        if (a.last || b.ev != a.ev || b.at != a.at + a.n || b.off != a.off + a.n || bytes + b.n > kMergeMax) break;
+        bytes += b.n, ++run;
+      }
+      j = q_[run - 1];  // the run's last job: its seq is the one done, and the flush's log and events are its when it is the flush's last
+      j.at = first.at, j.off = first.off, j.n = bytes;
     }
     if (j.ev != waited) {
-      CUDA_CHECK(cudaEventSynchronize(j.ev));  // the copies to staging have landed
+      CUDA_CHECK(cudaEventSynchronize(j.ev));  // the blocks are in staging (copied there, or made there by the stream's kernels)
       waited = j.ev;
       t_landed = now_s();
     }
@@ -273,8 +299,10 @@ void SpillFile::writer() {
     }
     {
       std::lock_guard<std::mutex> l(mu_);
-      q_.pop_front();
-      stage_pool_.give_off(j.at, j.n);
+      for (size_t k = 0; k < run; ++k) {
+        stage_pool_.give_off(q_.front().at, q_.front().n);
+        q_.pop_front();
+      }
       done_ = j.seq;
     }
     cv_.notify_all();

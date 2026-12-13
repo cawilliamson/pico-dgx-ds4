@@ -7,6 +7,9 @@ frames and fields this repository added or changed. The layouts in code are `eng
 
 ## Frames added or changed
 
+A front-end skips a frame type it does not know by its length (the header's `size`) and keeps the connection, so an engine newer than
+the front-end never cuts it off.
+
 | Code | Frame | Direction | This repository's part |
 |---|---|---|---|
 | 0x02 | `SUBMIT` | front-end to rank 0 | after the `SubmitHeader`, `{u64 epoch; u32 n_prefix; u32 0}` when `flags & PREFIX` ([below](#a-request-with-only-its-suffix)); then the stop ids and the prompt as before |
@@ -17,9 +20,18 @@ frames and fields this repository added or changed. The layouts in code are `eng
 | 0x84 | `PROGRESS` | rank 0 to front-end | `{u64 req_id; u32 computed; u32 total}` |
 | 0x85 | `STATS` | rank 0 to front-end | `{u32 version; u32 n_fields}`, `u64 field[n_fields]` |
 | 0x86 | `WAIT` | rank 0 to front-end | `{u64 req_id; u32 kind; u32 seconds; u32 text_len; u32 0}`, then the text: a request waits for memory, or no longer does ([below](#a-request-that-waits)) |
+| 0x07 | `PIXELS` | front-end to rank 0 | `{u64 req_id; u32 image; u32 0}`, then the image's `588 x n_h x n_w` bytes: the answer to a `PULL` (version 8, [below](#a-request-whose-images-are-pulled)) |
+| 0x87 | `PULL` | rank 0 to front-end | `{u64 req_id; u32 image; u32 0}`: send this image of a pulling request (version 8) |
+| 0x88 | `CAPS` | rank 0 to front-end | `{u32 max_images; u32 0; u64 max_image_rows}`: what the engine takes, once, right after its second `HELLO` (version 8); version 9 appends `{u64 lease_max_bytes; u64 lease_unit_bytes; u64 pull_window_bytes; u64 text_frame_max_bytes; u32 linger_ms; u32 flags}` (flags bit 0: `HELD` follows) |
+| 0x08 | `STAGE` | front-end to rank 0 | `{u64 req_id; u64 f; u64 e; u64 w; u32 flags; u32 0}`: an image request's memory lease, its whole size (version 9, [below](#a-request-under-a-memory-lease)) |
+| 0x89 | `STAGED` | rank 0 to front-end | `{u64 req_id; u64 f; u64 e; u64 w; u32 state; u32 flags}`: a lease granted, closed or refused (version 9) |
+| 0x09 | `RECONCILE` | front-end to rank 0 | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the front-end holds open on this connection, every 5 s (version 9) |
+| 0x8A | `RECONCILED` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the engine holds open on this connection, the answer to `RECONCILE` (version 9) |
+| 0x8B | `HELD` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 session_id[n]`: every session the engine holds, once at the connect (version 9) |
 
-In the `SubmitHeader`, `flags` adds 8 IMAGES, 16 ABLIT, 32 PIXELS (the images as pixels: [media.md](media.md#the-request-frame-flag-32-pixels))
-and 64 PREFIX to pico-dgx-ds4's 1 SEED, 2 KEEP and 4 LOGPROBS; with PREFIX, `n_prompt` counts the suffix (any number; the built prompt
+In the `SubmitHeader`, `flags` adds 8 IMAGES, 16 ABLIT, 32 PIXELS (the images as pixels: [media.md](media.md#the-request-frame-flag-32-pixels)),
+64 PREFIX and, with PIXELS on a connection of version 8, 128 PIXELS_PULL (the spans and grids only: [below](#a-request-whose-images-are-pulled))
+to pico-dgx-ds4's 1 SEED, 2 KEEP and 4 LOGPROBS; with PREFIX, `n_prompt` counts the suffix (any number; the built prompt
 needs one id). In the `DoneHeader`, `reason` adds 5 TOO_LARGE, 6 PREFIX_GONE and, on a connection of version 7, 7 REFUSED, 8 TOO_LONG and
 9 UNAVAILABLE ([below](#a-request-the-engine-will-not-run)); `prompt_tokens` is the whole prompt's count
 (with PREFIX, `n_prefix + n_prompt`); `queue_us` includes a long prompt's wait in the queue, and `prefill_us` a long prompt's
@@ -46,7 +58,7 @@ engine nothing while nobody watches.
   session or restored from the disk tier), `computed` how many of them are done. The front-end takes the
   change in `computed` as the prefill rate. A request that reuses the whole prompt sends none.
 - `STATS_REQ` asks for one `STATS`. The front-end sends it once a second while the dashboard has been requested in
-  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (115), then `n_fields` u64 in this
+  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (125), then `n_fields` u64 in this
   order. The chunk pool ([engine.md](engine.md#the-chunk-pool); rank 0's counts, every rank's being the same):
   `pool_numbers`, `pool_free`, `pool_held` (named by a conversation's caches or bookmarks), `pool_shared` (named by
   more than one: shared beginnings), `pool_reserved` (kept for the running responses' horizons, not yet held),
@@ -60,7 +72,7 @@ engine nothing while nobody watches.
   prompts waiting); then `keep_days` and `extend` (CONFIG's; 0 or 1), `ctx_limit` (the longest context a request may
   use at the time of the frame: the start window, at most 1,048,576 with `extend` 0) and `ranks` (the Sparks the
   engine runs on, each holding the same pool and disk tier); `image_numbers` (numbers the running requests' image rows
-  hold, 204 rows each, freed when each request ends: [vision.md](vision.md)); then the Engram row cache, a borrower of
+  hold, each rank its quarters of 819 rows a number, freed when each request ends: [vision.md](vision.md)); then the Engram row cache, a borrower of
   the pool's memory (rank 0's; its size is every rank's): `engram_cache_bytes` (its slots, the display reservation's
   included), `engram_groups` (groups of the pool its block holds), `engram_pending_mib` (the size a change not yet landed
   goes to; 0 none), `engram_lookups`, `engram_hits`, `engram_lend_ok_total`, `engram_lend_failed_total` (a failed change
@@ -75,7 +87,7 @@ engine nothing while nobody watches.
   in flight), `held_idle` (on idle lines), `held_with_image` (of stored conversations, with an image on the SSD), `held_without_image`,
   `held_unwritten` (mapped ahead of a line's saved end, no request in flight on it), `held_bookmarks`, `held_image_rows` and `held_shared`
   (named more than once, by conversations, bookmarks or image rows), then the standstill's parks: `park_total` (requests parked on the
-  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. A front-end
+  SSD since the start) and `park_return_total` (parked requests that went on), `ids_held_bytes` (the buffers of the server's token ids in memory: their capacity, the figure `--ids-host-mib` caps; `ids_host_bytes` stays the positions held x 4), then the image encoder's: `encode_us_total` (rank 0's encode commands' own time since the start, microseconds: each block range's run, never a wait for pixels) and `encode_images_total` (images finished), `encode_gap_max_us` (the most encoder time between two decode steps), `encode_beside_us_total` (the encoder's own time beside decode) and `encode_equiv_us_total` (that work's in-place time by the encoder's cost model), then the memory lend's: `leases_open`, `lease_bytes` (the open leases' F + E + W granted), `lease_asks_waiting` and `lease_groups` (the store's groups lent for images) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. Then the SSD copies made in pauses that already existed, since the start: `rest_copies_total` (pauses at a request's end or an arrival's admission that wrote something), `rest_copy_units_total` (the units they wrote: a cache piece's quarter or a window bookmark's slice is one, an end bookmark's two), `rest_copy_us_total` and `rest_copy_max_us` (the time those pauses gained in all, and the longest one, microseconds), and the same four for a consumer that was short and found only cache with no copy on the SSD: `take_copies_total`, `take_copy_units_total`, `take_copy_us_total`, `take_copy_max_us`. Nothing is written during a decoding run. A front-end
   reads as many fields as it knows and takes missing ones as 0; within a version fields are only ever appended, and a
   front-end reads only its own version. An `il_share` of 0 means an engine without interleaved prefill.
 - `HELLO`'s `keep_positions` (version 4) is what the engine can keep of conversations: its pool and its disk tier, 5
@@ -88,11 +100,11 @@ engine nothing while nobody watches.
   unused this long is dropped), `extend` (0 or 1: whether a conversation may grow past 1,048,576 positions, see
   "Context past 1M"), `engram_mib` (the Engram row cache's size in MiB, the display reservation's included; groups of
   the pool are handed to it or taken back at a run boundary, and a size larger than the pool can lend is cut). A frame
-  of 9 fields, of version 2 (8 fields) or 1 is accepted. The engine's struct has 16 fields: after `engram_mib`, four reserved
-  for a per-Spark Engram size (not read), one read only by fault builds, and `lossy` (the 16th: 0 or 1, the batch-aware lossy MoE
+  of 9 fields, of version 2 (8 fields) or 1 is accepted. The engine's struct has 17 fields: after `engram_mib`, four reserved
+  for a per-Spark Engram size (not read), one read only by fault builds, `lossy` (the 16th: 0 or 1, the batch-aware lossy MoE
   re-route, not recommended: applied after the step that is running, one command to every rank, the kernels reading it when a
-  step runs, so no step graph changes; [batching.md](batching.md#the-lossy-moe-re-route)); the front-end sends 16, fields 10
-  to 14 as -1. A field below 0, or one not sent, keeps its
+  step runs, so no step graph changes; [batching.md](batching.md#the-lossy-moe-re-route)) and `test_loan_gate` (the 17th, read only by
+  fault builds); the front-end sends 16, fields 10 to 14 as -1. A field below 0, or one not sent, keeps its
   value; the engine checks each against its flag's range and ignores one outside it, applies the rest before its next
   scheduling decision, and the next `STATS` shows what it runs. The settings last until the engine restarts. The
   front-end sends it only for a signed-in dashboard's change ([dashboard.md](dashboard.md)); an engine without it
@@ -120,8 +132,8 @@ reaches the window ends with reason `context`. The setting is read when a reques
 
 ## A request with only its suffix
 
-This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4, 5, 6 and 7. The engine's own
-`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5, 6 or 7 it sends a second `HELLO` answering that version. A
+This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4 to 9. The engine's own
+`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 to 9 it sends a second `HELLO` answering that version. A
 connection of version 6 or 7 gets everything one of version 5 gets. On a connection of
 version 4 nothing changes: `DONE` is the 56 bytes and the error text, and a `SUBMIT` with `PREFIX` is a malformed frame (the engine closes
 the connection, as it does for any malformed frame). On a connection of version 5 every `DONE` of a request that ran carries the 16-byte
@@ -175,8 +187,8 @@ memory gets a `WAIT` when its wait begins, again when the reason changes (a reas
 every 30 s while it lasts; `kind` is 1 window (the memory of a longer window cannot be made yet), 2 pool (the pool has no chunks for its
 start, its reservation's growth or its return), 3 slot (no line to be had) or 4 parked (it went to the SSD in a standstill, so that
 others can finish); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
-wait. The engine ends no request for waiting. The front-end says version 7 first, then 6, 5 and 4 when an engine closes the connection at
-the version it says.
+wait. The engine ends no request for waiting. The front-end says version 9 first, then 8, 7, 6, 5 and 4 when an engine closes the connection
+at the version it says.
 
 ## A request the engine will not run
 
@@ -195,3 +207,84 @@ it, and its `DONE` has no `DoneTail`. On a connection of version 4, 5 or 6 each 
 
 A streamed request has its stream open (a 200) by the time the engine answers: the stream ends with the route's error event carrying the
 same type, message and code.
+
+## A request whose images are pulled
+
+This belongs to protocol version 8 (`kVersionPull`); a connection of version 8 gets everything one of version 7 gets. Its purpose is
+DeepSeek's limits (api-docs.deepseek.com/guides/vision): up to 600 images a request, which no single frame should carry. Right after the
+engine's second `HELLO` comes `CAPS`: `max_images` (600) and `max_image_rows`, the image rows one request may take (the engine's
+`--max-image-rows`, 614,400 by default: 600 images of 1,024 rows; its start check sizes the store for one such request). A version-7
+front-end is never sent `CAPS` (a `HELLO` with more bytes would be refused by it), and a version-7 engine closes the version-8 `HELLO`,
+so the front-end falls back and sends whole frames under the old limits.
+
+- A `SUBMIT` with `PIXELS | PIXELS_PULL` carries, after the prompt, `u32 n` (1 to 600), the `n` spans and the `n` grids (`u16 n_h,
+  u16 n_w`, the array padded to 8 bytes), and no pixels. `PIXELS_PULL` without `PIXELS`, or on a connection older than version 8, is
+  malformed (the connection closes). A whole frame (rows, or `PIXELS` with its bytes) carries at most 100 images on every version, so
+  the frame's bound (`kMaxFrame`) is unchanged. A request whose spans take more rows than `max_image_rows` ends `REFUSED`.
+- The engine asks for an image with `PULL` when its read is about to need it: the next two images not yet encoded whose spans end after
+  the read's current position, asked again as each is encoded (an image wholly before the restart point is never asked for; a read again
+  from position 0 asks again for what it needs). The front-end answers each with `PIXELS`: the image's bytes exactly as its grid makes
+  them, `588 x n_h x n_w`, no padding. A `PIXELS` frame for a request that ended, for an image not asked for, or one already received is
+  read and dropped; one whose length is not its grid's ends that request with `DONE{reason = ERROR}` (the connection lives). An image the
+  front-end cannot give (its worker's answer is not the image it planned) cancels the request, whose `DONE` then carries that error.
+- The engine never waits for an image. A unit whose first image is not in yet does not run: the read is pending at that image, its asks
+  stay out, and the engine goes on with the decoders, arrivals and other prompts (with nothing to do it sleeps until a `PIXELS` frame or
+  another frame comes, at most 50 ms at a time); nothing is owed to the decoders for a pending read. A unit is sized only once its first
+  image is in, and runs the images from it that are in. A pulling request that would be read whole (interleaving off, `--exact`, or the
+  gap rule) but whose images are not all in is read in two phases: each image is encoded as a unit of its own once it is in (the decoders
+  and arrivals go on between units and while it is pending), then the prompt is read whole, encoding nothing and waiting for nothing:
+  the same bytes as a whole read. One the gap rule reads in pieces is read in pieces. An image asked for and not received within `--pull-timeout-s` (120 by default) ends its request with
+  `DONE{reason = ERROR}` ("image k's pixels did not arrive within 120 s"), its room given back, the connection alive. A `HELLO` that
+  changes a version-8 connection's version ends that connection's pulling requests with `DONE{reason = ERROR}`.
+- A pulling request's image rows go back to the store at the end of its read (the decode never reads them); a read again (a resume whose
+  state was lost) reserves, takes and pulls anew what it reaches. A read takes the rows of the images it reaches only, those whose spans
+  end after its restart point: a follow-up turn whose restart is past all but its newest image takes that image's rows, and one whose
+  restart is past every span takes none (it neither waits for their room nor makes any); should its restart turn out lower than its
+  history offered at admission, the rows of the images it then reaches are asked for at its start, their room counted then.
+- The front-end sends a pulling `SUBMIT` only on a connection that said version 8 and sent its `CAPS`: a request planned for a version-8
+  engine that meets one of version 7 (a rollback) fails alone, and the connection lives.
+
+## A request under a memory lease
+
+This belongs to protocol version 9 (`kVersionLease`); a connection of version 9 gets everything one of version 8 gets. An image request's
+memory is lent by the engine's store for that request alone, and given back when it ends, so nothing is reserved for images while none is
+in flight ([media.md](media.md#the-memory-lend)). The engine leases only when its `CAPS` name `lease_max_bytes > 0`: an engine run
+without `--leases` says version 9 with `lease_max_bytes` 0, the front-end stages nothing there (and such an engine answers any `STAGE`
+granted as asked). An engine that lends refuses the images of a request from an older connection, and rows sent as rows (`FLAG_IMAGES`)
+from any connection, version 9 included: no lease accounts for them. Rows sent as rows are served by an engine run without
+`--vision-weights` (the container encoder's path), which lends nothing.
+
+- A lease has three sizes, in bytes: F, what the front-end holds for the request on rank 0's Spark (its body's copies, its records, its URL
+  images' downloads); E, rank 0's frames of the request's pixels (the engine's pull window, `pull_window_bytes`); W, what the request's
+  calls may hold at once on each media worker. `STAGE` always carries the whole sizes, never a change; all three 0 closes the lease.
+  Its `req_id` is the request's: the lease is opened before the request's `SUBMIT`, which carries the same id.
+- Every `STAGE` that grows a lease is answered: `STAGED` granted (state 1) with the sizes held, once the store has lent them (the request
+  waits, and its client sees no error; a `WAIT` of kind 5 says why), or refused (state 4). A `STAGE` that does not grow, and a shrink, are
+  answered granted at once. Grants go oldest lease first, and room is kept for the oldest lease that has no `SUBMIT` yet and may still grow.
+- The final size (`flags` 1, `STAGE_FINAL`) goes right before the `SUBMIT`; the front-end waits for its answer and sends the `SUBMIT` only
+  once it is granted. After the `SUBMIT` a lease never grows. A pulling `SUBMIT` whose lease the engine does not hold (after the earlier
+  `STAGE`s of its connection) ends at once with `DONE{reason = ERROR}`.
+- A refusal ends the lease: everything it held goes back, and the front-end sends nothing more for it. `STAGED` refused with `flags` 2
+  means the engine could not lend it now (the media workers' memory limits could not be set): the front-end answers 503. Without it the
+  lease was past `lease_max_bytes`: 413. The front-end checks `lease_max_bytes` itself before every growth and the final size, and answers
+  413 without staging.
+- The lease holds F, E and W to the request's `DONE`, which ends it (`STAGED` closed, state 3): the engine may read a request's images
+  again until then. A lease whose `SUBMIT` does not come within 120 s of its first `STAGE`, or of the last `RECONCILE` that named it, ends.
+  `STAGED` state 2 (the read's end) is sent by older engines only and means nothing now; a `PIXELS` frame with `flags` 1 (no bytes) fails
+  its request.
+- `RECONCILE`, every 5 s on a connection of version 9, an empty list too, names the leases the front-end holds open; the engine ends a lease
+  of the connection that two lists running left out, then answers `RECONCILED` with the leases it holds open (one missed once included).
+  The front-end ends a lease of the list it sent that two answers running left out (an ask still waiting is answered 503). Frames keep their
+  order on the connection, so a lost frame never keeps a lease alive on either side. A list whose length is not its count closes the
+  connection.
+- `HELD`, once at each connect of version 9, right after `CAPS` and before the engine reads any `SUBMIT` of the connection: the session
+  ids (as `SUBMIT` names them) of every session the engine holds at that moment, in memory, split or on its disk tier, the ones kept over
+  a restart included. `CAPS` says it follows (`flags` bit 0). The engine sends it only once its kept sessions are loaded; an engine that
+  stops before then sends none and closes the connection, so a front-end never forgets its sessions for a start that stopped. The
+  front-end plans no request before it has come, and
+  forgets the sessions of its table the list leaves out (a start that kept none: a new binary, other settings), so a repeated prompt is
+  never sent as the continuation of a conversation the engine does not have. Two kinds it keeps until their request ends: a session a
+  request in flight is using, and the base a running fork reads from. When `CAPS` says `HELD` follows, the front-end waits for it however
+  long the engine's start takes (600 s at most, then it logs that and serves with its table as it is); requests wait for the connection
+  meanwhile. A `CAPS` without the flag (an engine that sends no `HELD`) is served at once, with the table as it is. A list whose length is
+  not its count closes the connection.

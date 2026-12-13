@@ -26,7 +26,7 @@ file; `python3 engine/weights/toc.py FILE` prints a file's exact size). An engin
 version, so after an upgrade that changes the version the files are cut again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)).
 
 Measured on the four Sparks at start, against the same build with the copies kept: the embedding cut gives the store 0.98 GiB a
-rank, outputs are bit-equal and the store's digests equal on the four ranks (README, [Weights and copies](../README.md#weights-and-copies);
+rank, outputs are bit-equal and the store's digests equal on the four ranks (README, [Weights and kernels](../README.md#weights-and-kernels);
 tests `embed_shard_test`, `dsw_dest_test`).
 
 ## The vision files

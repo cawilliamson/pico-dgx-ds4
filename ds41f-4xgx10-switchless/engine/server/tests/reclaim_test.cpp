@@ -176,6 +176,50 @@ int main() {
     eq(reclaim::run_snaps(1024, 64, 1024, 0), 0, "starting on a multiple: that one is not taken again");
     eq(reclaim::run_snaps(1000, 64, 0, 7), 0, "no bookmarks when snap_every is 0");
     eq(reclaim::run_snaps(1020, 0, 1024, 7), 0, "no tokens, no bookmark");
+    // prompts first: a consumer short of numbers has the cache at rest copied for exactly what it lacks (red on the old rules: nothing)
+    eq((int)reclaim::copy_need(72, 0, 0, 2568), 72, "red: a request of 72 numbers, nothing spare, nothing copied, 2,568 uncopied at rest: 72 are copied");
+    eq((int)reclaim::copy_need(72, 30, 20, 2568), 22, "red: only what the spare numbers and the copied cache do not cover");
+    eq((int)reclaim::copy_need(72, 100, 0, 2568), 0, "nothing lacking: nothing copied");
+    eq((int)reclaim::copy_need(72, 0, 0, 40), 40, "red: never more than there is (the consumer then asks the next tier for the rest)");
+    eq((int)reclaim::copy_need(72, 0, 0, 0), 0, "no uncopied cache: nothing to copy");
+    // the copy's command names the consumer's own conversation and its fork base, so the store does not copy them for this take (red on the
+    // old rules: none named, and the consumer's own conversation, the least recently used after a pause, was copied first)
+    eq((int)reclaim::copy_pins({7, 3}).size(), 2, "red: the consumer's own conversation and its base are named in the copy's command");
+    eq((int)reclaim::copy_pins({}).size(), 0, "a consumer with no conversation (a tenant's take) names none");
+    // a bookmark's room is asked before every run: its copy is a batch, so the pause does not come before every run (red on the old rules)
+    eq((int)reclaim::copy_batch(72, 2568, true), 72, "a request that waits has exactly its lack copied");
+    eq((int)reclaim::copy_batch(6, 2568, false), 32, "red: a bookmark's room of 6 numbers has a batch of 32 copied");
+    eq((int)reclaim::copy_batch(6, 20, false), 20, "red: never more than there is");
+    eq((int)reclaim::copy_batch(50, 2568, false), 50, "a larger lack is copied whole");
+    eq((int)reclaim::copy_batch(0, 2568, false), 0, "nothing lacking: nothing copied");
+    {
+      // 100 decoding runs on a store whose only cache at rest is uncopied, each run's bookmarks taking 6 numbers of what was copied
+      int64_t clean = 0, uncopied = 2568;
+      int pauses = 0;
+      for (int run = 0; run < 100; ++run) {
+        const int64_t need = reclaim::copy_batch(std::min<int64_t>(uncopied, std::max<int64_t>(0, 6 - clean)), uncopied, false);  // the lack, then the batch
+        if (need > 0) ++pauses, clean += need, uncopied -= need;
+        clean -= std::min<int64_t>(clean, 6);
+      }
+      std::printf("     100 runs each taking 6 numbers of bookmark room from uncopied cache: %d copy pauses\n", pauses);
+      eq(pauses <= 20 ? 1 : 0, 1, "red: at most one copy pause in five runs for the bookmarks' room (not one before every run)");
+    }
+    // a request's end releases the line's reservation before it takes the end bookmark (red on the old rules: the bookmark first)
+    eq(reclaim::unreserve_before_end_bookmark() ? 1 : 0, 1, "red: the finished request's reservation is released before its end bookmark is taken");
+    // the room is asked for what the run can cross, not for the whole reply (red on the old rules: max_new)
+    eq(reclaim::run_reach(32000, 3, 8, 1024), 24, "red: a run of 3 steps of at most 8 positions reaches 24 positions, whatever max_new");
+    eq(reclaim::run_reach(10, 3, 8, 1024), 10, "never more than max_new");
+    eq(reclaim::run_reach(32000, 0, 8, 1024), 2048, "red: a run with no step limit: two bookmarks' worth");
+    eq(reclaim::run_reach(0, 3, 8, 1024), 0, "no tokens, no reach");
+    {
+      int whole = 0, run = 0;  // 8 decoders at max_new 32,000, the measured load's shape
+      for (int k = 0; k < 8; ++k) {
+        whole += reclaim::run_snaps(100000 + 300 * k, 32000, 1024, 9);
+        run += reclaim::run_snaps(100000 + 300 * k, reclaim::run_reach(32000, 3, 8, 1024), 1024, 9);
+      }
+      eq(whole >= 8 * 31 ? 1 : 0, 1, "8 decoders' whole replies cross 248 bookmarks or more (what every run asked room for)");
+      eq(run <= 8 ? 1 : 0, 1, "red: the same 8 decoders in a run of 3 steps cross at most one bookmark each");
+    }
   }
 
   // ---- the lines of 32 idle sessions, a window wanted: no holder detaches (the pool moves what sits above the top)
@@ -220,6 +264,11 @@ int main() {
     check(!reclaim::park_may_resume(1, true), "red (control: old rule: always): a holder that waits to grow keeps the parked flight parked");
     check(!reclaim::park_may_resume(0, false), "red (control: old rule: always): the pool that cannot hold its need keeps it parked");
     check(reclaim::park_may_resume(0, true), "no holder waits and the pool holds the need: it comes back");
+    // a prompt read that waits for the store's room for its image rows is someone to leave room for
+    check(reclaim::park_pick({40}, true, true) == 0, "one decoder waiting beside a reader that waits for room is parked (disk tier)");
+    check(reclaim::park_pick({40}, false, true) == -1 && reclaim::park_pick({}, true, true) == -1,
+          "no disk tier, or no decoder waiting: nothing is parked");
+    check(!reclaim::park_may_resume(0, true, true), "a parked flight stays parked while the reader waits for room");
     check(!reclaim::ext_end_due(1.9, 10) && reclaim::ext_end_due(2.0, 10), "red (control: never under old rules): not before 2 s, then due");
     check(!reclaim::ext_end_due(5, 1.9) && reclaim::ext_end_due(5, 2.0), "at most one every 2 s");
   }

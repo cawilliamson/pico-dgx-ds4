@@ -223,7 +223,7 @@ static MoveResult h4_move(int rank, bool odd_stamps, const std::string& dir) {
   Nums f;
   R.core->take_nums(0, R.alloc.free_below(top), &f);  // the rest of the numbers below the cut
   make(1, 1, 20000);                                  // B, stored, in the cut
-  R.core->img_take(7, 1000, -1);                      // a flight's five numbers, in the cut
+  R.core->img_take(7, 4 * model::imgrows::kPerNumber + 1, -1);  // a flight's five numbers, in the cut
   Nums back(f.begin() + 100, f.begin() + 108);
   R.core->give_nums(back);                            // eight plain free numbers below the cut
   for (int i = 0; i < 2; ++i) {                       // and two ghosts

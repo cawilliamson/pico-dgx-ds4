@@ -1,6 +1,7 @@
 // The image encoder's work area: tenant 3 of the pool (lend.h's table, tenant.h's driver). The area is device memory, Required, two
 // groups, taken once by the start's hand-over (main.cpp), before any request and before kept conversations are read back, and held
-// while the engine runs: no idle timer, no give-back, never named by next_victim. Its body is a thread of its own that allocates the
+// while the engine runs: no idle timer, no give-back, never named by next_victim (with --leases: taken at the first image request and
+// given back after the linger, serve.cpp lease_tick; the old block is freed on the engine thread). Its body is a thread of its own that allocates the
 // block, zeroes every byte and synchronises before it reports Done, so the hand-over's last reading (MemAvailable on every rank) is
 // taken after the memory is really used. A rank that cannot make it fails the change on every rank (the driver's agreement): the
 // groups are back in the pool and the engine serves text, answering a pixel request with an error (vision_state 2). A pool whose room
@@ -12,7 +13,9 @@
 #include <cstring>
 
 #include "common/alloc_seal.h"
+#include "comm/collectives.h"
 #include "model/impl.h"
+#include "vision/vit_overlap.h"
 #include "vision/vit_rank.h"
 
 namespace model {
@@ -64,19 +67,32 @@ struct VitBody {
     CUDA_CHECK(cudaGetDevice(&V.device));
     V.before = V.cur.load();
     V.st = 1;
+    // The old block is freed HERE, on the engine thread, at the command's place in the stream: the same point on every rank (as the
+    // prefill rows' drop, rows_lend.cu). A cudaFree on the body's own thread synchronises the whole device and holds back this rank's
+    // launches at a time no other rank shares, while the other ranks' steps wait for them in their collectives (the prefill loan
+    // hangs this way). With --leases the areas are given back while the engine serves. Nothing reads the area now: the drain below ends
+    // every image queued beside decode, and the give-back begins only when no request may encode.
+    if (V.area) {
+      // the synchronise waits for the encoder's gathers too, which spin for the other ranks' workers: every image queued beside decode
+      // ends first, here (tenant_lend drains nothing itself). Every rank is at this command's place.
+      m.vit_drain(0);
+      cudaDeviceSynchronize();
+      cudaFree(V.area);
+      V.area = nullptr;
+      V.cur = 0, V.area_bytes = 0;
+    }
+    if (!bytes) {  // a give-back: nothing more to do, Done at the next poll
+      V.st = 2;
+      return true;
+    }
     bool refuse = false;
 #ifdef DSGB10_TEST_FAULTS
-    refuse = bytes > 0 && vit_fault(m.rank, "alloc");
+    refuse = vit_fault(m.rank, "alloc");
 #endif
     Model::Impl::Vit* v = &V;  // the body object is a temporary of the command; the block lives in the Impl
     v->th = std::thread([v, bytes, refuse] {
       cudaSetDevice(v->device);
       bool ok = true;
-      if (v->area) {
-        cudaFree(v->area);
-        v->area = nullptr;
-        v->cur = 0, v->area_bytes = 0;
-      }
       if (bytes && refuse) {
         ok = false;
       } else if (bytes) {
@@ -144,7 +160,15 @@ int Model::Impl::vit_tenant_lend(int phase, int64_t mib, bool capped) {
   return phase == kLendBegin ? drv.begin(lend::kTenantWork, b, (uint64_t)std::max<int64_t>(mib, 0) << 20, capped) : drv.poll(b);
 }
 
-uint64_t Model::vision_area_bytes() { return scratch_off() + vit::digest_scratch_bytes(1024); }
+uint64_t Model::vision_one_area_bytes() { return scratch_off() + vit::digest_scratch_bytes(1024); }
+// [area 0][area 1][the unit's vote sums, one word an image], each 256-aligned
+uint64_t Model::vision_out_off() {
+  const uint64_t one = (vision_one_area_bytes() + kAlign - 1) / kAlign * kAlign;
+  const uint64_t sums = ((uint64_t)kVitUnitMax * 8 + kAlign - 1) / kAlign * kAlign;
+  return (uint64_t)kVitAreas * one + sums;
+}
+// [area 0][area 1][the unit's vote sums][the encoder beside decode's output slots], each 256-aligned
+uint64_t Model::vision_area_bytes() { return vision_out_off() + (uint64_t)kVitOutSlots * kVitOutSlotBytes; }
 
 void Model::set_vision(const vit::DevWeights* w) {
   Impl& I = *d_;
@@ -153,8 +177,25 @@ void Model::set_vision(const vit::DevWeights* w) {
   if (!I.vit.stage) {
     I.vit.stage = halloc<uint8_t>(kVitStageBytes);
     CUDA_CHECK(cudaEventCreateWithFlags(&I.vit.stage_ev, cudaEventDisableTiming));
+    // two images in flight (vit_unit): slot 1's staging buffer, the slots' streams and the unit's comm stream at the greatest
+    // priority (as the engine's other comm streams: model.cu, prefill.cu), its fork and join events
+    I.vit.stage1 = halloc<uint8_t>(kVitStageBytes);
+    CUDA_CHECK(cudaEventCreateWithFlags(&I.vit.stage1_ev, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&I.vit.fork_ev, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&I.vit.join_ev, cudaEventDisableTiming));
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    for (auto& s : I.vit.vs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&I.vit.vcomm, cudaStreamNonBlocking, hi));
+    // every kernel the encoder and its gathers launch, loaded now: CUDA loads a kernel at its first launch (lazy loading), and a load
+    // may serialize kernel execution, so none may first be launched inside a unit beside a spinning gather (a
+    // hang of exactly this shape). A fresh engine's first request may be an image, with no collective run yet.
+    vit::load_kernels();
+    comm::load_kernels();
   }
   if (!I.tenants.find(lend::kTenantWork)) I.tenants.add(lend::kTenantWork, lend::kKindDevice, lend::kRequired);
+  // image staging (tenant 2): the image requests' leases, outside the engine, on demand; idle while no lease is open (the server)
+  if (!I.tenants.find(lend::kTenantMedia)) I.tenants.add(lend::kTenantMedia, lend::kKindOutside, lend::kOnDemand);
 }
 
 int Model::vision_state() const {
@@ -162,6 +203,10 @@ int Model::vision_state() const {
   if (!I.vit.w) return 0;
   const lend::Tenant* t = I.tenants.find(lend::kTenantWork);
   return t && t->groups > 0 && I.vit.area && I.vit.area_bytes >= vision_area_bytes() ? 1 : 2;
+}
+
+void Model::vision_areas_on_demand() {
+  if (lend::Tenant* t = d_->tenants.find(lend::kTenantWork)) t->standing = lend::kOnDemand;
 }
 
 uint64_t Model::vision_area_held() const { return d_->vit.area ? d_->vit.area_bytes : 0; }

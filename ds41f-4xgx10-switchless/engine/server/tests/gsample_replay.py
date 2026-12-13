@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""G3: the Gumbel sampler's truncated pick on the engine, replayed on the host, and its distribution (DSGB10_GSAMPLE).
+"""gsample_gates.sh g3: the Gumbel sampler's truncated pick on the engine, replayed on the host, and its distribution (DSGB10_GSAMPLE).
 
   rows LOG --seed S [--temperature 1.0] [--top-p 0.95] [--min-rows 6000] [--control]
       LOG is a DSGB10_STEP_LOG file of ONE seeded request (DSGB10_GSAMPLE=2, DSGB10_FORCE_NTOP=20: every row carries its top 20 ids and

@@ -236,6 +236,9 @@ void embed_send(const bf16* shard, int rank, const int* tokens, int M, bf16* par
 void embed_pick(const bf16* recv, int rq, const int* tokens, int n, bf16* x, float* pre_mix, cudaStream_t s);
 // vision: rows [R][kDim] (bf16, may be pinned host memory) into the 4 hc copies of x's first R rows
 void inject_rows(const bf16* rows, int R, bf16* x, cudaStream_t s);
+// vision: rows j0 .. j0 + R of this rank's rows from their four quarters, q = the all-to-all's output (rank k's block
+// of rq rows of 1280 at q + k * rq * 1280), into the 4 hc copies of x's first R rows: the bytes inject_rows writes from whole rows
+void inject_quarters(const bf16* q, int rq, int j0, int R, bf16* x, cudaStream_t s);
 
 // The attention input projections' all-gather. Each rank's block (bytes_per_rank) is
 // [qa R x 320 bf16 | kv R x 128 bf16 | ckv R x 128 f32 | csc R x 128 f32]; ncomp = 0 (no compressor),

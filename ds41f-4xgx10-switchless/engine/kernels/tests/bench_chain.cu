@@ -12,6 +12,14 @@
 //   bench_chain [--rows R (1..64; past 16: --experts U, variants wide/wmoe/wdense/hgemm)] [--experts U] [--routes FILE [--windows N]] [--scales L] [--head NPY]
 //               [--rounds N] [--variants a,b,...] [--ar-us 14] [--arf-us 18] [--ag-us 18] [--mix-us 49.5]
 //               [--prefer-shared (cudaFuncCachePreferShared, device-wide)]
+//               [--beside-vit N [--beside-sms S] [--beside-images K]]
+//
+// --beside-vit N: the image encoder's work beside the decode steps. A thread runs a rank's share
+// of the encoder's 32 blocks (its GEMMs, 4-head attention, norms, rope, swiglu, adds, at N patches, deterministic data) image after image on
+// a stream of the LOWEST priority, inside a green context of S SMs (--beside-sms S > 0) or on the whole GPU (S = 0: plain sharing, the
+// control, which harms decode). Printed, against the same run alone: the step's median and mean, an image's
+// time, and the bits: a hash of the chain's logits after its last replay and of the encoder's last output, alone and beside (they must be
+// equal: concurrency may change timing, never a value).
 //
 // The bundle (master 2812072) as the engine runs it: --scales L gives the pool's experts layer L's real
 // scales (its first 96 experts' in MS_FILE, default rank 0's file), which the MoE reads through their 1-bit
@@ -45,6 +53,11 @@
 #include "kernels/dsk.h"
 #include "kernels/tests/dsw_read.h"
 #include "kernels/tests/npy.h"
+#include "vision/vit.h"
+#include <atomic>
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <thread>
 
 namespace dsk {  // kernel names as kprof.py shortens them (dsk::<unnamed>::)
 namespace {
@@ -200,7 +213,100 @@ struct Opts {
         argmax_us = 12;
   std::string routes, head;
   std::vector<std::string> variants = {"base"};
+  int beside_n = 0, beside_sms = 0, beside_images = 8;  // --beside-vit N, --beside-sms S, --beside-images K
 };
+
+// ---- the encoder beside the steps (--beside-vit) ----
+#define CU_CHECK(x)                                                                         \
+  do {                                                                                      \
+    CUresult r_ = (x);                                                                      \
+    if (r_ != CUDA_SUCCESS) die("bench_chain: %s failed (CUresult %d)", #x, (int)r_);       \
+  } while (0)
+
+// A stream of the lowest priority, in a green context of `sms` SMs (> 0) or on the whole GPU (0). *ctx: the green context's own context
+// (made current in the thread that allocates and launches the encoder's work; nullptr: the primary one).
+cudaStream_t beside_stream(int sms, CUcontext* ctx) {
+  *ctx = nullptr;
+  int lo = 0, hi = 0;
+  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));  // lo: the least priority (the greatest number)
+  if (sms <= 0) {
+    cudaStream_t s;
+    CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, lo));
+    std::printf("beside: the encoder on a lowest-priority stream sharing every SM (the control)\n");
+    return s;
+  }
+  int d = 0;
+  CUDA_CHECK(cudaGetDevice(&d));
+  CUdevice dev;
+  CU_CHECK(cuDeviceGet(&dev, d));
+  CUdevResource all{}, part{}, rest{};
+  CU_CHECK(cuDeviceGetDevResource(dev, &all, CU_DEV_RESOURCE_TYPE_SM));
+  unsigned nb = 1;
+  CU_CHECK(cuDevSmResourceSplitByCount(&part, &nb, &all, &rest, 0, (unsigned)sms));
+  CUdevResourceDesc desc;
+  CU_CHECK(cuDevResourceGenerateDesc(&desc, &part, 1));
+  CUgreenCtx g;
+  CU_CHECK(cuGreenCtxCreate(&g, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM));
+  CUstream cs;
+  CU_CHECK(cuGreenCtxStreamCreate(&cs, g, CU_STREAM_NON_BLOCKING, lo));
+  CU_CHECK(cuCtxFromGreenCtx(ctx, g));
+  std::printf("beside: the encoder in a green context of %u SMs (of %u; asked %d), lowest priority\n", part.sm.smCount, all.sm.smCount, sms);
+  return (cudaStream_t)cs;
+}
+
+__nv_bfloat16* vit_buf(size_t n, float scale, uint64_t seed) {
+  std::vector<__nv_bfloat16> h(n);
+  uint64_t s = seed;
+  for (auto& x : h) s ^= s << 13, s ^= s >> 7, s ^= s << 17, x = __float2bfloat16(scale * (float)(int32_t)(s >> 32) / 2147483648.0f);
+  __nv_bfloat16* p;
+  CUDA_CHECK(cudaMalloc(&p, n * 2));
+  CUDA_CHECK(cudaMemcpy(p, h.data(), n * 2, cudaMemcpyHostToDevice));
+  return p;
+}
+
+// A rank's share of the encoder's 32 blocks at n patches (bench_vit's "a rank's share of one block": 2 norms, wqkv, rope, attention of 4
+// heads, wo, add, w1, swiglu, w2, add), on deterministic data. Each image starts from the same input, so its output is a pure function
+// of the data.
+struct VitWork {
+  int n = 0;
+  __nv_bfloat16 *x0 = nullptr, *x = nullptr, *qkv = nullptr, *o = nullptr, *h = nullptr, *g = nullptr, *nrm = nullptr, *wq = nullptr,
+                *bq = nullptr, *wo = nullptr, *bo = nullptr, *w1 = nullptr, *b1 = nullptr, *w2 = nullptr, *b2 = nullptr, *wn = nullptr;
+  float* cs = nullptr;
+  explicit VitWork(int n_) : n(n_) {
+    x0 = vit_buf((size_t)n * 1024, 1.0f, 11), x = vit_buf((size_t)n * 1024, 1.0f, 12), qkv = vit_buf((size_t)n * 768, 0.f, 13);
+    o = vit_buf((size_t)n * 256, 0.f, 14), h = vit_buf((size_t)n * 1408, 0.f, 15), g = vit_buf((size_t)n * 704, 0.f, 16);
+    nrm = vit_buf((size_t)n * 1024, 0.f, 17);
+    wq = vit_buf(768 * 1024, 0.05f, 21), bq = vit_buf(768, 0.05f, 22), wo = vit_buf(256 * 1024, 0.05f, 23), bo = vit_buf(256, 0.05f, 24);
+    w1 = vit_buf(1408 * 1024, 0.05f, 25), b1 = vit_buf(1408, 0.05f, 26), w2 = vit_buf(256 * 2816, 0.05f, 27), b2 = vit_buf(256, 0.05f, 28);
+    wn = vit_buf(1024, 0.3f, 29);
+    CUDA_CHECK(cudaMalloc(&cs, (size_t)n * 128 * 4));
+    CUDA_CHECK(cudaMemset(cs, 0, (size_t)n * 128 * 4));
+  }
+  void image(cudaStream_t st) {
+    CUDA_CHECK(cudaMemcpyAsync(x, x0, (size_t)n * 1024 * 2, cudaMemcpyDeviceToDevice, st));
+    for (int b = 0; b < 32; ++b) {
+      vit::rmsnorm(vit::rows_view(x, 1024), wn, nrm, n, st);
+      vit::gemm(vit::rows_view(nrm, 1024), wq, bq, vit::rows_out(qkv, 768), n, 768, 1024, st);
+      vit::rope_apply(qkv, qkv + 256, 768, n, 4, cs, cs + (size_t)n * 32, st);
+      vit::attention(qkv, 768, qkv + 256, 768, qkv + 512, 768, o, 256, n, 4, st);
+      vit::gemm(vit::rows_view(o, 256), wo, bo, vit::rows_out(nrm, 256), n, 256, 256, st);  // a rank's wo slice (its 256 columns)
+      vit::add(x, 1024, nrm, 256, x, 1024, n, 256, st);
+      vit::rmsnorm(vit::rows_view(x, 1024), wn, nrm, n, st);
+      vit::gemm(vit::rows_view(nrm, 1024), w1, b1, vit::rows_out(h, 1408), n, 1408, 1024, st);
+      vit::swiglu(h, 1408, 704, g, 704, n, st);
+      vit::gemm(vit::rows_view(g, 704), w2, b2, vit::rows_out(nrm, 256), n, 256, 704, st);
+      vit::add(x, 1024, nrm, 256, x, 1024, n, 256, st);
+    }
+  }
+};
+
+uint64_t fnv_dev(const void* p, size_t bytes) {
+  std::vector<unsigned char> h(bytes);
+  CUDA_CHECK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+  uint64_t f = 1469598103934665603ull;
+  for (unsigned char c : h) f = (f ^ c) * 1099511628211ull;
+  return f;
+}
 
 // What a variant changes in the chain.
 struct Var {
@@ -858,6 +964,76 @@ void run(const Opts& o) {
       if (r >= 2) ts[i].push_back(ms);
     }
   }
+  const uint64_t logits_alone = fnv_dev(logits, (size_t)R * kVocabPart * 4);
+  if (o.beside_n > 0) {  // the encoder beside the steps (one variant's graph, the last)
+    // the chain repeats itself: the same graph and window again must give the same logits, else the bits check below says nothing
+    auto replay_last = [&] {
+      if (nwin > 1)
+        CUDA_CHECK(cudaMemcpyAsync(lsel, lwin + (size_t)((o.rounds + 1) % nwin) * lsel_n, lsel_n * 4, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaGraphLaunch(ex.back(), st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      return fnv_dev(logits, (size_t)R * kVocabPart * 4);
+    };
+    const uint64_t logits_again = replay_last();
+    // the encoder's thread: its context current (the green one), its buffers, K images alone, then images until the steps are done
+    CUcontext vctx = nullptr;
+    cudaStream_t vs = beside_stream(o.beside_sms, &vctx);
+    std::atomic<int> phase{0};  // 0 alone, 1 alone done, 2 beside, 3 stop
+    std::vector<float> img_alone, img_beside;
+    uint64_t vit_alone = 0, vit_beside = 0;
+    std::thread th([&] {
+      if (vctx) CU_CHECK(cuCtxSetCurrent(vctx));
+      VitWork vw(o.beside_n);
+      cudaEvent_t ta, tb;
+      CUDA_CHECK(cudaEventCreate(&ta));
+      CUDA_CHECK(cudaEventCreate(&tb));
+      auto one = [&](std::vector<float>& into) {
+        CUDA_CHECK(cudaEventRecord(ta, vs));
+        vw.image(vs);
+        CUDA_CHECK(cudaEventRecord(tb, vs));
+        CUDA_CHECK(cudaEventSynchronize(tb));
+        float ms;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ta, tb));
+        into.push_back(ms);
+        return fnv_dev(vw.x, (size_t)o.beside_n * 1024 * 2);
+      };
+      std::vector<float> warm;
+      for (int i = 0; i < 2; ++i) one(warm);
+      for (int i = 0; i < o.beside_images; ++i) vit_alone = one(img_alone);
+      phase = 1;
+      while (phase.load() < 2) std::this_thread::yield();
+      while (phase.load() < 3) vit_beside = one(img_beside);
+    });
+    while (phase.load() < 1) std::this_thread::yield();
+    phase = 2;
+    std::vector<float> tb_steps;
+    for (int r = 0; r < o.rounds + 2; ++r) {
+      if (nwin > 1)
+        CUDA_CHECK(cudaMemcpyAsync(lsel, lwin + (size_t)(r % nwin) * lsel_n, lsel_n * 4, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaEventRecord(a, st));
+      CUDA_CHECK(cudaGraphLaunch(ex.back(), st));
+      CUDA_CHECK(cudaEventRecord(b, st));
+      CUDA_CHECK(cudaEventSynchronize(b));
+      float ms;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+      if (r >= 2) tb_steps.push_back(ms);
+    }
+    const uint64_t logits_beside = replay_last();  // still beside the encoder
+    phase = 3;
+    th.join();
+    auto med = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : (double)v[v.size() / 2]; };
+    auto mean = [](const std::vector<float>& v) { double m = 0; for (float x : v) m += x / v.size(); return m; };
+    const double sa = med(ts.back()), sb = med(tb_steps);
+    std::printf("beside %d patches, %s: step median alone %.3f ms, beside %.3f ms (%+.1f %%); mean alone %.3f, beside %.3f; an image alone %.1f ms, "
+                "beside %.1f ms (x%.2f, %zu images during the steps)\n",
+                o.beside_n, o.beside_sms > 0 ? "green context" : "shared", sa, sb, 100.0 * (sb / sa - 1.0), mean(ts.back()), mean(tb_steps),
+                med(img_alone), med(img_beside), med(img_beside) / std::max(1e-9, med(img_alone)), img_beside.size());
+    std::printf("beside bits: the chain repeats itself %s; its logits beside %s (alone %016llx, beside %016llx); the encoder's output %s "
+                "(alone %016llx, beside %016llx)\n",
+                logits_again == logits_alone ? "(EQUAL)" : "(DIFFER: the logits check says nothing)",
+                logits_alone == logits_beside ? "EQUAL" : "DIFFER", (unsigned long long)logits_alone, (unsigned long long)logits_beside,
+                vit_alone == vit_beside ? "EQUAL" : "DIFFER", (unsigned long long)vit_alone, (unsigned long long)vit_beside);
+  }
   const double nu_mean = usum / ((double)o.rounds * kL);
   char ul[32];  // dspark/ref/tree_costs.py reads "rows R, U experts/layer, base step median T" (U an integer)
   if (o.routes.empty()) std::snprintf(ul, sizeof ul, "%2d", nu);
@@ -900,6 +1076,9 @@ int main(int argc, char** argv) {
     else if (a == "--ag-us") o.ag_us = std::atof(next());
     else if (a == "--mix-us") o.mix_us = std::atof(next());
     else if (a == "--prefer-shared") CUDA_CHECK(cudaDeviceSetCacheConfig(cudaFuncCachePreferShared));  // EXPERIMENT
+    else if (a == "--beside-vit") o.beside_n = std::atoi(next());
+    else if (a == "--beside-sms") o.beside_sms = std::atoi(next());
+    else if (a == "--beside-images") o.beside_images = std::atoi(next());
     else if (a == "--variants") {
       o.variants.clear();
       std::string s = next();

@@ -1,4 +1,4 @@
-// dsw_kcheck: proves that a version-2 weight file holds what engine/kernels reads. On rank 0's file it
+// dsw_kcheck: proves that a weight file (version 2 or later) holds what engine/kernels reads. On rank 0's file it
 // takes the kernel tests' reference data (engine/kernels/tests/gen_ref.py: rank 0's slices of real
 // layer-3 weights, inputs and outputs) and
 //   1. tiles the reference weight slices with the kernels' own dsk::tile_fp8 / dsk::tile_fp4 and
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaFree(nullptr));
   WeightFile wf(argv[1]);
   const Header& h = wf.header();
-  if (h.version < 2 || h.rank != 0 || h.world != 4) die("%s: need a version-2 file of rank 0 of 4", argv[1]);
+  if (h.version < 2 || h.rank != 0 || h.world != 4) die("%s: need a file of version 2 or later, of rank 0 of 4", argv[1]);
   const std::string P = "layers." + std::to_string(kLayer) + ".";
   LoadOptions opt;
   opt.select = [&](const DeviceTensor& t) {

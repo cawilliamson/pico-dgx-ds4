@@ -253,6 +253,7 @@ struct World {
     g.image_bytes = 2916352, g.snap_bytes = snap, g.end_bytes = end;
     g.has_ring = ring;
     core = std::make_unique<StoreCore>(g, dev, &alloc);
+    core->store_of();  // made at once, as the engine makes it when it reserves the store (Model::Impl::state_reserve)
     (void)rule;
 #ifdef STORE_CORE_TEST_RULES
     core->test_rule = rule;
@@ -801,7 +802,7 @@ void add_a3_rows(std::vector<Row>& v) {
                70, false});
 }
 
-// ---- B3: a join's takes --------------------------------------------------------------------------------------
+// ---- a join's takes -----------------------------------------------------------------------------------------
 
 size_t slots_left(World& w, int h) { return w.sess(h).slot_entries(); }
 
@@ -1469,6 +1470,36 @@ bool only_image_calls(const std::vector<std::string>& calls, size_t from) {
 }
 bool no_device_call(World& w, size_t from, int syncs) { return w.dev.calls.size() == from && w.dev.syncs == syncs; }
 
+// A conversation on its line with window bookmarks in memory, its request over (the line's reservation released, as a request's end
+// does), and a running request on another line that reserves every spare number and `over` more: a store with nothing to give but the
+// conversation's own bookmarks. The served bookmark sizes, so a window bookmark fits its image block.
+std::unique_ptr<World> own_marks_world(World& w, const std::string& dir, int over, int* n_out) {
+  auto x = std::make_unique<World>(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+  imager_on(*x, false);
+  x->core->g.end_own = true;
+  x->open_disk(400, dir);
+  const int n = 40960, every = 4096;
+  x->core->slot_reserve(0, 40, 0), x->core->slot_attach(0, 1);
+  x->core->ensure(0, n);
+  for (const Refs& l : x->sess(1).lists)
+    for (const Ref c : l) x->dev.wrote(c.num());
+  x->core->save(1, 0, n, 0);
+  int marks = 0;
+  for (int pos = every; pos <= n; pos += every)
+    if (const Nums* b = x->core->snap_buf(1, pos)) {
+      for (const uint32_t c : *b) x->dev.wrote(c);
+      ++marks;
+    }
+  if (marks < 4) throw Died{"premise: the conversation has window bookmarks in memory: " + std::to_string(marks)};
+  x->core->slot_unreserve(0);  // its request is over: the reservation goes before the end bookmark is taken
+  const int64_t spare = (int64_t)x->alloc.free() - x->core->unheld();
+  if (spare <= 0) throw Died{"premise: numbers are spare before the second line's request: " + std::to_string(spare)};
+  x->core->slot_reserve(1, (int)spare + over, 0);
+  if ((int64_t)x->alloc.free() - x->core->unheld() != -over || x->core->giveable_all_joint({1}, {}) != 0) throw Died{"premise: nothing spare, no cache at rest"};
+  *n_out = n;
+  return x;
+}
+
 void add_imager_rows(std::vector<Row>& v) {
   // an image command's device calls are all on the image stream; none on the model's, no sync. Control: the old split's calls are on the model's.
   v.push_back({"imager: image() queues quarters on the image stream only (no call on the model's stream, no sync); the entries are untouched until settle",
@@ -1753,6 +1784,238 @@ void add_imager_rows(std::vector<Row>& v) {
                  NEED(y.core->giveable({}) == 34, "clean and held: 34 numbers give back with no write");
                },
                400, false});
+  // the copy at a request's end and the copy for a consumer that is short (image_some, clean_some): the conversation at rest is clean after
+  // one command, nothing is left queued, and the count that says what a consumer can have after a copy (giveable_all_joint) names the pieces
+  // that have none yet
+  v.push_back({"imager: a conversation at rest is copied in one command: image_some with a budget, clean_some for a consumer; the uncopied count", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World y(400);
+                 imager_on(y, false);  // off: clean pieces stay held, so the counts read directly
+                 y.open_disk(400, dir, "rankR");
+                 idle_conversation(y, 0, 1);
+                 NEED(y.core->giveable({}) == 0, "at rest with no copy: nothing can be taken by bookkeeping");
+                 NEED(y.core->giveable_all_joint({}, {}) == 34, "red: its 34 numbers are what a consumer can have after a copy: " + std::to_string(y.core->giveable_all_joint({}, {})));
+                 const int todo = y.core->image_todo(1);
+                 NEED(todo > 8, "premise: more than 8 units have no copy");
+                 const int q8 = y.core->image_some(1, 8);
+                 NEED(q8 > 0 && q8 <= 8, "red: a budget of 8 units queues at most 8: " + std::to_string(q8));
+                 NEED(y.core->image_pending() == 0, "red: nothing is left queued when the command ends (the stream was waited for and the jobs settled)");
+                 const size_t g8 = y.core->giveable({});
+                 NEED(g8 > 0 && g8 < 34, "the copied pieces can be taken by bookkeeping, the rest not yet: " + std::to_string(g8));
+                 y.core->image_some(1, 1000);
+                 NEED(y.core->giveable({}) == 34 && y.core->image_todo(1) == 0, "red: a second end copies the rest: all 34 clean, nothing to do");
+                 y.inv("rest copy");
+                 World z(400);
+                 imager_on(z, false);
+                 z.open_disk(400, dir, "rankC");
+                 idle_conversation(z, 0, 1);
+                 const int c = z.core->clean_some(10);
+                 NEED(c >= 10, "red: a consumer short by 10 numbers has 10 or more copied in its own command: " + std::to_string(c));
+                 NEED(z.core->giveable({}) >= 10 && z.core->image_pending() == 0, "and can take them by bookkeeping at once: " + std::to_string(z.core->giveable({})));
+                 NEED(z.core->clean_some(1000) > 0 && z.core->giveable({}) == 34 && z.core->clean_some(5) == 0, "the rest on the next ask; with nothing uncopied left, nothing is done");
+                 z.inv("clean_some");
+               },
+               400, false});
+  // the consumer's own conversation is the least recently used one at rest: the command names it, so the copy leaves it alone (its numbers
+  // are not in the consumer's count) and copies the next one
+  v.push_back({"imager: the copy for a short consumer leaves the conversation its command names (the consumer's own, least recently used) and copies another",
+               Rule::kCleanIgnoresPin,
+               [](World& w, const std::string& dir) {
+                 World y(400, false, w.core->test_rule);
+                 imager_on(y, false);
+                 y.open_disk(400, dir, "rankP");
+                 idle_conversation(y, 0, 1);  // the consumer's own: the older of the two
+                 idle_conversation(y, 1, 2);
+                 NEED(y.sess(1).used < y.sess(2).used, "premise: the consumer's own conversation is the least recently used");
+                 const int todo1 = y.core->image_todo(1);
+                 y.core->pin({1}, {}, {});  // the copy's command names it (kStPin)
+                 NEED(y.core->giveable({1}) == 0, "premise: nothing the consumer counts can be taken yet");
+                 y.core->clean_some(10);
+                 NEED(y.core->image_todo(1) == todo1, "the consumer's own conversation is not copied for its take: " + std::to_string(todo1 - y.core->image_todo(1)) + " of its units were");
+                 NEED(y.core->giveable({1}) >= 10, "the other conversation gave the 10 numbers: " + std::to_string(y.core->giveable({1})));
+                 y.core->pin({}, {}, {});
+                 y.inv("clean_some, own named");
+               },
+               400, false});
+  // a number two conversations share is given only when both are copied: the copy counts the numbers the consumer can take, not the units
+  v.push_back({"imager: the copy for a short consumer goes on until the numbers it asked for can be taken (a fork's shared numbers need both copies)",
+               Rule::kCleanCountsUnits,
+               [](World& w, const std::string& dir) {
+                 World y(400, false, w.core->test_rule);
+                 imager_on(y, false);
+                 y.open_disk(400, dir, "rankS");
+                 y.line(0, 1, 100000);
+                 y.core->slot_reserve(1, 40, 0), y.core->slot_attach(1, 2);
+                 y.core->load(1, 40000, 1, 1);  // B forks A at 40,000: the numbers below are shared
+                 y.core->ensure(1, 100000);
+                 for (const Refs& l : y.sess(2).lists)
+                   for (const Ref c : l)
+                     if (c && y.core->refs[c.num()] == 1) y.dev.wrote(c.num());
+                 y.core->save(2, 0, 100000, 1);
+                 y.core->slot_release(1), y.core->slot_release(0);
+                 y.inv("a fork and its base at rest");
+                 const int64_t have0 = (int64_t)y.alloc.free() + (int64_t)y.core->giveable({});
+                 NEED((int64_t)y.core->giveable_all_joint({}, {}) - (int64_t)y.core->giveable({}) >= 10, "premise: 10 numbers or more are uncopied cache at rest");
+                 y.core->clean_some(10);
+                 const int64_t gain = (int64_t)y.alloc.free() + (int64_t)y.core->giveable({}) - have0;
+                 NEED(gain >= 10, "the consumer can take its 10 numbers after the copy: " + std::to_string(gain));
+                 NEED(y.core->image_pending() == 0, "nothing is left queued");
+                 y.inv("clean_some, shared numbers");
+               },
+               400, false});
+  // the copy at a request's end names the requests in flight: an image queued earlier for the partial tail piece of a conversation that is
+  // running again is void (the run may have appended to the piece since)
+  v.push_back({"imager: the copy at a request's end voids an earlier image of a running conversation's partial tail piece", Rule::kRestSettleNoLive,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir, 400, false);
+                 x->line(0, 1, 100000);                               // conversation 1 on its line, its last pieces partial
+                 NEED(x->core->image(1, 1000, {}) == 34, "its 34 pieces are queued while it is idle (not settled yet)");
+                 idle_conversation(*x, 1, 2);                         // conversation 2 comes to rest
+                 x->core->pin({}, split_live({1}), {});               // a request runs on conversation 1 again: the command names it
+                 const uint64_t voids0 = x->core->split_counts.image_voids;
+                 NEED(x->core->image_some(2, 8) > 0, "conversation 2's end copies 8 of its units and settles");
+                 const Store::Sess& s1 = x->sess(1);
+                 int partial = 0, adopted = 0;
+                 for (int k = 0; k < kKvSlots; ++k) {
+                   if (s1.lists[k].empty()) continue;
+                   const size_t i = s1.lists[k].size() - 1;
+                   ++partial;
+                   adopted += i < s1.dl[k].size() && s1.dl[k][i] != Pool::kNone;
+                 }
+                 NEED(partial > 0 && adopted == 0, "no partial tail piece of the running conversation took its earlier image: " + std::to_string(adopted) + " of " + std::to_string(partial) + " did");
+                 NEED(x->core->split_counts.image_voids - voids0 == (uint64_t)partial, "those jobs are void: " + std::to_string(x->core->split_counts.image_voids - voids0));
+                 NEED(x->core->has_clean(s1), "its full pieces are clean all the same");
+                 x->core->pin({}, {}, {});
+                 x->inv("rest copy beside a running conversation");
+               },
+               400, false});
+  // the copy on the spot (a take that finds only plain pieces) settles with no request named, so it can adopt an earlier image of a running
+  // conversation's partial tail piece. That is harmless: the conversation cannot be marked or evicted while it runs, and its next save drops
+  // the image of every piece it wrote before anything reads it
+  v.push_back({"imager: a copy on the spot may adopt a running conversation's earlier tail image; the conversation's next save drops it", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir, 100, false);
+                 x->line(0, 1, 100000);                               // conversation 1 on its line: a request runs on it
+                 x->core->slot_unreserve(0);
+                 NEED(x->core->image(1, 1000, {}) == 34, "its 34 pieces were queued while it was idle");
+                 idle_conversation(*x, 1, 2);                         // conversation 2 at rest, no copy
+                 const uint64_t iw0 = x->core->split_counts.image_waits;
+                 x->core->slot_reserve(2, 40, 0), x->core->slot_attach(2, 3);
+                 x->core->ensure(2, 100000);                          // a third wants numbers: only conversation 2's plain pieces can go
+                 NEED(x->core->split_counts.image_waits > iw0, "premise: the take copied on the spot (and settled with no request named)");
+                 const auto tails = [&](const Store::Sess& s) {
+                   int n = 0;
+                   for (int k = 0; k < kKvSlots; ++k)
+                     if (!s.lists[k].empty() && s.lists[k].size() - 1 < s.dl[k].size() && s.dl[k][s.lists[k].size() - 1] != Pool::kNone) ++n;
+                   return n;
+                 };
+                 NEED(tails(x->sess(1)) > 0, "premise: conversation 1's partial tail pieces took their earlier images in that settle");
+                 for (const Refs& l : x->sess(1).lists)
+                   if (!l.empty()) x->dev.wrote(l.back().num());       // the run appended to its tail pieces
+                 x->core->save(1, 100000, 100400, 0);                 // ... and its save says so
+                 NEED(tails(x->sess(1)) == 0, "the save dropped the images of the pieces it wrote: " + std::to_string(tails(x->sess(1))) + " kept one");
+                 x->inv("after the save");
+               },
+               400, false});
+  // a tenant's take on a store whose cache at rest has no copy yet: one pass of copies with one wait, then eviction by bookkeeping
+  v.push_back({"imager: a tenant's take that needs uncopied cache at rest has it copied in one pass with one wait, not piece by piece", Rule::kTakeCopiesByPiece,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir, 120, false);
+                 idle_conversation(*x, 0, 1);
+                 idle_conversation(*x, 1, 2);
+                 const int64_t free0 = (int64_t)x->alloc.free();
+                 NEED(x->core->giveable({}) == 0 && x->core->giveable_all_joint({}, {}) == 68, "premise: 68 numbers of cache at rest, none copied");
+                 const int waits0 = x->dev.waits;
+                 const uint64_t iw0 = x->core->split_counts.image_waits;
+                 NEED(x->core->make_room((size_t)free0 + 28), "the take's room is made: 28 numbers of the cache at rest go");
+                 NEED((int64_t)x->alloc.free() >= free0 + 28, "the numbers are free: " + std::to_string((int64_t)x->alloc.free() - free0));
+                 NEED(x->dev.waits - waits0 == 1 && x->core->split_counts.image_waits == iw0,
+                      "one wait of the image stream for the whole take, none per piece: " + std::to_string(x->dev.waits - waits0) + " waits, " +
+                          std::to_string(x->core->split_counts.image_waits - iw0) + " pieces copied on the spot");
+                 x->inv("after the take");
+               },
+               400, false});
+  // the end bookmark on a full store: a conversation whose last reply's state is not saved re-reads that reply on its return. The store here is
+  // full of conversations at rest that have no SSD copy yet (ten of 34 numbers and the one on its line in a pool of 375): the end bookmark's
+  // take copies the coldest of them on the spot and gets its numbers. The wrong rule (cache without a copy does not count): no end bookmark.
+  v.push_back({"imager: the end bookmark is taken on a store full of cache at rest that has no copy yet (the coldest is copied on the spot)", Rule::kEndNoCopy,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir, 376, false);
+                 for (int h = 1; h <= 10; ++h) idle_conversation(*x, 0, h);
+                 x->line(1, 11, 100000);
+                 NEED(x->alloc.free() < 3, "premise: fewer than 3 numbers are free: " + std::to_string(x->alloc.free()));
+                 NEED(x->core->giveable({11}) == 0 && x->core->giveable_all_joint({11}, {}) >= 3, "premise: nothing has its copy, and the cache at rest holds 3 numbers or more");
+                 const Nums* e = x->core->end_take(11, 100000);
+                 NEED(e != nullptr && !e->empty(), "the end bookmark has its numbers: the conversation's return starts at its full length");
+                 NEED(x->core->image_pending() == 0, "what was copied for it is settled: nothing is left queued");
+                 x->inv("the end bookmark on a full store");
+               },
+               400, false});
+  // the order of a request's end: the line's reservation is released, then the end bookmark is taken. With the reservation still standing the
+  // bookmark's take has to leave it covered: on a store of lines only it is refused, for numbers that are free a moment later
+  v.push_back({"imager: the end bookmark is taken after its line's reservation is released; before, the dead reservation stands against it", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 const auto run = [&](bool release_first, const char* name) {
+                   World y(80, false, w.core->test_rule);
+                   imager_on(y, false);
+                   y.open_disk(400, dir, name);
+                   y.line(0, 1, 100000);  // another request's line, still running: reserved 40 numbers, holding 34
+                   y.line(1, 2, 100000);  // the request that just ended: the same
+                   NEED(y.core->unheld() >= (int64_t)y.alloc.free(), "premise: the two reservations together own every free number");
+                   NEED(y.core->giveable_all_joint({}, {}) == 0, "premise: no cache at rest to give");
+                   if (release_first) y.core->slot_unreserve(1);
+                   const Nums* e = y.core->end_take(2, 100000);
+                   const bool taken = e != nullptr && !e->empty();
+                   if (!release_first) y.core->slot_unreserve(1);
+                   y.inv(name);
+                   return taken;
+                 };
+                 NEED(run(true, "rankU1"), "released first: the end bookmark has its numbers (the running line's reservation stays covered)");
+                 NEED(!run(false, "rankU2"), "contrast, the bookmark first: refused, though the numbers are free one operation later");
+               },
+               400, false});
+  // the end bookmark on a store that holds only a running request's reservation and the conversation's own line: nothing else can give. The
+  // conversation's own oldest window bookmarks go to their images and the end bookmark takes their numbers; the latest ones stay in memory.
+  // The wrong rule (its own bookmarks are never touched): no end bookmark.
+  v.push_back({"imager: the end bookmark on a store of lines only takes the numbers of the conversation's own oldest window bookmarks", Rule::kEndKeepsOwn,
+               [](World& w, const std::string& dir) {
+                 int n = 0;
+                 auto x = own_marks_world(w, dir, 0, &n);
+                 const int64_t free0 = x->alloc.free();
+                 const Nums* e = x->core->end_take(1, n);
+                 {
+                   const auto& s0 = x->sess(1);
+                   int out = 0;
+                   for (const auto& [pos, b] : s0.snaps) out += b.empty() && s0.dsnaps.count(pos);
+                   NEED(e != nullptr && !e->empty(), "the end bookmark has its numbers: the conversation's return starts at its full length (free " + std::to_string(free0) + " -> " +
+                                                         std::to_string(x->alloc.free()) + ", unheld " + std::to_string(x->core->unheld()) + ", " + std::to_string(out) + " of " +
+                                                         std::to_string(s0.snaps.size()) + " window bookmarks out)");
+                 }
+                 const auto& ss = x->sess(1);
+                 const auto first = ss.snaps.begin(), last = std::prev(ss.snaps.end());
+                 NEED(first->second.empty() && ss.dsnaps.count(first->first), "the oldest window bookmark went to its image (on the SSD, out of memory)");
+                 NEED(!last->second.empty(), "the latest window bookmark stays in memory");
+                 NEED((int64_t)x->alloc.free() - x->core->unheld() >= 0, "the second line's reservation is still covered");
+                 x->inv("the end bookmark from the conversation's own bookmarks");
+               },
+               400, false});
+  // the same store with the running request reserved two numbers more than are free: the bookmarks that leave must cover that too, or they
+  // leave for nothing (the take is measured against the free numbers less the reservations). The wrong rule frees the bookmark's own count only.
+  v.push_back({"imager: the conversation's own window bookmarks leave until the end bookmark fits beside the reservations, not only for its own count", Rule::kOwnOutCountsFree,
+               [](World& w, const std::string& dir) {
+                 int n = 0;
+                 auto x = own_marks_world(w, dir, 2, &n);
+                 NEED((int64_t)x->alloc.free() - x->core->unheld() == -2, "premise: the reservations are two numbers above the free ones");
+                 const Nums* e = x->core->end_take(1, n);
+                 const auto& ss = x->sess(1);
+                 int out = 0;
+                 for (const auto& [pos, b] : ss.snaps) out += b.empty() && ss.dsnaps.count(pos);
+                 NEED(e != nullptr && !e->empty(), "the end bookmark has its numbers (" + std::to_string(out) + " window bookmarks left memory for it)");
+                 NEED((int64_t)x->alloc.free() - x->core->unheld() >= 0, "and the running request's reservation is covered");
+                 NEED(!std::prev(ss.snaps.end())->second.empty(), "the latest window bookmark stays in memory");
+                 x->inv("own bookmarks, reservations above the free numbers");
+               },
+               400, false});
   // a take with only plain pieces left waits for its image, once, and writes no whole image
   v.push_back({"imager: a take that finds only plain pieces images the piece, waits for the image stream, settles and takes: counted, no whole image", Rule::kEvictPlain,
                [](World& w, const std::string& dir) {
@@ -2002,7 +2265,7 @@ std::unique_ptr<Serving> serving_world(Rule rule, const std::string& dir, int st
   return sv;
 }
 
-// H9: make_room + vacate on the serving shape, timed on the host core (the gate of the design: 150 ms). The cut is 13 groups.
+// H9: make_room + vacate on the serving shape, timed on the host core (the bound: 150 ms). The cut is 13 groups.
 void h9_time(World&, const std::string& dir) {
   double worst = 0;
   for (int rep = 0; rep < 3; ++rep) {
@@ -2043,7 +2306,7 @@ void h9_time(World&, const std::string& dir) {
     w.inv("the take");
     worst = std::max(worst, room_ms + vac_ms);
   }
-  std::printf("  H9: worst make_room + vacate %.1f ms over 3 runs (gate 150 ms)\n", worst);
+  std::printf("  H9: worst make_room + vacate %.1f ms over 3 runs (bound 150 ms)\n", worst);
   NEED(worst <= 150.0, "make_room + vacate host time is over the 150 ms gate: stop, a designer question");
 }
 
@@ -2193,7 +2456,7 @@ void h2d_image_rows(World& w, const std::string&) {
   const auto make = [&](World& x, std::vector<uint64_t>* tags) {
     idle_conversation(x, 0, 1);  // an unrelated stored conversation below the cut
     Nums f = filler_below(x, top);
-    x.core->img_take(7, 1000, -1);  // 1000 rows: five numbers
+    x.core->img_take(7, 4 * imgrows::kPerNumber + 1, -1);  // five numbers of image rows
     unfill(x, f);
     for (const uint32_t c : x.core->img_find(7)->nums) tags->push_back(x.dev.wrote(c));
   };
@@ -2356,7 +2619,7 @@ void h2i_seam(World& w, const std::string&) {
     const uint32_t top = 120;
     Nums f = filler_below(w, top);
     w.line(0, 1, 100000);
-    w.core->img_take(7, 1000, -1);
+    w.core->img_take(7, 4 * imgrows::kPerNumber + 1, -1);  // five numbers of image rows
     unfill(w, f);
     const std::vector<uint64_t> line_before = tags_of(w, 1);
     std::vector<uint64_t> img_before;
@@ -2469,7 +2732,7 @@ void add_d417_host_rows(std::vector<Row>& v) {
   v.push_back({"H2h: a quarter number a pinned conversation holds, and an unnamed taken number: 1, nothing moved", Rule::kNone, h2h_refused, 400, false});
 }
 
-// ---- B3: the held numbers by kind and the conversations partly on the SSD ----------------------------------------------------------
+// ---- the held numbers by kind and the conversations partly on the SSD -------------------------------------------------------------
 
 // A world with a conversation of each kind of held number, and what each number is (by how it was made, not by the core's count):
 //   6 stored with bookmarks (the bookmark numbers, the lists' without an image)  1 on a line with a request in flight, mapped ahead past
@@ -2519,7 +2782,7 @@ std::unique_ptr<HeldWorld> held_world(World& w, const std::string& dir) {
   x.core->ensure(4, 100000);  // mapped ahead: no position saved in it
   x.core->slot_unreserve(4);   // and its request has finished: the line is idle and keeps them
   mark(StoreCore::kHkUnwritten);
-  x.core->img_take(7, 1000, -1);
+  x.core->img_take(7, 4 * imgrows::kPerNumber + 1, -1);  // five numbers of image rows
   mark(StoreCore::kHkImageRows);
   x.line(5, 8, 100000);
   x.core->slot_reserve(6, 40, 0), x.core->slot_attach(6, 9);
@@ -2593,16 +2856,16 @@ void partly_row(World& w, const std::string& dir) {
 }
 
 void add_held_rows(std::vector<Row>& v) {
-  v.push_back({"B3: the held numbers by kind: each number in one kind, the sum is the pool's held, the zone's counts, the unnamed", Rule::kNone, held_kinds_row, 10, false});
-  v.push_back({"B3: a line is running by its slot's reservation, not by the command's live list", Rule::kHeldByLive, held_kinds_row, 10, false});
-  v.push_back({"B3: a number mapped ahead is counted apart, not with its line", Rule::kHeldUnwrittenOnLine, held_kinds_row, 10, false});
-  v.push_back({"B3: a shared number is counted shared, not by its first name", Rule::kHeldSharedByFirst, held_kinds_row, 10, false});
-  v.push_back({"B3: the zone's counts are those at or above it only", Rule::kHeldZoneIgnored, held_kinds_row, 10, false});
-  v.push_back({"B3: a conversation partly on the SSD is its own class in pool_stats", Rule::kPartlyAsDisk, partly_row, 10, false});
+  v.push_back({"held kinds: the held numbers by kind: each number in one kind, the sum is the pool's held, the zone's counts, the unnamed", Rule::kNone, held_kinds_row, 10, false});
+  v.push_back({"held kinds: a line is running by its slot's reservation, not by the command's live list", Rule::kHeldByLive, held_kinds_row, 10, false});
+  v.push_back({"held kinds: a number mapped ahead is counted apart, not with its line", Rule::kHeldUnwrittenOnLine, held_kinds_row, 10, false});
+  v.push_back({"held kinds: a shared number is counted shared, not by its first name", Rule::kHeldSharedByFirst, held_kinds_row, 10, false});
+  v.push_back({"held kinds: the zone's counts are those at or above it only", Rule::kHeldZoneIgnored, held_kinds_row, 10, false});
+  v.push_back({"held kinds: a conversation partly on the SSD is its own class in pool_stats", Rule::kPartlyAsDisk, partly_row, 10, false});
 }
 
 
-// ---- B1: a line that lets its conversation go gives back the numbers nothing was written to -----------------------------------
+// ---- release: a line that lets its conversation go gives back the numbers nothing was written to -----------------------------------
 
 // A conversation on `slot` that mapped ahead of what it wrote: its lists reach `mapped` positions, `saved` of them are written (tags) and saved.
 void mapped_ahead_line(World& w, int slot, int h, int mapped, int saved) {
@@ -2624,7 +2887,7 @@ int unwritten_entries(World& w, int h) {
 }
 
 void add_b1_rows(std::vector<Row>& v) {
-  v.push_back({"B1 a: a line that lets go gives back the numbers past what was written; a line that takes it again grows them; two cores equal", Rule::kReleaseKeepsUnwritten,
+  v.push_back({"release a: a line that lets go gives back the numbers past what was written; a line that takes it again grows them; two cores equal", Rule::kReleaseKeepsUnwritten,
                [](World& w, const std::string&) {
                  World y(400, false, w.core->test_rule);
                  uint32_t free_before = 0;
@@ -2647,7 +2910,7 @@ void add_b1_rows(std::vector<Row>& v) {
                  NEED(w.core->digest() == y.core->digest(), "two cores equal after the line took it again");
                },
                400, false});
-  v.push_back({"B1 b: after image, settle and mark a released conversation holds no number", Rule::kReleaseKeepsUnwritten,
+  v.push_back({"release b: after image, settle and mark a released conversation holds no number", Rule::kReleaseKeepsUnwritten,
                [](World& w, const std::string& dir) {
                  auto x = imager_world(w, dir);
                  mapped_ahead_line(*x, 0, 1, 50000, 40000);
@@ -2660,7 +2923,7 @@ void add_b1_rows(std::vector<Row>& v) {
                  x->inv("marked");
                },
                400, false});
-  v.push_back({"B1 c: a fork at a bookmark of a released conversation loads and shares the bookmark", Rule::kReleaseKeepsUnwritten,
+  v.push_back({"release c: a fork at a bookmark of a released conversation loads and shares the bookmark", Rule::kReleaseKeepsUnwritten,
                [](World& w, const std::string&) {
                  mapped_ahead_line(w, 0, 1, 50000, 40000);
                  if (const Nums* b = w.core->snap_buf(1, 20000))
@@ -2679,7 +2942,7 @@ void add_b1_rows(std::vector<Row>& v) {
                400, false});
   // The fork that takes its base's line: the base's turn is saved after the reservation, then the fork attaches (the base's line lets go)
   // and loads the base at its point. The base's end bookmark must be work for the imager like everything else the base holds.
-  v.push_back({"B1 end: a base whose line a fork took: its end bookmark is counted as work and marked; what stays in the pool is the prefix the fork holds", Rule::kReleaseKeepsUnwritten,
+  v.push_back({"release end: a base whose line a fork took: its end bookmark is counted as work and marked; what stays in the pool is the prefix the fork holds", Rule::kReleaseKeepsUnwritten,
                [](World& w, const std::string& dir) {
                  auto x = imager_world(w, dir);
                  mapped_ahead_line(*x, 0, 1, 50000, 40000);
@@ -3131,8 +3394,8 @@ std::vector<Row> rows() {
                  std::printf("  expected red: image rows as they were (a pinned host buffer, no store numbers): this row is skipped\n");
                  return;
 #endif
-                 NEED(w.core->img_take(5, 500, -1), "500 rows take 3 numbers");
-                 NEED(!w.core->img_take(5, 500, -1), "a second take of the key holds its rows and takes none");
+                 NEED(w.core->img_take(5, 2 * imgrows::kPerNumber + 1, -1), "the rows of three numbers take 3 numbers");
+                 NEED(!w.core->img_take(5, 2 * imgrows::kPerNumber + 1, -1), "a second take of the key holds its rows and takes none");
                  NEED(w.alloc.free() == free0 - 3 && w.core->img_numbers() == 3, "three numbers out of the pool");
                  NEED(w.core->img_take(6, 100, -1), "another flight");
                  w.inv("two flights");
@@ -3254,7 +3517,7 @@ const std::pair<const char*, Rule> kRuleNames[] = {
     {"disk-victim-any", Rule::kDiskVictimAny},   {"give-ignores-refs", Rule::kGiveIgnoresRefs}, {"img-free-leaks", Rule::kImgFreeLeaks},
     {"kept-ignores-run", Rule::kKeptIgnoresRun}, {"unspill-ignores-cap", Rule::kUnspillIgnoresCap},
     {"no-ghost-cut", Rule::kNoGhostCut},        {"mark-ignores-line", Rule::kMarkIgnoresLine}, {"evict-plain", Rule::kEvictPlain},
-    {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}};
+    {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}, {"end-no-copy", Rule::kEndNoCopy}, {"end-keeps-own", Rule::kEndKeepsOwn}};
 
 bool g_tell_kept = true;  // off, the replay does not tell the fake which list and piece each kept offset is (a control's seam)
 
@@ -3330,12 +3593,14 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
   // the store's settings from its first entry; a header without them is an older file: all off, and the first image or settle turns the imager on
   const bool has_flags = g1.count("imager") != 0;
   g.split = g1["split"] == "1", g.imager = g1["imager"] == "1", g.mark = g1["mark"] == "1";
+  g.end_own = g1["end_own"] == "1";  // absent in a file recorded before the setting: the end bookmark is refused there as it was
   const std::vector<int> uo = parse_csv(g2["unit_of"]), sc = parse_csv(g2["slot_ctx"]);
   for (size_t i = 0; i < uo.size() && i < (size_t)kMaxSlots; ++i) g.unit_of[i] = uo[i], g.slot_ctx[i] = sc[i];
   const uint32_t pool_numbers = (uint32_t)std::strtoull(pool["numbers"].c_str(), nullptr, 10);
   FakeDev dev;
   chunks::Alloc alloc(have_pre ? (uint32_t)std::strtoull(pre["numbers"].c_str(), nullptr, 10) : pool_numbers);
   StoreCore core(g, dev, &alloc);
+  core.store_of();  // the engine makes its store when it reserves it (Model::Impl::state_reserve), before any entry
 #ifdef STORE_CORE_TEST_RULES
   core.test_rule = rule;
 #else
@@ -3808,6 +4073,22 @@ void arm_scenarios() {
           "host scenario: a disk smaller than the conversation drops its bookmarks and cuts its entries for want of room");
   }
 
+  // the engine makes its store before any recorded entry (Model::Impl::state_reserve): a recording whose first entry touches no
+  // session (a take of the pool's top at the start: make_room) holds that empty store in its wide digest, and the replay must too
+  {
+    const std::string d3 = dir + "/first_make_room";
+    mkdir(d3.c_str(), 0700);
+    const std::string p3 = record_body(d3, 200, [&](World&, StoreCore& c) {
+      c.trace_open();
+      c.make_room(64);
+    });
+    st::Trace t;
+    std::string err;
+    check(st::read_file(p3, &t, &err), "the first-entry make_room recording reads: " + err);
+    const Replay r = replay(t, p3, nullptr, nullptr, Rule::kNone, nullptr);
+    check(committed_ok(r), "a recording whose first entry is make_room replays equal (its store made before any entry, as the engine's): " + r.why);
+  }
+
   // disk_full: a disk tier of 20 images; sessions fill it, the next one's images take the oldest one's (a victim freed whole when
   // only on the disk, its images alone when its pieces are in the pool); then the idle flush of the oldest session in the pool
   // finds the file full: the victim must be another session, never the one being flushed
@@ -4074,7 +4355,7 @@ void d425_header_row() {
   });
   check(images_at_save == 0, "T3 header: premise: under the imager a save writes no image (" + std::to_string(images_at_save) + " after it)");
   const std::string text = slurp(path);
-  check(has(text, " split=1 imager=1 mark=1\n"), "T3 header: the first geom line ends with split=1 imager=1 mark=1");
+  check(has(text, " split=1 imager=1 mark=1 end_own=0\n"), "T3 header: the first geom line ends with split=1 imager=1 mark=1 end_own=0 (the settings this world runs with)");
   std::string why;
   // RED on a replay that has the imager off at the save: it writes images the recording did not, and the digests differ there
   check(!fails_with(path, Rule::kNone, &why), "T3 header: the recording replays equal at every record: " + why);
@@ -4523,7 +4804,7 @@ int main(int argc, char** argv) {
     if (!committed.empty()) {
       std::printf("  %zu committed traces have no store settings in their header: %zu equal at every record\n", no_settings, no_settings_equal);
       check(no_settings_equal == no_settings, "T6 old files: every committed trace without the store's settings in its header replays equal at every record");
-      // T7 stays red until the recordings of the served settings are placed: the set holds none (image and settle are required kinds now)
+      // T7: the committed set holds recordings of the served store settings (image and settle are required kinds)
       check(served_settings >= 1, "T7 coverage: the committed set holds a recording of the served store settings (split=1 imager=1 mark=1 in its header, a zone on a D line): " +
                                       std::to_string(served_settings) + " of " + std::to_string(files.size()));
       const std::vector<std::string> m = missing_kinds(committed);

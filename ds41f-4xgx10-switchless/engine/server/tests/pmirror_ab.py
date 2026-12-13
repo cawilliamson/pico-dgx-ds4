@@ -145,7 +145,7 @@ def compare(a):
 
 
 SET = re.compile(r'serve: req (\d+) pmirror: slot (\d+), prompt (\d+), restart (\d+): tokens sent from (\d+) \((\d+) ids\) in ([0-9.]+) ms(.*)')
-AUDIT = re.compile(r'pmirror-audit: (?:req (\d+) )?rank (\d+) slot (\d+): a tail from (\d+): the mirror(.*)')  # req: since H9
+AUDIT = re.compile(r'pmirror-audit: (?:req (\d+) )?rank (\d+) slot (\d+): a tail from (\d+): the mirror(.*)')  # req: named by the audit's lines since they carry it
 FIRST = re.compile(r"the mirror's first (\d+) positions equal")
 
 
@@ -163,7 +163,7 @@ def log(a):
                 f = FIRST.search(line)
                 rest = m.group(5)
                 kind = 'DIFFERS' if 'DIFFERS' in rest else 'EMPTY' if 'EMPTY' in rest else 'equal' if f else 'unread'
-                req = int(m.group(1)) if m.group(1) is not None else -1  # -1: a line that names no request (an engine before H9)
+                req = int(m.group(1)) if m.group(1) is not None else -1  # -1: a line that names no request (an older engine)
                 aud.setdefault(int(m.group(2)), []).append(((req, int(m.group(4))), kind, int(f.group(1)) if f else 0, line.strip()))
             elif 'pmirror: slot' in line and 'the whole prompt goes' in line:
                 votes.append(line.strip())
@@ -214,7 +214,7 @@ def log(a):
             fails.append('%d audit lines compared 0 positions (an audit of nothing)' % zero)
         nreq = sum(1 for x in lines if x[0][0] < 0)
         if nreq:
-            fails.append('%d audit lines name no request (an engine before H9): they cannot be matched to their tails' % nreq)
+            fails.append('%d audit lines name no request (an older engine): they cannot be matched to their tails' % nreq)
         for r in range(a.ranks):
             got = collections.Counter(x[0] for x in aud.get(r, []) if x[1] == 'equal' and x[2] > 0)
             print('audit: rank %d: %d lines equal over a nonzero length, %d tails audited' % (r, sum(got.values()), sum(want.values())))
@@ -236,7 +236,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run')
     r.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    r.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    r.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     r.add_argument('--out', required=True)
     r.add_argument('--sizes', default='131072,1000000')
     r.add_argument('--new', type=int, default=200, help='reply tokens at most')

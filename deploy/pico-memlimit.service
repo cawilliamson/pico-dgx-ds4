@@ -1,0 +1,14 @@
+# User unit, one per Spark. Sets the media worker's memory limit (and dsfront's MemoryHigh on rank 0) for the engine.
+# Unix socket 0600; accepts only "set worker|front <bytes>" and "read" within the ranges in pico-memlimit.json.
+[Unit]
+Description=pico memlimit: memory limits for the media worker and dsfront
+After=docker.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 %h/dsgb10/bin/pico_memlimit.py %h/dsgb10/pico-memlimit.json
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

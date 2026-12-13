@@ -27,7 +27,10 @@ struct Cost {
   double fixed_ms = 76.0;
   double per_row_ms = 0.092;
   double k = 1.0;
-  double piece_ms(int rows) const { return k * (fixed_ms + per_row_ms * rows); }
+  // what an image row costs beyond a text row (its quarters gathered into the row): learned from the pieces that read image rows
+  // (observe_piece); starts at 0.006 ms, an estimate from an image read's pieces of 525-530 ms where text's take 502 at the same size
+  double img_row_ms = 0.006;
+  double piece_ms(int rows, int img_rows = 0) const { return k * (fixed_ms + per_row_ms * rows) + img_row_ms * img_rows; }
 };
 
 // The edge of a decode run, measured: a run that is paused ends with a step whose tokens are not emitted, and the next run's first
@@ -58,14 +61,39 @@ struct Edge {
 constexpr int kAlign = 1024;   // pieces in multiples of this (window snapshots sit on its multiples)
 constexpr int kReplay = 128;   // a CED prompt's last piece holds at least this many rows
 
-// The piece size while sessions decode (step_ms: their step): the largest multiple of kAlign, at most prefill_rows,
-// whose cost plus one step fits the gap; never below kAlign. With nobody decoding: prefill_rows.
+// The piece size while sessions decode (step_ms: what the decoders wait beyond the piece, the run's edge: sizing_step_ms): the largest
+// multiple of kAlign, at most prefill_rows, whose cost plus that fits the gap; never below kAlign. With nobody decoding: prefill_rows.
 inline int piece_rows(const Settings& st, const Cost& c, double step_ms, bool decoders) {
   if (!decoders) return st.prefill_rows;
   if (st.rows > 0) return std::max(kAlign, std::min(st.rows / kAlign * kAlign, st.prefill_rows));
   const double room = st.gap_ms - step_ms - c.k * c.fixed_ms;
   const int fit = room > 0 ? (int)(room / (c.k * c.per_row_ms)) : 0;
   return std::max(kAlign, std::min(fit / kAlign * kAlign, st.prefill_rows / kAlign * kAlign));
+}
+
+// An image request's piece size beside decoders: the text size (piece_rows), smaller by kAlign while the piece's image rows
+// (img_of(R): the image rows in its first R rows) would take it past what a text piece of that size takes, so its decoders' silence is a
+// text piece's (an image piece takes 525-530 ms where a text piece of the same size takes 502). Never under kAlign.
+template <class ImgRows>
+inline int piece_rows_img(const Settings& st, const Cost& c, double step_ms, bool decoders, ImgRows img_of) {
+  int r = piece_rows(st, c, step_ms, decoders);
+  if (!decoders) return r;
+  const double text = c.piece_ms(r);
+  while (r > kAlign && c.piece_ms(r, img_of(r)) > text) {  // the largest size whose cost with its image rows is a text piece's of r
+    const int s = r - kAlign;
+    if (c.piece_ms(s, img_of(s)) <= text) return s;
+    r = s;
+  }
+  return r;
+}
+// A piece read: a text piece teaches k, a piece with image rows teaches img_row_ms (what it took beyond its text cost, a row)
+inline void observe_piece(Cost& c, int rows, int img_rows, double ms) {
+  if (img_rows > 0) {
+    const double extra = (ms - c.k * (c.fixed_ms + c.per_row_ms * rows)) / img_rows;
+    c.img_row_ms = 0.8 * c.img_row_ms + 0.2 * std::max(0.0, extra);
+    return;
+  }
+  c.k = 0.8 * c.k + 0.2 * ms / (c.fixed_ms + c.per_row_ms * rows);
 }
 
 // The decoders' window after unit_ms of prompt work, so they get `share` % of the time; at most burst_max_ms
@@ -108,19 +136,31 @@ inline double read_edge_ms(bool pixels, double step_ms, double edge_ms) {
 // The gap rule: a brief reader is a text prompt the rows rule alone would read whole (at most whole_rows rows to compute) that is read in pieces
 // because sessions decode beside it. Its pieces are sized as its whole read was judged, with the run's edge in place of one step
 // (sizing_step_ms), so whatever is not read whole is at least two pieces and each piece's silence fits the gap; a long prompt's pieces
-// keep one step (unchanged). After each piece its decoders get the run's edge, the least window that gives every one of them tokens
+// are sized the same way. After each piece its decoders get the run's edge, the least window that gives every one of them tokens
 // (a run of one step can give a session none: Edge), or the share's window when that is shorter (from about eight decoders up the
 // edge is the longer), never under one step: nobody waits longer than the gap, and the prompt's first token comes as soon as that
 // allows. A long prompt, and any image request, keeps the share. PICO_OLD_RULES: no brief readers (such a prompt was read whole).
-inline bool brief_reader(const Settings& st, int rows, bool image) {
+inline bool brief_reader(const Settings& st, int rows, bool image, bool encoder_beside = false) {
 #ifdef PICO_OLD_RULES
-  (void)st, (void)rows, (void)image;
+  (void)st, (void)rows, (void)image, (void)encoder_beside;
   return false;
 #else
-  return !image && rows <= st.whole_rows;
+  // an image request whose encoder runs beside decode reads only rows in its pieces, as text does: brief as text is. With the encoder in
+  // place its encode units take the decoders' slots and it keeps the share
+  return (!image || encoder_beside) && rows <= st.whole_rows;
 #endif
 }
-inline double sizing_step_ms(bool brief, double step_ms, double edge_ms) { return brief ? std::max(step_ms, edge_ms) : step_ms; }
+// Every piece beside decoders, a long prompt's too, is sized with the run's edge: the decoders are silent for the piece and the edge,
+// so a piece sized with one step breaks the gap whenever the edge is longer (measured on a real agent load: pauses beside a long
+// prompt's read of median 0.55 s, 27 % over 0.7 s, at a gap of 600 ms). PICO_OLD_RULES: a long prompt's pieces count one step.
+inline double sizing_step_ms(bool brief, double step_ms, double edge_ms) {
+#ifdef PICO_OLD_RULES
+  return brief ? std::max(step_ms, edge_ms) : step_ms;
+#else
+  (void)brief;
+  return std::max(step_ms, edge_ms);
+#endif
+}
 inline double reader_window_ms(const Settings& st, double unit_ms, bool brief, double edge_ms, double step_ms) {
   if (!brief) return window_ms(st, unit_ms);
   return std::max(step_ms, std::min(edge_ms, window_ms(st, unit_ms)));
@@ -165,13 +205,13 @@ inline bool burst_for(bool resume, int arrivals, int briefs, bool queued) {
 }
 // counts_in_burst: a queued brief reader that counts toward a burst and may be read whole by one: an arrival's, not begun, not
 // joining, not a resume, and not one stuck waiting for the pool (that one would keep every lone arrival whole for as long as the pool
-// stays short).
-inline bool counts_in_burst(bool brief, bool begun, bool joining, bool resume, bool start_waited) {
+// stays short). `ahead`: a pulling request queued to encode its images ahead of its whole read (pull::Read::kAhead).
+inline bool counts_in_burst(bool brief, bool begun, bool joining, bool resume, bool start_waited, bool ahead) {
 #ifdef PICO_BURST_UNGUARDED
   (void)resume, (void)start_waited;
-  return brief && !begun && !joining;
+  return brief && !begun && !joining && !ahead;
 #else
-  return brief && !begun && !joining && !resume && !start_waited;
+  return brief && !begun && !joining && !resume && !start_waited && !ahead;
 #endif
 }
 // brief_whole_pass: whether this pass may read a queued brief reader whole: never while a join changes the store (nothing is admitted
@@ -503,6 +543,38 @@ inline bool may_begin_beside(bool reader_is_image, bool candidate_is_image, bool
   return !(reader_is_image && candidate_is_image) && !candidate_joining;
 }
 
+// Whether a queued long prompt hears that it waits for the pool (a kWait, as a request in wait_ does): one that is not begun or joining
+// and that the pool cannot give a line now is never begun (BeginReader is not chosen) and holds nothing while it waits: it hears so,
+// whether or not a begin was tried for it.
+inline bool queued_waits(bool begun, bool joining, bool picked) { return !begun && !joining && !picked; }
+
+// Whether a long prompt counts as being read for the rules that ask whether anything computes (the standstill that parks a decoder, the
+// stalled rotation, the imager's "every request waits"): a begun reader, or a join whose unit reads. `pending`: a begun reader whose next
+// unit waits for its image's pixels or for the store's room for its rows (serve.cpp Reader::pending): it computes nothing, so it is not
+// reading (else decoders waiting for an extension beside a reader waiting for room are never parked, and both wait).
+inline bool reads(bool begun, bool join_reads, bool pending) { return (begun && !pending) || join_reads; }
+
+// Whether a queued prompt is begun as the front reader in place of a begun front that waits (its next unit's pixels or room): the front
+// waits, no second reader is taken (`push_taken`: the waiting front becomes it), and the candidate is not begun, not joining, may begin
+// beside the waiting one (never two image requests) and fits now (`fits`: a line and memory, its retry time). The waiting front then
+// reads first again as soon as its pixels or room come (a prompt of any length is never held behind a read that waits for pixels,
+// neither for that whole read nor as a second reader of at most push_rows).
+inline bool front_yields(bool front_begun, bool front_pending, bool push_taken, bool cand_begun, bool cand_joining, bool beside_ok, bool fits) {
+  return front_begun && front_pending && !push_taken && !cand_begun && !cand_joining && beside_ok && fits;
+}
+
+// Whether the yield moves the queued prompt to the front: only once its begin has answered Began. The begin is made inside the yield,
+// beside the waiting front (its line kept); a prompt that waits stays queued and the waiting front stays the front, so it reads, ends,
+// times out or is cancelled as any front does; one that ended at its start is dropped. A prompt moved to the front before its begin
+// answers would let an arrival in between, or a begin that waits, leave an unbegun front with the waiting reader as the second, which
+// nothing reads or ends.
+inline bool yield_swaps(bool began) { return began; }
+
+// Whether a begun front waits for the yield's purpose: for the store's room (`room`: Reader::room), as its pending
+// unit says; for pixels, only while they are still not here (`pixels_wait`: serve.cpp pull_waits sees a frame that came since the last
+// unit, which Reader::pending does not until the next vit_step).
+inline bool front_waits(bool pending, bool room, bool pixels_wait) { return pending && (room || pixels_wait); }
+
 // A second long prompt may read beside the active one when its rows to compute are at most push_rows
 inline bool second_reader(const Settings& st, int rows_to_compute) {
   return st.on && rows_to_compute > st.whole_rows && rows_to_compute <= st.push_rows;
@@ -534,13 +606,17 @@ struct State {
   bool admitted_last = false; // the last unit was an admission: while a prompt reads, admissions and pieces alternate
   bool push_fits = false;     // a queued prompt of at most push_rows rows, not yet begun, can take a slot now while
                               // one reader reads (the second reader)
+  bool pending = false;       // every reader's next unit waits for its image's pixels (pull.h): none can read now
 };
+// A reader whose pixels are pending reads nothing: it gets no piece, holds no admission back, and is owed nothing; the
+// decoders decode, and with nothing else to do the loop sleeps until a frame or an arrival comes.
 inline Next next(const State& s) {
   const bool owed = s.decoders && s.owed_ms > 0;
-  if (s.arrivals && !owed && !(s.reader && s.admitted_last)) return Next::Admit;  // one a pass, nothing owed
+  const bool reads = s.reader && !s.pending;
+  if (s.arrivals && !owed && !(reads && s.admitted_last)) return Next::Admit;  // one a pass, nothing owed
   if (!s.reader && s.queued && s.reader_fits) return Next::BeginReader;
   if (s.reader && s.push_fits) return Next::BeginReader;  // a short long prompt starts beside it (setup only)
-  if (s.reader && !owed) return Next::Piece;
+  if (reads && !owed) return Next::Piece;
   if (s.decoders) return Next::Decode;
   return Next::Idle;
 }

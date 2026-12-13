@@ -11,6 +11,12 @@
 //   aligner           (only when the range ends at the last block) g and the aligner's output: four blocks of m * 1280
 // 4 per block x 32 + 2 + the pixel gather = 131 for a whole image.
 //
+// Quarter output (RankRunConfig::quarter_span): the aligner's output is not gathered (130 gathers for a whole image) and each
+// rank writes only its quarter of the span: rank r writes columns [1280 r, 1280 r + 1280) of every span row, row-major
+// [rows][1280] (rows = grid.rows(): the start row, each aligner row's lw tokens and its newline, the end row; the start,
+// newline and end rows are rank r's quarter of those weight rows). The four quarters side by side, rank order, are the
+// whole span's [rows][5120] bytes (vit_test --quarter, vit_ring_test quarter).
+//
 // A gather is in place: `buf` holds four equal blocks, this rank's own at buf + rank * block_bytes already written;
 // after the gather every block is there. Block sizes are multiples of 16 bytes.
 #pragma once
@@ -38,7 +44,18 @@ struct RankRunConfig {
   // pixel_slot(work, ...) itself, the caller has already written block 0 of the pixel slot (the image, then zeros up to
   // pixel_block_bytes) and the run neither clears nor copies it.
   const uint8_t* pixels = nullptr;
-  bf16* span = nullptr;  // [grid.rows()][5120] on the device: written when the range ends at the last block; may be null
+  // Rank 0, a range from block 0: the caller writes block 0 of the pixel slot itself (the image, then zeros up to
+  // pixel_block_bytes) on the run's stream before the run's first step, as with pixels == pixel_slot(work, ...), for a caller
+  // that does not know the work area when it makes the config (run_overlapped's slot areas: OverlapSetup::on_image_enter).
+  bool pixels_staged = false;
+  bf16* span = nullptr;  // [grid.rows()][5120] on the device ([rows][1280] with quarter_span): written when the range ends at
+                         // the last block; may be null
+  bool quarter_span = false;  // no aligner gather; this rank's quarter of every span row (see the top of this file)
+  // Device: when set and the range runs the aligner (it ends at the last block), the step after the "g" gather landed first
+  // queues vit::digest_to of merger 1's whole output (G1, [m][5120] as four blocks of 1280; identical on the four ranks once
+  // gathered) into *g1_sum, with no stream sync: a vote compares the four ranks' sums (the last all-gather of a quarter-output
+  // run). Uses the work area's digest scratch.
+  uint64_t* g1_sum = nullptr;
   Wrong wrong = Wrong::None;  // the test errors that live in the run (as run_split's)
   cudaStream_t st = nullptr;
   // Blocks [b0, b1) of the tower; b1 < 0: through the last block. A range that starts at 0 begins with the pixel
@@ -60,8 +77,8 @@ class RankRun {
   bool done() const { return stage_ == kEnd; }
   int gathers_issued() const { return issued_; }
 
-  // The gathers a range makes (131 for [0, 32)).
-  static int gather_count(int b0, int b1, int nblocks);
+  // The gathers a range makes (131 for [0, 32); 130 with quarter_span).
+  static int gather_count(int b0, int b1, int nblocks, bool quarter_span = false);
 
   // What persists between two calls of one image (a RankRun for [0, k) and another for [k, nblocks)): the work area's
   // x (all four blocks, gathered) and the rotary table. Nothing else is read before it is written; every other buffer
@@ -89,6 +106,13 @@ uint8_t* pixel_slot(void* work, int patches, int merged);
 // work area, with the start, newline and end rows) written to dst [count][5120] on the device. The caller cuts the span into
 // the runs it needs (rows of one store number), so the rows go to their place with no copy.
 void write_span_rows(const DevWeights& w, void* work, const Grid& g, int first, int count, bf16* dst, cudaStream_t st);
+// Never after a quarter_span range: the other three ranks' blocks of the aligner's output were not gathered and hold whatever
+// the work area's last gathered image left there (identical on the four ranks, so a vote over whole rows agrees on them).
+// The same after a quarter_span range: rank `rank`'s quarter of rows [first, first + count), dst [count][1280] (columns
+// [1280 rank, 1280 rank + 1280) of the whole span; the layout at the top of this file). Valid after a whole range too.
+void write_span_rows_quarter(const DevWeights& w, void* work, const Grid& g, int rank, int first, int count, bf16* dst,
+                             cudaStream_t st);
+constexpr int kSpanQuarter = kLm / kRanks;  // 1280 columns of a span row on each rank
 
 // What the one-GPU driver does beyond a plain run.
 struct LockstepOpts {
@@ -96,6 +120,7 @@ struct LockstepOpts {
   int skip_gather = -1;                      // test only (a negative control): do not perform the gather of this index
   std::vector<uint64_t>* trace = nullptr;    // rank 0's digests of x after each block
   int* gathers = nullptr;                    // out: the gathers rank 0 issued
+  bool quarter_span = false;                 // spans[r] get rank r's quarter, [rows][1280] (RankRunConfig::quarter_span)
 };
 
 // Steps four RankRuns on one GPU, in lockstep: every rank computes to its next gather point, then the four blocks

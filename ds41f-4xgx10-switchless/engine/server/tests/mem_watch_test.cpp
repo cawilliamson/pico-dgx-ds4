@@ -51,51 +51,22 @@ int main() {
   check(!memwatch::watch_only(1, [&](int i) { return free_only[i]; }, kWatch), "a command of another operation takes the ordinary path");
   check(!memwatch::watch_only(0, [&](int) { return kWatch; }, kWatch), "a command with no operation is not the watch");
   {
-    // the toggle as a pure function of what each step's output shows
-    const uint32_t K = memwatch::kCtlBit, P = 1u << 31;
-    check(K == (1u << 30), "the watch's bit is bit 30: the entries' bits (0-15) and the pause (31) are free of it");
-    uint32_t seen = 0;
-    const uint32_t steps[] = {0, 0, K, K, K, 0, 0, K, K | P, K};
-    std::string at;
-    for (uint32_t ctl : steps) at += memwatch::flipped(seen, ctl) ? '1' : '0';
-    check(at == "0010010100", "red: one watch a flip: steps that show the same value again do not run it (the value last seen)");
-    seen = 0;
-    check(!memwatch::flipped(seen, 0) && !memwatch::flipped(seen, 0), "a run's start sees 0: nothing runs until rank 0 flips");
-    seen = 0;
-    check(!memwatch::flipped(seen, P) && !memwatch::flipped(seen, 1u << 3), "the pause and an entry's bit are not the watch");
-    seen = 0;
-    check(memwatch::flipped(seen, K | (1u << 3)) && !memwatch::flipped(seen, K | P), "the bit beside others is still one flip");
-    // rank 0's side: when the bit is flipped
-    check(memwatch::ride_due(true, 11.0, 0.0, false, false), "red: the watch is due, nothing pauses, no flip waits: rank 0 flips");
-    check(!memwatch::ride_due(true, 5.0, 0.0, false, false), "not due inside the period");
-    check(!memwatch::ride_due(false, 100.0, 0.0, false, false), "red: with the watch off the bit is never set");
-    check(!memwatch::ride_due(true, 11.0, 0.0, true, false), "a pause being asked: the run ends and the watch is a command between runs");
-    check(!memwatch::ride_due(true, 11.0, 0.0, false, true), "a flip no step has read yet is not flipped back");
-    // a flip nobody read: the run ended first; the next run starts with the bit clear and the watch is still due
-    check(memwatch::ride_due(true, 11.0, 0.0, false, false), "red: a flip no step read leaves the watch due (its time is set only when a reading was made)");
-    // a single session's reply: the bit ends nothing, an entry's bit still does
-    check(memwatch::ends_reply(K) == 0, "red: the watch's bit alone ends no single session's reply");
-    check(memwatch::ends_reply(1) != 0, "bit 0 still ends a single session's reply as a cancel");
-    check(memwatch::ends_reply(K | 1) != 0, "the watch's bit beside bit 0 still ends it");
-    check(memwatch::ends_reply(0) == 0, "no bit: the reply goes on");
-  }
-  {  // the split's ride: bit 29 flips once; ends_reply masks 29 and 30
-    const uint32_t K = memwatch::kCtlBit, S = memwatch::kCtlSplitBit, P = 1u << 31;
-    check(S == (1u << 29) && S != K && S != P, "red: the split's bit is bit 29, apart from the watch's (30) and the pause (31)");
-    uint32_t seen = 0;
-    std::string at;
-    for (uint32_t ctl : {0u, 0u, S, S, S, 0u, 0u, S, 0u}) at += memwatch::split_flipped(seen, ctl) ? '1' : '0';
-    check(at == "001001011", "red: one ride a flip: steps that show the same value again do not run it");
-    seen = 0;
-    check(!memwatch::split_flipped(seen, K) && !memwatch::split_flipped(seen, P) && !memwatch::split_flipped(seen, 1u << 3), "the watch's bit, the pause and an entry's bit are not the ride");
-    seen = 0;
-    check(memwatch::split_flipped(seen, S | K | (1u << 3)) && !memwatch::split_flipped(seen, S | K | P), "the bit beside others is still one flip");
-    check(memwatch::ends_reply(S) == 0 && memwatch::ends_reply(S | K) == 0, "red: the ride's bit, alone or beside the watch's, ends no single session's reply");
-    check(memwatch::ends_reply(S | 1) != 0 && memwatch::ends_reply(1) != 0, "bit 0 still ends it beside the ride's bit");
-    // the two toggles are independent: a step that shows both flips both
-    uint32_t ws = 0, ss = 0;
-    check(memwatch::flipped(ws, K | S) && memwatch::split_flipped(ss, K | S) && !memwatch::flipped(ws, K | S) && !memwatch::split_flipped(ss, K | S),
-          "the watch and the ride are each one flip on the same word");
+    {  // nothing between two decode steps: the watch is never due inside a run, however late it is (red with -DPICO_WATCH_RIDES: it rode)
+      bool any = false;
+      for (const double now : {5.0, 11.0, 100.0, 3600.0})
+        for (const bool pausing : {false, true})
+          for (const bool flip : {false, true}) any = any || memwatch::ride_due(true, now, 0.0, pausing, flip);
+      check(!any, "red: no watch exchange is asked inside a decoding run, a period late or an hour late");
+      check(!memwatch::ride_due(false, 100.0, 0.0, false, false), "with the watch off the bit is never set");
+      check(memwatch::due(true, 11.0, 0.0), "the same reading is due between runs: the loop's top issues it after the run ended");
+      // a run of 40 s with the watch due at its 3rd second: it is read at the run's end, 37 s late, once
+      double last = 0, now = 13;
+      int in_run = 0;
+      for (; now < 53; now += 0.127) in_run += memwatch::ride_due(true, now, last, false, false);
+      check(in_run == 0 && memwatch::due(true, now, last), "red: a run of 40 s carries no reading; the reading is due at its end");
+    }
+    // a single session's reply: any low bit of the control word ends it as a cancel; no bit, none
+    check(memwatch::ends_reply(1) != 0 && memwatch::ends_reply(0) == 0, "bit 0 ends a single session's reply; no bit: the reply goes on");
   }
   {  // the watch rides a prompt's chunk: kPfWatch on the chunk's command, no command of its own between two chunks
     check(memwatch::chunk_ride_due(true, 10.0, 0.0), "red: a chunk carries the watch when the period has passed");

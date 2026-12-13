@@ -951,7 +951,10 @@ pub fn memory_json(s: &EngineStats) -> Value {
     json!({"store_numbers": s.store_numbers, "ids_host_bytes": s.ids_host_bytes, "ids_file_sessions": s.ids_file_sessions,
            "engram_cache_bytes": s.engram_cache_bytes, "mem_avail_bytes": s.mem_avail_bytes.to_vec(),
            "owed_groups": s.lent_owed_groups, "tenant_groups": s.tenant_groups.to_vec(), "tenant_models_groups": s.tenant_models_groups,
-           "number_bytes": s.number_bytes, "group_numbers": GROUP_NUMBERS, "ranks": s.ranks})
+           "number_bytes": s.number_bytes, "group_numbers": GROUP_NUMBERS, "ranks": s.ranks,
+           "leases_open": s.leases_open, "lease_bytes": s.lease_bytes, "lease_asks_waiting": s.lease_asks_waiting, "lease_groups": s.lease_groups,
+           "ssd_copies": {"at_ends": s.rest_copies_total, "at_ends_units": s.rest_copy_units_total, "at_ends_us": s.rest_copy_us_total, "at_ends_max_us": s.rest_copy_max_us,
+                          "for_takes": s.take_copies_total, "for_takes_units": s.take_copy_units_total, "for_takes_us": s.take_copy_us_total, "for_takes_max_us": s.take_copy_max_us}})
 }
 
 /// The sizes the SSD CACHE SIZE list offers, in GiB: 128 to 1024 in steps of 128 (the engine takes any size up to the file it made).
@@ -1732,6 +1735,34 @@ mod tests {
     }
 
     #[test]
+    fn the_lend_reaches_the_json() {
+        // protocol 9's STATS (frontend_protocol.h), here a frame of 125 fields (an engine before the SSD copies' eight, which then read 0): the leases' four at 121-124: open leases, their bytes (F + E + W
+        // granted), the asks that wait, tenant 2's groups; a reader of the dashboard's JSON sees a lease that was never given back
+        let mut b = Vec::new();
+        b.extend(2u32.to_le_bytes());
+        b.extend(125u32.to_le_bytes());
+        for i in 0..125u64 {
+            b.extend((i + 1).to_le_bytes());
+        }
+        let crate::protocol::Frame::Stats(s) = crate::protocol::Frame::decode(crate::protocol::T_STATS, &b, |_| 0).unwrap() else { panic!("a STATS frame") };
+        let m = memory_json(&s);
+        assert_eq!((m["leases_open"].as_u64(), m["lease_bytes"].as_u64(), m["lease_asks_waiting"].as_u64(), m["lease_groups"].as_u64()),
+                   (Some(122), Some(123), Some(124), Some(125)), "fields 121-124 by name");
+        assert_eq!((m["ssd_copies"]["at_ends"].as_u64(), m["ssd_copies"]["for_takes_max_us"].as_u64()), (Some(0), Some(0)), "fields the frame does not carry are 0");
+        let mut b = Vec::new();
+        b.extend(2u32.to_le_bytes());
+        b.extend(133u32.to_le_bytes());
+        for i in 0..133u64 {
+            b.extend((i + 1).to_le_bytes());
+        }
+        let crate::protocol::Frame::Stats(s) = crate::protocol::Frame::decode(crate::protocol::T_STATS, &b, |_| 0).unwrap() else { panic!("a STATS frame") };
+        let m = memory_json(&s);
+        assert_eq!((m["ssd_copies"]["at_ends"].as_u64(), m["ssd_copies"]["at_ends_units"].as_u64(), m["ssd_copies"]["at_ends_us"].as_u64(), m["ssd_copies"]["at_ends_max_us"].as_u64()),
+                   (Some(126), Some(127), Some(128), Some(129)), "the SSD copies at requests' ends: fields 125-128");
+        assert_eq!((m["ssd_copies"]["for_takes"].as_u64(), m["ssd_copies"]["for_takes_max_us"].as_u64()), (Some(130), Some(133)), "and for consumers that were short: fields 129-132");
+    }
+
+    #[test]
     fn the_engram_cache_reaches_the_json() {
         let s = EngineStats { pool_numbers: 8913, number_bytes: 2_916_352, image_numbers: 6, lines: 32, ranks: 4, engram_cache_bytes: 2032 << 20,
                               engram_groups: 14, engram_pending_mib: 4096, engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3,
@@ -1967,10 +1998,14 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!((v["taken"].as_u64(), v["free"].as_u64(), v["total"].as_u64(), v["images"].as_u64()), (Some(500), Some(300), Some(800), Some(40)));
         assert_eq!(v["taken"].as_u64().unwrap() + v["free"].as_u64().unwrap(), v["total"].as_u64().unwrap(), "the parts are the value");
-        // the tile prints the total and both parts from these same counts, never the store's start-time share
+        // the tile prints taken and free from these same counts; its total is the store (below)
         let page = include_str!("dashboard.html");
-        // the merged CONTEXT CACHE tile: taken of total from those counts, no POOL box or tile, never the start-time store share
-        assert!(page.contains("used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`,"));
+        // the merged CONTEXT CACHE tile: taken, of the whole store (the memory block's store_numbers: a fixed total, with what is lent out inside
+        // it, every tenant counted), never of the pool left after loans (that total fell and rose with every loan); no POOL box or tile
+        assert!(page.contains("used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * storeN * nb)} GiB`,"));
+        assert!(page.contains("const storeN = mm && Number(mm.store_numbers) > 0 ? Number(mm.store_numbers) : pp.total + lent * gnum;"));
+        assert!(page.contains("const lentBy = [0, 1, 2, 3, 4].map((i) => Number(tg[i]) || 0)"));
+        assert!(!page.contains("`of ${gib(SPARKS * pp.total * nb)} GiB`") && !page.contains("falls and rises as loans change"));
         assert!(!page.contains("'POOL'") && !page.contains("pool.store_numbers") && !page.contains("FREE NOW"));
     }
 
@@ -2091,7 +2126,7 @@ mod tests {
         let Some(out) = node(&src) else { eprintln!("no node here"); return };
         assert_eq!(out, "[639631,0,0]");
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`"));
+        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(storeTok)} tokens`"));
     }
 
     #[test]
@@ -2163,7 +2198,7 @@ mod tests {
         assert!(page.contains("t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %'"));
         assert!(page.contains("`${countText(e.lookups)} rows total${going}`"));
         // every top-strip qualifier is short enough for one line at 1920 px (dash-tiles.mjs measures it with worst-case values)
-        for t in ["no lookups, last minute", "lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(3)])", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
+        for t in ["no lookups, last minute", "lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(2) + gg(3), gg(4)])", "const lent = gg(0) + gg(1) + gg(2) + gg(3) + gg(4);", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
         assert!(!page.contains("t.set(whole.format(Number(e.size_mib))"));
         assert!(page.contains("`of ${whole.format(capGib)} GiB/Spark`"), "the SSD tile says what it is of");
     }
@@ -2727,7 +2762,7 @@ mod tests {
         }
         assert!(!page.contains("READ A 2ND PROMPT BESIDE UP TO"));
         // CONTEXT CACHE and LENT OUT say what they are of
-        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`"));
+        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(storeTok)} tokens`"));
         assert!(page.contains("`of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB`"), "LENT OUT is of the pool the engine took at start");
         assert!(!page.contains("% full ·"), "the SSD tile's value already reads of its size: the qualifier does not repeat the per cent");
         assert!(!page.contains("Number(t.positions)"), "no converted token figure on the SSD tile");

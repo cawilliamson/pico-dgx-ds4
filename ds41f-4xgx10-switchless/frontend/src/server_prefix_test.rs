@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_PREFIX, VERSION_REFUSE, VERSION_WAIT};
+use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener};
@@ -48,6 +48,7 @@ async fn rig_full(tag: &str, mock_version: u32, prefix: bool, max_context: u32) 
         max_context,
         version: mock_version,
         seen: Some(seen.clone()),
+        lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start_with(path.clone(), prefix);
@@ -219,6 +220,113 @@ async fn a_lost_entry_gives_way_to_the_next_one_the_engine_holds() {
             "it reuses at least the first turn B holds, not 0 (cold): {}", d["usage"]);
 }
 
+/// The engine starts again without its sessions (a new binary) and says so at its connect (version 9: the sessions it holds, none):
+/// the table forgets every session the engine does not hold, so the conversation's next turn goes whole at once, on a new session,
+/// and no request is sent naming a prefix the engine lost (seen as bursts of five "no such conversation" before the whole prompt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_engine_lost_its_sessions_no_lost_prefix_is_tried() {
+    let r = rig("held-text", VERSION_LEASE).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert!(submits(&r)[1].2.is_some(), "fixture: the second turn names its prefix");
+    let before = submits(&r).len();
+    assert!(crate::mock::restart(&r.path), "the mock restarts");
+    let t0 = std::time::Instant::now();
+    while !(r.seen.lock().unwrap().iter().filter(|s| matches!(s, Seen::Open)).count() >= 2 && r.app.engine.info().is_some()) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the front-end did not connect again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let c = chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": U2},
+                                 {"role": "assistant", "content": reply_of(&b)}, {"role": "user", "content": U3}])).await;
+    assert_eq!(reply_of(&c), format!("Mock reply to: {U3}"));
+    let s = submits(&r);
+    let after = &s[before..];
+    assert_eq!(after.len(), 1, "one request after the restart, sent whole at once, never a lost prefix first: {after:?}");
+    assert!(after[0].2.is_none() && after[0].1 == 0, "whole, on a session that names no base: {after:?}");
+    assert!(never_two_open(&r.seen.lock().unwrap()));
+}
+
+/// After a mock restart: the moment the mock sees the front-end connect again.
+async fn reconnected(r: &Rig) -> std::time::Instant {
+    let t0 = std::time::Instant::now();
+    loop {
+        if r.seen.lock().unwrap().iter().filter(|s| matches!(s, Seen::Open)).count() >= 2 {
+            return std::time::Instant::now();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "the front-end did not connect again");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// An engine whose CAPS says HELD follows is waited for, however long its kept sessions take to load (here 1.5 s, past the 300 ms
+/// the front-end once waited): a turn sent while it loads is planned only after HELD, so it names no prefix the engine lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_that_comes_late_is_waited_for_before_any_request_is_planned() {
+    let r = rig("held-late", VERSION_LEASE).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    let before = submits(&r).len();
+    crate::mock::control(&r.path, crate::mock::MockCtl { held_delay: Duration::from_millis(1500), ..Default::default() });
+    assert!(crate::mock::restart(&r.path));
+    reconnected(&r).await;
+    let c = chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": U2},
+                                 {"role": "assistant", "content": reply_of(&b)}, {"role": "user", "content": U3}])).await;
+    assert_eq!(reply_of(&c), format!("Mock reply to: {U3}"));
+    let after = submits(&r)[before..].to_vec();
+    assert_eq!(after.len(), 1, "planned before HELD came: a lost prefix tried first: {after:?}");
+    assert!(after[0].2.is_none() && after[0].1 == 0, "whole, on a session that names no base: {after:?}");
+}
+
+/// An engine of version 9 whose CAPS does not say HELD follows (one from before HELD) is served at once: nothing is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_sends_no_held_is_served_at_once() {
+    let r = rig("held-none", VERSION_LEASE).await;
+    crate::mock::control(&r.path, crate::mock::MockCtl { no_held: true, ..Default::default() });
+    assert!(crate::mock::restart(&r.path));
+    let open = reconnected(&r).await;
+    while r.app.engine.info().is_none() {
+        assert!(open.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // published at CAPS (a few ms); an engine waited for a HELD would hold it 300 ms at least: 150 ms keeps both sides far apart
+    assert!(open.elapsed() < Duration::from_millis(150), "the connection was held back {:?} for a HELD that never comes", open.elapsed());
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    assert_eq!(reply_of(&a), format!("Mock reply to: {U1}"));
+}
+
+/// A frame type this front-end does not know (an engine newer than it) is skipped by its length: the connection stays and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_frame_from_a_newer_engine_is_skipped_and_the_connection_serves() {
+    let r = rig("unknown-frame", VERSION_LEASE).await;
+    let mut f = 7u32.to_le_bytes().to_vec();
+    f.extend_from_slice(&0x9fu16.to_le_bytes());
+    f.extend_from_slice(&0u16.to_le_bytes());
+    f.extend_from_slice(b"newer!!");
+    assert_eq!(crate::mock::inject(&r.path, &f), 1, "one connection got the frame");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    assert_eq!(reply_of(&a), format!("Mock reply to: {U1}"));
+    let opens = r.seen.lock().unwrap().iter().filter(|s| matches!(s, Seen::Open)).count();
+    assert_eq!(opens, 1, "the connection was dropped and made again for an unknown frame");
+}
+
+/// An unknown frame type is skipped only up to a small size (`UNKNOWN_FRAME_MAX`): a header of an unknown type naming more (a stream
+/// that lost its framing) closes the connection at once instead of waiting for bytes that never come, and the front-end connects again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_frame_over_the_cap_closes_the_connection() {
+    let r = rig("unknown-big", VERSION_LEASE).await;
+    let mut f = ((2u32 << 20) + 1).to_le_bytes().to_vec();
+    f.extend_from_slice(&0x9fu16.to_le_bytes());
+    f.extend_from_slice(&0u16.to_le_bytes());
+    f.extend_from_slice(b"only a few bytes of it");
+    assert_eq!(crate::mock::inject(&r.path, &f), 1);
+    let t0 = std::time::Instant::now();
+    while r.seen.lock().unwrap().iter().filter(|s| matches!(s, Seen::Open)).count() < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "an unknown frame of 2 MiB held the connection waiting for its bytes");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Against an engine of version 4 the connection says 5, is closed, and the next one says 4: every request carries its whole
 /// prompt and no prefix, and the engine is never held by two connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -234,8 +342,14 @@ async fn against_an_engine_of_the_older_version_it_keeps_the_older_frames() {
     assert_eq!(s[1].3 as u64, n(&b, &["usage", "prompt_tokens"]), "the whole prompt");
     let seen = r.seen.lock().unwrap().clone();
     assert_eq!(
-        &seen[..11],
+        &seen[..17],
         &[
+            Seen::Open,
+            Seen::Hello(VERSION_LEASE),
+            Seen::Closed,
+            Seen::Open,
+            Seen::Hello(VERSION_PULL),
+            Seen::Closed,
             Seen::Open,
             Seen::Hello(VERSION_REFUSE),
             Seen::Closed,
@@ -253,10 +367,10 @@ async fn against_an_engine_of_the_older_version_it_keeps_the_older_frames() {
     assert!(never_two_open(&seen));
 }
 
-/// Against an engine of version 5 the connection says 7, is closed, the next says 6, is closed, and the next one says 5: the prefix
-/// frames work as before and the engine is never held by two connections.
+/// Against an engine of version 5 the connection says 8, is closed, the next says 7, is closed, the next says 6, is closed, and the next
+/// one says 5: the prefix frames work as before and the engine is never held by two connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn against_an_engine_of_version_5_it_says_7_and_6_once_then_5() {
+async fn against_an_engine_of_version_5_it_says_8_7_and_6_once_then_5() {
     let r = rig("v5", VERSION_PREFIX).await;
     assert_eq!(r.app.engine.info().unwrap().version, VERSION_PREFIX);
     let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
@@ -265,17 +379,32 @@ async fn against_an_engine_of_version_5_it_says_7_and_6_once_then_5() {
     assert!(submits(&r)[1].2.is_some(), "the second turn names its prefix: version 5's frames");
     let seen = r.seen.lock().unwrap().clone();
     assert_eq!(
-        &seen[..8],
-        &[Seen::Open, Seen::Hello(VERSION_REFUSE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_WAIT), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PREFIX)],
+        &seen[..14],
+        &[
+            Seen::Open,
+            Seen::Hello(VERSION_LEASE),
+            Seen::Closed,
+            Seen::Open,
+            Seen::Hello(VERSION_PULL),
+            Seen::Closed,
+            Seen::Open,
+            Seen::Hello(VERSION_REFUSE),
+            Seen::Closed,
+            Seen::Open,
+            Seen::Hello(VERSION_WAIT),
+            Seen::Closed,
+            Seen::Open,
+            Seen::Hello(VERSION_PREFIX)
+        ],
         "{seen:?}"
     );
     assert!(never_two_open(&seen));
 }
 
-/// Against an engine of version 6 the front-end says 7, is closed, and says 6 on its next connection and keeps it: the second HELLO
-/// answers version 6.
+/// Against an engine of version 6 the front-end says 8, is closed, says 7, is closed, and says 6 on its next connection and keeps it:
+/// the second HELLO answers version 6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn against_an_engine_of_version_6_it_says_7_once_then_6() {
+async fn against_an_engine_of_version_6_it_says_8_and_7_once_then_6() {
     let r = rig("v6", VERSION_WAIT).await;
     assert_eq!(r.app.engine.info().unwrap().version, VERSION_WAIT, "the second HELLO answered version 6");
     let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
@@ -283,20 +412,43 @@ async fn against_an_engine_of_version_6_it_says_7_once_then_6() {
     assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
     assert!(submits(&r)[1].2.is_some(), "version 6 carries the prefix frames too");
     let seen = r.seen.lock().unwrap().clone();
-    assert_eq!(&seen[..5], &[Seen::Open, Seen::Hello(VERSION_REFUSE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_WAIT)], "{seen:?}");
+    assert_eq!(
+        &seen[..11],
+        &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_WAIT)],
+        "{seen:?}"
+    );
     assert!(never_two_open(&seen));
 }
 
-/// Against an engine of version 7 the front-end says 7 on its first connection and keeps it: the second HELLO answers version 7.
+/// Against an engine of version 7 the front-end says 8, is closed, and says 7 on its next connection and keeps it: the second HELLO
+/// answers version 7, and no CAPS comes (the images of a request go whole).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn against_an_engine_of_version_7_it_says_7_and_keeps_the_connection() {
+async fn against_an_engine_of_version_7_it_says_8_once_then_7() {
     let r = rig("v7", VERSION_REFUSE).await;
     assert_eq!(r.app.engine.info().unwrap().version, VERSION_REFUSE, "the second HELLO answered version 7");
+    assert!(r.app.engine.caps().is_none(), "no CAPS from a version-7 engine");
     let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
     let b = chat(r.addr, turn_two(&reply_of(&a))).await;
     assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
     assert!(submits(&r)[1].2.is_some(), "version 7 carries the prefix frames too");
-    assert_eq!(&r.seen.lock().unwrap()[..2], &[Seen::Open, Seen::Hello(VERSION_REFUSE)]);
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(&seen[..8], &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE)], "{seen:?}");
+    assert!(never_two_open(&seen));
+}
+
+/// Against an engine of version 8 the front-end says 8 on its first connection and keeps it: the second HELLO answers version 8 and is
+/// published with the engine's CAPS (no request sees the version without the caps).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn against_an_engine_of_version_8_it_says_8_and_reads_its_caps() {
+    let r = rig("v8", VERSION_PULL).await;
+    assert_eq!(r.app.engine.info().unwrap().version, VERSION_PULL, "the second HELLO answered version 8");
+    let caps = r.app.engine.caps().expect("CAPS with the version");
+    assert_eq!((caps.max_images, caps.max_image_rows), (600, crate::mock::MOCK_MAX_IMAGE_ROWS));
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    assert!(submits(&r)[1].2.is_some(), "version 8 carries the prefix frames too");
+    assert_eq!(&r.seen.lock().unwrap()[..5], &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL)]);
 }
 
 /// An engine that ignores a HELLO it does not know (it neither closes nor answers) is served with the version-4 frames once the second
@@ -326,7 +478,7 @@ async fn an_engine_that_never_answers_version_5_is_served_with_version_4() {
     let info = engine.wait_connected(Duration::from_secs(10)).await.expect("connected");
     assert_eq!(info.version, VERSION);
     assert!(t.elapsed() >= Duration::from_millis(250), "it waited for the second HELLO: {:?}", t.elapsed());
-    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_REFUSE], "it said version 7 once and did not reconnect");
+    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_LEASE], "it said version 9 once and did not reconnect");
     let _ = std::fs::remove_file(&path);
 }
 
@@ -405,7 +557,7 @@ async fn a_table_loaded_before_the_engines_hello_keeps_every_session() {
     let said = app.load_sessions(&file, 3600);
     assert!(said.contains("300 sessions"), "{said}");
     assert_eq!(app.sessions.lock().unwrap().len(), 300, "the load trimmed the table before any limit was known");
-    let cfg = MockConfig { socket: path.clone(), tok, delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version: VERSION_PREFIX, seen: None };
+    let cfg = MockConfig { socket: path.clone(), tok, delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20, version: VERSION_PREFIX, seen: None, lease_max: crate::mock::MOCK_LEASES };
     let mock = tokio::spawn(crate::mock::run(cfg));
     assert!(app.engine.wait_connected(Duration::from_secs(10)).await.is_some());
     tokio::time::sleep(Duration::from_millis(500)).await;

@@ -270,7 +270,7 @@ class EngineDev : public StoreDev {
   // reads are the ones the steps wrote), and nothing on the model's stream waits for it.
   cudaStream_t sg = nullptr;
   cudaEvent_t ev_m = nullptr;        // recorded on the model's stream at the first call of a command; sg waits for it
-  uint8_t* gq = nullptr;             // a quarter and its trailer: kDiskBytes
+  uint8_t* gq = nullptr;             // a quarter and its trailer: kDiskBytes; kept after the start only with DSGB10_IMAGE_SCRATCH=1
   uint8_t* gather_g = nullptr;       // a bookmark's bytes, then its image block
   size_t gather_g_bytes = 0;
   uint64_t* d_five = nullptr;        // the five sum words of the image being made
@@ -307,6 +307,15 @@ class EngineDev : public StoreDev {
     CUDA_CHECK(cudaMalloc(&d_sums, sums_slots * 5 * sizeof(uint64_t)));
     CUDA_CHECK(cudaMemset(d_sums, 0, sums_slots * 5 * sizeof(uint64_t)));
     warm_kernels();
+    if (!image_scratch()) {  // only the kernels' first launches used it: an image is made in its staging slot, so it would be held for nothing
+      CUDA_CHECK(cudaFree(gq));  // (the start table's split line still counts its 0.75 MiB: the older path can be selected)
+      gq = nullptr;
+    }
+  }
+  // DSGB10_IMAGE_SCRATCH=1 (a test control): a cache piece's image is made through device scratch (gq) and a copy to staging, the path of before
+  static bool image_scratch() {
+    static const bool on = std::getenv("DSGB10_IMAGE_SCRATCH") && std::atoi(std::getenv("DSGB10_IMAGE_SCRATCH")) == 1;
+    return on;
   }
   // every kernel the imager and the read-back use is launched once here, at the start, with the model's stream empty, on scratch held already (a piece laid over
   // gather_g, gq, exbuf, d_five, d_tmp: no pool block, nothing written to the file). An image kernel's first launch inside a decoding run does not return on any rank,
@@ -502,12 +511,18 @@ class EngineDev : public StoreDev {
   uint64_t image_quarter(uint32_t c, size_t off, int handle, int list, int piece, int written) override {
     need_scratch();
     begin_cmd();
-    qm::quarter(piece_of(c), gq, m.rank, written, sg);
+    // The image is made in its staging slot: the quarter's gather, the trailer and the block's sum write and read the pinned memory the
+    // writer thread writes from, so no copy to staging follows (measured on a GB10: 0.49 ms for 64 units against 2.15 through
+    // device scratch and a copy). DSGB10_IMAGE_SCRATCH=1 (a test control): the path of before, through gq and a copy.
+    const bool scratch = image_scratch();
+    uint64_t seq = 0;
+    uint8_t* blk = scratch ? gq : static_cast<uint8_t*>(file->stage(qm::kDiskBytes, off, sg, &seq));
+    qm::quarter(piece_of(c), blk, m.rank, written, sg);
     qm::piece_sums(piece_of(c), written, d_five, sg);
-    qm::trailer_device(d_five, (uint32_t)m.rank, (uint32_t)handle, (uint32_t)list, (uint32_t)piece, (uint32_t)written, gq + qm::kQuarterBytes,
+    qm::trailer_device(d_five, (uint32_t)m.rank, (uint32_t)handle, (uint32_t)list, (uint32_t)piece, (uint32_t)written, blk + qm::kQuarterBytes,
                        qm::kTrailerBytes, sg);
-    sum_block(gq, qm::kDiskBytes, file->sum(off, false), sg);
-    return file->write(gq, qm::kDiskBytes, off, sg);
+    sum_block(blk, qm::kDiskBytes, file->sum(off, false), sg);
+    return scratch ? file->write(gq, qm::kDiskBytes, off, sg) : seq;
   }
   // a bookmark's bytes through gather_g; this rank's slice [r * Q, (r + 1) * Q) and the trailer's words after it, in one image block
   uint64_t image_bookmark(const Nums& numbers, size_t bytes, size_t off, int handle, int list, int piece) override {
@@ -624,6 +639,7 @@ void Model::Impl::make_store() {
   g.poison = pool_poison;
   g.split = opt.kv_split;
 #ifndef PICO_OLD_RULES
+  g.end_own = opt.imager;  // the end bookmark may take the numbers of the conversation's own oldest window bookmarks (store_core.cpp own_bookmarks_out)
   g.imager = opt.imager, g.mark = opt.imager && opt.kv_split;  // every write is a quarter in the background; a split mode also marks
 #endif
   store_dev = std::make_unique<EngineDev>(*this);
@@ -720,17 +736,18 @@ size_t Model::Impl::img_numbers() const { return core->img_numbers(); }
 
 const uint8_t* Model::Impl::img_row(int key, size_t row) const {
   const imgrows::Ledger::Rows* r = core->img_find(key);
-  if (!r || row >= r->rows) die("model: image row %zu of flight %d is not in the store", row, key);
+  if (!r || row >= r->rows || row < r->freed * imgrows::kPerNumber) die("model: image row %zu of flight %d is not in the store", row, key);
   const imgrows::Where w = imgrows::where(row);
-  return pool_arr[0] + ((size_t)r->nums[w.number] << attn::kChunkShift) * kKvEntryBytes[0] + w.offset;
+  return pool_arr[0] + ((size_t)r->nums[w.number - r->freed] << attn::kChunkShift) * kKvEntryBytes[0] + w.offset;
 }
 
 // The numbers for flight `key`'s rows: lowest free first, evicting idle conversations while too few are free (the
 // command's pinned sessions stay). The slot's reservation for them is spent either way.
 bool Model::Impl::img_take(int key, size_t rows, int slot) { return core->img_take(key, rows, slot); }
 
-// Rows [row0, row0 + n) from host memory into the flight's numbers, one staging piece at a time: the piece waits for the
-// copy that last read the buffer, and its own copy is queued on the model's stream behind everything that read the numbers.
+// Rows [row0, row0 + n) from host memory (whole rows) into the flight's numbers, one staging piece at a time: this rank keeps its
+// quarter of each, columns [1280 rank, 1280 rank + 1280) (img_rows.h). The piece waits for the copy that last read the buffer, and its
+// own copy is queued on the model's stream behind everything that read the numbers.
 void Model::Impl::img_fill(int key, size_t row0, size_t n, const uint16_t* src) {
   const imgrows::Ledger::Rows* r = core->img_find(key);
   if (!r || row0 + n > r->rows || n > Model::kImgStageRows) die("model: image rows [%zu, %zu) of flight %d do not fit its %zu", row0, row0 + n, key, r ? r->rows : 0);
@@ -742,17 +759,29 @@ void Model::Impl::img_fill(int key, size_t row0, size_t n, const uint16_t* src) 
   std::memcpy(img_stage, src, n * imgrows::kRowBytes);
   size_t at = 0;
   imgrows::runs(row0, row0 + n, [&](size_t r0, size_t cnt) {
-    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(img_row(key, r0)), img_stage + at, cnt * imgrows::kRowBytes, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpy2DAsync(const_cast<uint8_t*>(img_row(key, r0)), imgrows::kQuarterBytes, img_stage + at + (size_t)rank * imgrows::kQuarterBytes,
+                                 imgrows::kRowBytes, imgrows::kQuarterBytes, cnt, cudaMemcpyHostToDevice, st));
     at += cnt * imgrows::kRowBytes;
   });
   CUDA_CHECK(cudaEventRecord(img_stage_ev, st));
 }
 
+// The flight's leading numbers whose rows are all below row `below` back to the pool (img_rows.h trim)
+void Model::Impl::img_trim(int key, size_t below) { core->img_trim(key, below); }
+
 // key's numbers back to the pool (key 0: every flight's). Reads of them are queued on the model's stream ahead of any
 // later write, so the numbers can be taken again at once.
 void Model::Impl::img_free(int key) {
+  vit_out_drop(key);  // its images still encoded beside decode write their own slots, never these rows: nothing waits
   const bool had = core->has_store();
   core->img_free(key);
+  {
+    std::lock_guard<std::mutex> l(vit.mu);
+    if (key == 0) vit.written.clear();  // its images' written marks go with it (vision_register made them; a flight's
+    else vit.written.erase(key);        // key may be registered before its first rows are taken, so nothing else drops them)
+    for (auto it = vit.bdone.begin(); it != vit.bdone.end();)  // and its images' records beside decode
+      it = key == 0 || it->first.first == key ? vit.bdone.erase(it) : std::next(it);
+  }
   if (!had) return;
   for (ImgSet& d : imgs)  // a view parked on a unit that read the rows
     if (d.key == key || key == 0) d.span.clear(), d.row0.clear(), d.key = 0;
@@ -963,6 +992,11 @@ void Model::state_ride(uint64_t settled, int h, int budget, const std::vector<in
   ++d_->core->split_counts.rides;
   d_->core->settle(settled, live);
   if (h > 0 && budget > 0) d_->core->image(h, budget, live);
+}
+void Model::state_image(int h, int budget) { d_->core->image_some(h, budget); }
+void Model::state_clean(int numbers) { d_->core->clean_some(numbers); }
+size_t Model::state_giveable_all_joint(const std::vector<int>& keep, const std::vector<int>& lines) const {
+  return d_->core->giveable_all_joint(keep, lines);
 }
 int Model::image_room_pieces(int maxn) const {
   int n = maxn;

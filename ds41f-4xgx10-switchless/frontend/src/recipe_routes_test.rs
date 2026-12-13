@@ -649,10 +649,11 @@ fn a_reasoning_prefix_after_an_empty_system_message_is_refused() {
 fn chat_image_count_boundary() {
     let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
     let mut r = request();
-    r["messages"][0]["content"] = json!(vec![image.clone(); 100]);
-    assert_eq!(answer(&cfg(), &r).unwrap().images.len(), 100);
-    r["messages"][0]["content"] = json!(vec![image; 101]);
-    assert_eq!(answer(&cfg(), &r).err().unwrap(), "at most 100 images per request");
+    // DeepSeek's limit: 600 images a request (an engine of protocol version 7 takes 100 of them: refused at the request's start)
+    r["messages"][0]["content"] = json!(vec![image.clone(); 600]);
+    assert_eq!(answer(&cfg(), &r).unwrap().images.len(), 600);
+    r["messages"][0]["content"] = json!(vec![image; 601]);
+    assert_eq!(answer(&cfg(), &r).err().unwrap(), "at most 600 images per request");
 }
 
 /// A request as the kit's clients send it (a developer message, a tool with a field the schema does not have, the effort through
@@ -789,4 +790,17 @@ fn encode_ids_is_the_references_on_the_checkpoints_tokenizer() {
         cases += 1;
     }
     eprintln!("encode_ids parity: {cases} cases compared on {path}");
+}
+
+/// Once rendered, the request's conversation holds no image payload: the records the workers read are the one copy
+/// kept for the request's life (the conversation is kept beside them until the reply ends).
+#[test]
+fn the_conversation_lets_its_images_go_once_rendered() {
+    let png = format!("data:image/png;base64,{}", "A".repeat(4000));
+    let req = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": png}}]}]});
+    let mut a = answer(&cfg(), &req).unwrap();
+    assert_eq!(a.images.len(), 1);
+    assert!(image_payload_bytes(&a.cr) >= 4000, "the conversation holds the image before");
+    forget_image_payloads(&mut a.cr);
+    assert_eq!(image_payload_bytes(&a.cr), 0, "the conversation still holds the image's text");
 }

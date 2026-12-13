@@ -292,7 +292,7 @@ def run_flush(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--log', required=True, help="rank 0's log from the engine's start (engine-test.sh keeps it)")
     ap.add_argument('--conversations', type=int, default=72)
     ap.add_argument('--arm', choices=['full', 'flush'], default='full')

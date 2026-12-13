@@ -83,6 +83,20 @@ __global__ void k_embed_pick(const bf16* recv, int rq, const int* tokens, bf16* 
   fan_row(recv + ((size_t)embed_shard::owner(id) * rq + t) * kDim, x + (size_t)t * kHcDim, pre_mix + t * kHc);
 }
 
+// Row r of x from four quarters: quarter k of it at q + (k * rq + j0 + r) * 1280, the all-to-all's block from rank k
+// (columns [1280 k, 1280 k + 1280) of the image row), into the 4 hc copies, as k_inject_rows writes a whole row: the same bytes.
+__global__ void k_inject_quarters(const bf16* q, int rq, int j0, bf16* x) {
+  const int r = blockIdx.x;
+  constexpr int kQ8 = kDim / 4 / 8;  // a quarter's 16-byte words (160)
+  uint4* dst = reinterpret_cast<uint4*>(x + (size_t)r * kHcDim);
+  for (int i = threadIdx.x; i < kDim / 8; i += blockDim.x) {
+    const int k = i / kQ8;
+    const uint4 v = reinterpret_cast<const uint4*>(q + ((size_t)k * rq + j0 + r) * (kDim / 4))[i - k * kQ8];
+#pragma unroll
+    for (int c = 0; c < kHc; ++c) dst[c * (kDim / 8) + i] = v;
+  }
+}
+
 __global__ void k_inject_rows(const bf16* rows, bf16* x) {
   const int r = blockIdx.x;
   const uint4* src = reinterpret_cast<const uint4*>(rows + (size_t)r * kDim);
@@ -262,6 +276,12 @@ void embed_pick(const bf16* recv, int rq, const int* tokens, int n, bf16* x, flo
 void inject_rows(const bf16* rows, int R, bf16* x, cudaStream_t s) {
   if (R <= 0) return;
   k_inject_rows<<<R, 256, 0, s>>>(rows, x);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void inject_quarters(const bf16* q, int rq, int j0, int R, bf16* x, cudaStream_t s) {
+  if (R <= 0) return;
+  k_inject_quarters<<<R, 256, 0, s>>>(q, rq, j0, x);
   CUDA_CHECK(cudaGetLastError());
 }
 

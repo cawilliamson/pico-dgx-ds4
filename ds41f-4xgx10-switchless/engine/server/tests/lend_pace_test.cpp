@@ -46,6 +46,12 @@ int main() {
     s.settle_due = true;
     check(lendpace::pause_due(s), "a due settle pauses");
   }
+  {  // an image request whose lease can be granted, or that may be admitted, waits for the loop: the run pauses for it as for an arrival
+    lendpace::State s;
+    s.lease_due = true;
+    check(lendpace::pause_due(s) && lendpace::pause_why(s) == lendpace::Why::Lease && std::string(lendpace::why_text(lendpace::Why::Lease)) == "an image request's lease",
+          "an image request's lease due pauses the run (Why::Lease)");
+  }
   {
     // a run of 30 s at 10 ms a step with the watch due every 10 s and nothing else: it never pauses
     int pauses = 0;

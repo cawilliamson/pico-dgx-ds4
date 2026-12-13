@@ -14,12 +14,20 @@ pub const VERSION_WAIT: u32 = 6;
 /// The version of a front-end that reads the DONE reasons `Refused`, `TooLong` and `Unavailable` (`kVersionRefuse`): everything
 /// `VERSION_WAIT` has. An older connection reads `Error` for each, with the same text.
 pub const VERSION_REFUSE: u32 = 7;
+/// The version of a front-end that pulls a pixel request's images one at a time (`kVersionPull`): everything `VERSION_REFUSE` has, the
+/// SUBMIT flag `FLAG_PIXELS_PULL`, the engine's PULL frames answered with PIXELS, and the CAPS frame the engine sends right after its
+/// second HELLO. An engine of an older version closes at it; the front-end then says `VERSION_REFUSE` and sends whole frames.
+pub const VERSION_PULL: u32 = 8;
+/// The version of a front-end that takes a memory lease for each image request (`kVersionLease`, docs/protocol.md):
+/// everything `VERSION_PULL` has, STAGE and STAGED, the CAPS fields of the lease, `PIXELS_GONE`.
+/// An engine of this version refuses image requests from an older connection.
+pub const VERSION_LEASE: u32 = 9;
 /// The text of a `PrefixGone` DONE whose entry the engine does not hold at all (engine/server/prefix.h `gone_text`, `Gone::kNoEntry`).
 /// A request that named it may continue another entry; every other `PrefixGone` names an entry the engine still holds, changed.
 pub const GONE_NO_ENTRY: &str = "no such conversation at the prompt's window";
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
-/// Up to 100 image spans, plus room for a 1M-token prompt and framing.
-pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
+/// A whole frame's image spans (at most `MAX_FRAME_IMAGES`), plus room for a 1M-token prompt and framing (the engine's `kMaxFrame`).
+pub const MAX_FRAME: usize = crate::vision::MAX_FRAME_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
 
 /// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
 const SUBMIT_FIXED: usize = 72;
@@ -34,12 +42,47 @@ pub const T_CANCEL: u16 = 0x03;
 pub const T_RELEASE: u16 = 0x04;
 pub const T_STATS_REQ: u16 = 0x05;
 pub const T_CONFIG: u16 = 0x06;
+/// Front-end to rank 0 (version 8): one image of a pulling request, the answer to a PULL.
+pub const T_PIXELS: u16 = 0x07;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
 pub const T_PROGRESS: u16 = 0x84;
 pub const T_STATS: u16 = 0x85;
 pub const T_WAIT: u16 = 0x86;
+/// Rank 0 to the front-end (version 8): send one image of a pulling request.
+pub const T_PULL: u16 = 0x87;
+/// Rank 0 to the front-end (version 8), once, right after its second HELLO: what the engine takes.
+pub const T_CAPS: u16 = 0x88;
+/// Front-end to rank 0 (version 9): a lease's whole size (F, E, W in bytes); all 0 closes it.
+pub const T_STAGE: u16 = 0x08;
+/// Rank 0 to the front-end (version 9): a lease granted, its read ended, closed or refused.
+pub const T_STAGED: u16 = 0x89;
+/// STAGE's flag: the size at the SUBMIT (sent right before it); after it the lease never grows.
+pub const STAGE_FINAL: u32 = 1;
+/// STAGED's states.
+pub const STAGED_GRANTED: u32 = 1;
+pub const STAGED_READ_ENDED: u32 = 2;
+pub const STAGED_CLOSED: u32 = 3;
+pub const STAGED_REFUSED: u32 = 4;
+/// STAGED's flag with `STAGED_READ_ENDED`: the request may read its images again (keep F and E to its end).
+pub const STAGED_MAY_READ_AGAIN: u32 = 1;
+/// STAGED's flag with `STAGED_REFUSED`: the engine could not lend it now (the media workers' limits could not
+/// be set): 503; without it the lease was past the largest: 413/400. A refusal is terminal: the lease ended on the engine's side.
+pub const STAGED_REFUSED_UNAVAILABLE: u32 = 2;
+/// Front-end to rank 0 (version 9): the leases the front-end holds open on this connection, every 5 s, an empty list too
+/// (u32 n, u32 0, n x u64 req_id); the engine ends every lease of the connection not in the list.
+pub const T_RECONCILE: u16 = 0x09;
+/// Rank 0 to the front-end: its answer, the same layout: the leases it holds open on this connection after that.
+pub const T_RECONCILED: u16 = 0x8A;
+/// Rank 0 to the front-end (version 9), once at every connect, right after CAPS and before it reads any SUBMIT: every session it holds
+/// (u32 n, u32 0, n x u64 session_id). The front-end's table drops the sessions not in it before it plans a request.
+pub const T_HELD: u16 = 0x8B;
+/// CAPS' flag: a HELD frame follows this CAPS on this connection (the engine sends it once its kept sessions are loaded, which may take
+/// longer than its start's other steps). Without it the engine sends no HELD.
+pub const CAPS_HELD_FOLLOWS: u32 = 1;
+/// PIXELS' flag (version 9): no pixel bytes follow; the front-end has none for that image (they were let go).
+pub const PIXELS_GONE: u32 = 1;
 
 /// What a request waits for (`fe::WaitKind`): the WAIT frame's `kind`. 0: the wait is over.
 pub const WAIT_NONE: u32 = 0;
@@ -47,6 +90,8 @@ pub const WAIT_WINDOW: u32 = 1;
 pub const WAIT_POOL: u32 = 2;
 pub const WAIT_SLOT: u32 = 3;
 pub const WAIT_PARKED: u32 = 4;
+/// Version 9: a lease's ask waits for memory (the WAIT frame's req_id is the lease's).
+pub const WAIT_LEASE: u32 = 5;
 
 /// The kind's word, as the requests API and the page say it
 pub fn wait_kind_name(kind: u32) -> &'static str {
@@ -55,6 +100,7 @@ pub fn wait_kind_name(kind: u32) -> &'static str {
         WAIT_POOL => "pool",
         WAIT_SLOT => "slot",
         WAIT_PARKED => "parked",
+        WAIT_LEASE => "lease",
         _ => "none",
     }
 }
@@ -72,6 +118,9 @@ pub const FLAG_ABLIT: u32 = 16;
 /// The request carries only the suffix of its prompt (`Submit::prefix` names the rest); only on a connection of `VERSION_PREFIX`.
 /// Set by the encoder from `Submit::prefix`, never by a caller.
 pub const FLAG_PREFIX: u32 = 64;
+/// vision, with FLAG_PIXELS (connections of `VERSION_PULL` only): the image part is the spans and the grids, no pixels; the engine asks
+/// for each image with a PULL when it is about to encode it, and the front-end answers each with a PIXELS frame (`pixels_frame`).
+pub const FLAG_PIXELS_PULL: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -169,6 +218,43 @@ impl Submit {
     }
 }
 
+/// What the engine takes (its CAPS frame, version 8): the images a request may carry and the image rows it may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub max_images: u32,
+    pub max_image_rows: u64,
+    /// Version 9 (0 from an older engine): the largest F + E + W one lease may hold, one store number's bytes, a pulling request's E,
+    /// the largest frame with no lease the reader takes, and how long unused lent groups stay.
+    pub lease_max_bytes: u64,
+    pub lease_unit_bytes: u64,
+    pub pull_window_bytes: u64,
+    pub text_frame_max_bytes: u64,
+    pub linger_ms: u32,
+    /// Version 9: `CAPS_*` bits (the word after `linger_ms`, reserved before HELD).
+    pub flags: u32,
+}
+
+/// A PIXELS frame (its 8-byte header included): image `image` of request `req_id`, its 588 x n_h x n_w bytes as they are. Written once,
+/// header and bytes, without a copy of the bytes first.
+pub fn pixels_frame(req_id: u64, image: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut v = pixels_head(req_id, image, bytes.len());
+    v.extend_from_slice(bytes);
+    v
+}
+
+/// A PIXELS frame's 24 bytes before its `len` pixel bytes (the header and the request, the image, flags 0): written ahead of the bytes
+/// as they came from the worker, with no copy of them into a frame.
+pub fn pixels_head(req_id: u64, image: u32, len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + 16);
+    v.extend_from_slice(&((16 + len) as u32).to_le_bytes());
+    v.extend_from_slice(&T_PIXELS.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&req_id.to_le_bytes());
+    v.extend_from_slice(&image.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
 impl Submit {
     /// A pixel part's grids (n_h, n_w patches) per image, as the engine reads them (engine/server/pixels.h): each with the span's
     /// rows it makes and the engine's limits checked. Empty without FLAG_PIXELS.
@@ -239,7 +325,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 113;
+pub const STATS_FIELDS: usize = 133;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -411,6 +497,40 @@ pub struct EngineStats {
     pub held_bookmarks: u64,
     pub held_image_rows: u64,
     pub held_shared: u64,
+    /// requests a standstill parked on the SSD since the start
+    pub park_total: u64,
+    /// parked requests that went on from the SSD
+    pub park_return_total: u64,
+    /// the server's token ids' buffers in memory (their capacity), bytes
+    pub ids_held_bytes: u64,
+    /// the image encoder's own command time on rank 0 since the start, us
+    pub encode_us_total: u64,
+    /// images the encoder finished since the start
+    pub encode_images_total: u64,
+    /// the most encoder time between two steps of a decoding run, us
+    pub encode_gap_max_us: u64,
+    /// the encoder's own time beside decode (its green context) since the start, us
+    pub encode_beside_us_total: u64,
+    /// the in-place time of the images encoded beside decode, by the encoder's cost model, us
+    pub encode_equiv_us_total: u64,
+    /// image memory lent per request (protocol 9): the open leases
+    pub leases_open: u64,
+    /// their bytes (F + E + W granted)
+    pub lease_bytes: u64,
+    /// the asks that wait
+    pub lease_asks_waiting: u64,
+    /// tenant 2's groups
+    pub lease_groups: u64,
+    /// the SSD copies made at requests' ends and arrivals: the pauses that wrote something, their units, the microseconds they added, the longest
+    pub rest_copies_total: u64,
+    pub rest_copy_units_total: u64,
+    pub rest_copy_us_total: u64,
+    pub rest_copy_max_us: u64,
+    /// the same for a consumer that was short and found only cache with no copy on the SSD
+    pub take_copies_total: u64,
+    pub take_copy_units_total: u64,
+    pub take_copy_us_total: u64,
+    pub take_copy_max_us: u64,
 }
 
 impl EngineStats {
@@ -529,6 +649,26 @@ impl EngineStats {
             self.held_bookmarks,
             self.held_image_rows,
             self.held_shared,
+            self.park_total,
+            self.park_return_total,
+            self.ids_held_bytes,
+            self.encode_us_total,
+            self.encode_images_total,
+            self.encode_gap_max_us,
+            self.encode_beside_us_total,
+            self.encode_equiv_us_total,
+            self.leases_open,
+            self.lease_bytes,
+            self.lease_asks_waiting,
+            self.lease_groups,
+            self.rest_copies_total,
+            self.rest_copy_units_total,
+            self.rest_copy_us_total,
+            self.rest_copy_max_us,
+            self.take_copies_total,
+            self.take_copy_units_total,
+            self.take_copy_us_total,
+            self.take_copy_max_us,
         ]
     }
 
@@ -636,6 +776,26 @@ impl EngineStats {
             held_bookmarks: f(110),
             held_image_rows: f(111),
             held_shared: f(112),
+            park_total: f(113),
+            park_return_total: f(114),
+            ids_held_bytes: f(115),
+            encode_us_total: f(116),
+            encode_images_total: f(117),
+            encode_gap_max_us: f(118),
+            encode_beside_us_total: f(119),
+            encode_equiv_us_total: f(120),
+            leases_open: f(121),
+            lease_bytes: f(122),
+            lease_asks_waiting: f(123),
+            lease_groups: f(124),
+            rest_copies_total: f(125),
+            rest_copy_units_total: f(126),
+            rest_copy_us_total: f(127),
+            rest_copy_max_us: f(128),
+            take_copies_total: f(129),
+            take_copy_units_total: f(130),
+            take_copy_us_total: f(131),
+            take_copy_max_us: f(132),
         }
     }
 }
@@ -700,6 +860,47 @@ pub enum Frame {
     /// Front-end to rank 0: interleaved prefill's settings, at once (the dashboard's live settings).
     Config(ConfigFrame),
     Stats(EngineStats),
+    /// Rank 0 to the front-end (version 8): send image `image` of pulling request `req_id`.
+    Pull { req_id: u64, image: u32 },
+    /// Rank 0 to the front-end (version 8), once after its second HELLO: what it takes.
+    Caps(Caps),
+    /// Front-end to rank 0 (version 8): image `image` of pulling request `req_id` (`pixels_frame` writes it without a copy).
+    Pixels { req_id: u64, image: u32, data: Vec<u8> },
+    /// Front-end to rank 0 (version 9): no bytes for image `image` of `req_id` (they were let go): the engine ends the request.
+    PixelsGone { req_id: u64, image: u32 },
+    /// Front-end to rank 0 (version 9): a lease's whole size.
+    Stage(Stage),
+    /// version 9: the leases the front-end holds open on this connection
+    Reconcile(Vec<u64>),
+    /// the engine's answer: the leases it holds open on this connection
+    Reconciled(Vec<u64>),
+    /// Rank 0 to the front-end (version 9), once at its connect: the sessions it holds.
+    Held(Vec<u64>),
+    /// A frame of a type this front-end does not know (an engine newer than it), read by its length: skipped.
+    Unknown(u16),
+    /// Rank 0 to the front-end (version 9).
+    Staged(Staged),
+}
+
+/// A lease's whole size: F (dsfront on rank 0's Spark), E (rank 0's frames), W (the worker calls on each Spark), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stage {
+    pub req_id: u64,
+    pub f: u64,
+    pub e: u64,
+    pub w: u64,
+    pub flags: u32,
+}
+
+/// A lease's news: the sizes held, and its state (`STAGED_*`) and flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Staged {
+    pub req_id: u64,
+    pub f: u64,
+    pub e: u64,
+    pub w: u64,
+    pub state: u32,
+    pub flags: u32,
 }
 
 // ------------------------------------------------------------------ encoding
@@ -809,6 +1010,48 @@ impl Frame {
                 }
                 w.finish()
             }
+            Frame::Pull { req_id, image } => {
+                let mut w = W::new(T_PULL);
+                w.u64(*req_id).u32(*image).u32(0);
+                w.finish()
+            }
+            Frame::Caps(c) => {
+                let mut w = W::new(T_CAPS);
+                w.u32(c.max_images).u32(0).u64(c.max_image_rows);
+                if c.lease_max_bytes > 0 {
+                    w.u64(c.lease_max_bytes).u64(c.lease_unit_bytes).u64(c.pull_window_bytes).u64(c.text_frame_max_bytes).u32(c.linger_ms).u32(c.flags);
+                }
+                w.finish()
+            }
+            Frame::Unknown(ty) => W::new(*ty).finish(),
+            Frame::PixelsGone { req_id, image } => {
+                let mut w = W::new(T_PIXELS);
+                w.u64(*req_id).u32(*image).u32(PIXELS_GONE);
+                w.finish()
+            }
+            Frame::Reconcile(ids) | Frame::Reconciled(ids) | Frame::Held(ids) => {
+                let mut w = W::new(match self {
+                    Frame::Reconcile(_) => T_RECONCILE,
+                    Frame::Reconciled(_) => T_RECONCILED,
+                    _ => T_HELD,
+                });
+                w.u32(ids.len() as u32).u32(0);
+                for id in ids {
+                    w.u64(*id);
+                }
+                w.finish()
+            }
+            Frame::Stage(t) => {
+                let mut w = W::new(T_STAGE);
+                w.u64(t.req_id).u64(t.f).u64(t.e).u64(t.w).u32(t.flags).u32(0);
+                w.finish()
+            }
+            Frame::Staged(t) => {
+                let mut w = W::new(T_STAGED);
+                w.u64(t.req_id).u64(t.f).u64(t.e).u64(t.w).u32(t.state).u32(t.flags);
+                w.finish()
+            }
+            Frame::Pixels { req_id, image, data } => pixels_frame(*req_id, *image, data),
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
@@ -885,10 +1128,15 @@ impl Frame {
                 if flags & FLAG_IMAGES != 0 && flags & FLAG_PIXELS != 0 {
                     return Err("SUBMIT with both rows and pixels".to_string());
                 }
+                let pull = flags & FLAG_PIXELS_PULL != 0;
+                if pull && flags & FLAG_PIXELS == 0 {
+                    return Err("SUBMIT that pulls pixels without the pixel flag".to_string());
+                }
                 let images = if flags & (FLAG_IMAGES | FLAG_PIXELS) != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
-                    if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
+                    let most = if pull { crate::vision::MAX_IMAGES } else { crate::vision::MAX_FRAME_IMAGES };
+                    if !(1..=most).contains(&n) {
                         return Err(format!("SUBMIT with {n} images"));
                     }
                     let mut rows = 0usize;
@@ -901,7 +1149,10 @@ impl Frame {
                         }
                         rows += span;
                     }
-                    if flags & FLAG_PIXELS != 0 {
+                    if pull {
+                        // the grids only: the engine asks for each image's bytes
+                        r.bytes(crate::vision::pad8(4 * n)).map_err(|_| "SUBMIT: the pixel grids are cut short".to_string())?;
+                    } else if flags & FLAG_PIXELS != 0 {
                         // the grids, then each image's bytes, each padded to 8; the count must be exact
                         let grids = r.bytes(crate::vision::pad8(4 * n)).map_err(|_| "SUBMIT: the pixel grids are cut short".to_string())?;
                         let mut bytes = 0usize;
@@ -985,6 +1236,55 @@ impl Frame {
                 Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error, tail })
             }
             T_PROGRESS => Frame::Progress { req_id: r.u64()?, computed: r.u32()?, total: r.u32()? },
+            T_PULL => {
+                let (req_id, image) = (r.u64()?, r.u32()?);
+                r.u32()?;
+                Frame::Pull { req_id, image }
+            }
+            T_CAPS => {
+                // the fields this front-end knows; a later engine may add fields after them (version 9: the lease's)
+                let (max_images, _, max_image_rows) = (r.u32()?, r.u32()?, r.u64()?);
+                let mut c = Caps { max_images, max_image_rows, ..Caps::default() };
+                if p.len() - r.i >= 40 {
+                    c.lease_max_bytes = r.u64()?;
+                    c.lease_unit_bytes = r.u64()?;
+                    c.pull_window_bytes = r.u64()?;
+                    c.text_frame_max_bytes = r.u64()?;
+                    c.linger_ms = r.u32()?;
+                    c.flags = r.u32()?;
+                }
+                r.i = p.len();
+                Frame::Caps(c)
+            }
+            T_STAGE => Frame::Stage(Stage { req_id: r.u64()?, f: r.u64()?, e: r.u64()?, w: r.u64()?, flags: {
+                let f = r.u32()?;
+                r.u32()?;
+                f
+            } }),
+            T_RECONCILE | T_RECONCILED | T_HELD => {
+                let n = r.u32()? as usize;
+                r.u32()?;
+                if p.len() as u64 != 8 + 8 * n as u64 {
+                    return Err(format!("a list of {n} ids in {} bytes", p.len()));
+                }
+                let ids = (0..n).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
+                match ty {
+                    T_RECONCILE => Frame::Reconcile(ids),
+                    T_RECONCILED => Frame::Reconciled(ids),
+                    _ => Frame::Held(ids),
+                }
+            }
+            T_STAGED => Frame::Staged(Staged { req_id: r.u64()?, f: r.u64()?, e: r.u64()?, w: r.u64()?, state: r.u32()?, flags: r.u32()? }),
+            T_PIXELS => {
+                let (req_id, image) = (r.u64()?, r.u32()?);
+                if r.u32()? & PIXELS_GONE != 0 {
+                    r.i = p.len();
+                    return Ok(Frame::PixelsGone { req_id, image });
+                }
+                let data = r.p[r.i..].to_vec();
+                r.i = p.len();
+                Frame::Pixels { req_id, image, data }
+            }
             T_WAIT => {
                 let (req_id, kind, seconds) = (r.u64()?, r.u32()?, r.u32()?);
                 let n = r.u32()? as usize;
@@ -1018,7 +1318,10 @@ impl Frame {
                 let v = (0..n).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
                 Frame::Stats(EngineStats::from_fields(&v))
             }
-            _ => return Err(format!("unknown frame type {ty:#x}")),
+            _ => {
+                r.i = p.len();
+                Frame::Unknown(ty)
+            }
         };
         if r.i != p.len() {
             return Err(format!("frame type {ty:#x}: {} trailing bytes", p.len() - r.i));
@@ -1057,6 +1360,18 @@ impl<'a> R<'a> {
 }
 
 /// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
+/// The most a frame of a type this build does not know may carry (a newer engine's addition): 1 MiB.
+pub const UNKNOWN_FRAME_MAX: usize = 1 << 20;
+
+/// Whether this build knows frame type `ty`.
+fn known_type(ty: u16) -> bool {
+    matches!(
+        ty,
+        T_HELLO | T_SUBMIT | T_CANCEL | T_RELEASE | T_STATS_REQ | T_CONFIG | T_PIXELS | T_STAGE | T_RECONCILE | T_HELLO_ENGINE | T_TOKENS | T_DONE
+            | T_PROGRESS | T_STATS | T_WAIT | T_PULL | T_CAPS | T_STAGED | T_RECONCILED | T_HELD
+    )
+}
+
 pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
@@ -1066,12 +1381,72 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
-    if size > MAX_FRAME {
+    // a type this build does not know is skipped only up to UNKNOWN_FRAME_MAX: a larger one is a stream that lost its framing, which
+    // closes at once instead of waiting for bytes that never come
+    if size > if known_type(ty) { MAX_FRAME } else { UNKNOWN_FRAME_MAX } {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
     Ok(Some((ty, p)))
+}
+
+#[cfg(test)]
+mod lease_frame_tests {
+    use super::*;
+
+    /// Protocol v9's frames byte for byte.
+    #[test]
+    fn stage_and_staged_are_40_bytes_as_the_design_says() {
+        let st = Stage { req_id: 0x0102030405060708, f: 11, e: 22, w: 33, flags: STAGE_FINAL };
+        let b = Frame::Stage(st).encode();
+        assert_eq!(&b[..8], &[40, 0, 0, 0, 0x08, 0, 0, 0]);
+        assert_eq!(b.len(), 48);
+        assert_eq!(&b[8..16], &0x0102030405060708u64.to_le_bytes());
+        assert_eq!(&b[16..24], &11u64.to_le_bytes());
+        assert_eq!(&b[32..40], &33u64.to_le_bytes());
+        assert_eq!(&b[40..44], &1u32.to_le_bytes());
+        assert_eq!(&b[44..48], &0u32.to_le_bytes());
+        let sd = Staged { req_id: 9, f: 1, e: 2, w: 3, state: STAGED_READ_ENDED, flags: STAGED_MAY_READ_AGAIN };
+        let b = Frame::Staged(sd).encode();
+        assert_eq!(&b[..8], &[40, 0, 0, 0, 0x89, 0, 0, 0]);
+        match Frame::decode(T_STAGED, &b[8..], |_| 0).unwrap() {
+            Frame::Staged(x) => assert_eq!(x, sd),
+            f => panic!("{f:?}"),
+        }
+        match Frame::decode(T_STAGE, &Frame::Stage(st).encode()[8..], |_| 0).unwrap() {
+            Frame::Stage(x) => assert_eq!(x, st),
+            f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn caps_carries_the_lease_fields_and_an_older_caps_still_reads() {
+        let c = Caps { max_images: 600, max_image_rows: 614_400, lease_max_bytes: 1 << 31, lease_unit_bytes: 2_916_352, pull_window_bytes: 10_838_016,
+                       text_frame_max_bytes: 33 << 20, linger_ms: 30_000, flags: CAPS_HELD_FOLLOWS };
+        let b = Frame::Caps(c.clone()).encode();
+        assert_eq!(b.len(), 8 + 16 + 40);
+        match Frame::decode(T_CAPS, &b[8..], |_| 0).unwrap() {
+            Frame::Caps(x) => assert_eq!(x, c),
+            f => panic!("{f:?}"),
+        }
+        let old = Caps { max_images: 600, max_image_rows: 614_400, ..Caps::default() };
+        match Frame::decode(T_CAPS, &Frame::Caps(old.clone()).encode()[8..], |_| 0).unwrap() {
+            Frame::Caps(x) => assert_eq!(x, old),
+            f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pixels_gone_frame_has_its_flag_and_no_bytes() {
+        let b = Frame::PixelsGone { req_id: 5, image: 3 }.encode();
+        assert_eq!(b.len(), 8 + 16);
+        assert_eq!(&b[20..24], &PIXELS_GONE.to_le_bytes());
+        match Frame::decode(T_PIXELS, &b[8..], |_| 0).unwrap() {
+            Frame::PixelsGone { req_id: 5, image: 3 } => {}
+            f => panic!("{f:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1175,7 +1550,7 @@ mod tests {
         let n = 7 * IMAGE_DIM * 2;
         let mut data = vec![0u8; 4 + 16 * 2 + n];
         data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
-        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pixels: false });
+        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pixels: false, pull: false });
         let mut prompt = vec![0u32; 10];
         prompt[1..4].fill(IMAGE_TOKEN_ID);
         prompt[5..9].fill(IMAGE_TOKEN_ID);
@@ -1217,6 +1592,22 @@ mod tests {
         let mut off = s.clone();
         off.prompt[1] = 0;
         assert!(off.image_spans().is_err());
+    }
+
+    #[test]
+    fn held_roundtrip_and_a_count_its_length_does_not_match_refused() {
+        let f = Frame::Held(vec![1884427792678912, 7]).encode();
+        assert_eq!(f.len(), 8 + 8 + 16, "header, count and its word, two ids");
+        let (ty, p) = (u16::from_le_bytes([f[4], f[5]]), &f[8..]);
+        assert_eq!(ty, T_HELD);
+        assert_eq!(Frame::decode(ty, p, |_| 0).unwrap(), Frame::Held(vec![1884427792678912, 7]));
+        assert_eq!(Frame::decode(ty, &Frame::Held(vec![]).encode()[8..], |_| 0).unwrap(), Frame::Held(vec![]), "none held");
+        let mut short = p.to_vec();
+        short.truncate(p.len() - 8);
+        assert!(Frame::decode(ty, &short, |_| 0).is_err(), "a count of 2 with one id: refused");
+        let mut huge = p.to_vec();
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Frame::decode(ty, &huge, |_| 0).is_err(), "a count past its bytes: refused");
     }
 
     #[test]
@@ -1302,9 +1693,9 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 113);
-        assert_eq!(be.len(), 8 + 8 + 8 * 113);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 113, "n_fields 113");
+        assert_eq!(STATS_FIELDS, 133);
+        assert_eq!(be.len(), 8 + 8 + 8 * 133);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 133, "n_fields 133");
         let at = |i: usize| u64::from_le_bytes(be[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((at(33), at(34), at(35), at(36), at(37)), (4, 12, 2032 << 20, 14, 4096), "ranks, image_numbers, cache bytes, groups, pending");
         assert_eq!((at(38), at(39), at(40), at(41), at(42), at(43), at(44)), (1000, 900, 3, 1, 2, 97, 55), "lookups .. evictions");
@@ -1525,7 +1916,7 @@ mod tests {
         // change_wait_ms, change_wait_why and moved_numbers_total are fields 103 to 105 (frontend_protocol.h); an engine of 102 fields reads 0 for them
         let st = EngineStats { lossy: 1, change_wait_ms: 12_345, change_wait_why: 2 | 1 << 8, moved_numbers_total: 668, ..Default::default() };
         let b = Frame::Stats(st).encode();
-        assert_eq!(b.len(), 8 + 8 + 8 * 113, "113 fields");
+        assert_eq!(b.len(), 8 + 8 + 8 * STATS_FIELDS, "every field");
         let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((at(100), at(102), at(103), at(104)), (1, 12_345, 2 | 1 << 8, 668), "fields 101 (lossy) and 103 to 105 in wire order");
         assert_eq!(Frame::decode(T_STATS, &b[8..], |_| 0).unwrap(), Frame::Stats(st));
@@ -1542,7 +1933,7 @@ mod tests {
         let st = EngineStats { moved_numbers_total: 668, held_running: 1, held_idle: 2, held_with_image: 3, held_without_image: 4, held_unwritten: 5,
                                held_bookmarks: 6, held_image_rows: 7, held_shared: 8, ..Default::default() };
         let b = Frame::Stats(st).encode();
-        assert_eq!(b.len(), 8 + 8 + 8 * 113, "113 fields");
+        assert_eq!(b.len(), 8 + 8 + 8 * STATS_FIELDS, "every field");
         let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!(at(104), 668, "field 105 is still moved_numbers_total");
         assert_eq!((105..113).map(at).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7, 8], "fields 106 to 113 in wire order");
@@ -1561,7 +1952,7 @@ mod tests {
                                clean_numbers: 500, image_pending: 6, split_rides_total: 70, returns_read_total: 345, image_waits_total: 0,
                                split_reader_waits_total: 9, ..Default::default() };
         let b = Frame::Stats(st).encode();
-        assert_eq!(b.len(), 8 + 8 + 8 * 113, "113 fields");
+        assert_eq!(b.len(), 8 + 8 + 8 * STATS_FIELDS, "every field");
         let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((0..12).map(|k| at(77 + k)).collect::<Vec<_>>(), vec![2, 640, 90, 7, 33, 4, 500, 6, 70, 345, 0, 9], "fields 78 to 89 in wire order");
         assert_eq!(Frame::decode(T_STATS, &b[8..], |_| 0).unwrap(), Frame::Stats(st));

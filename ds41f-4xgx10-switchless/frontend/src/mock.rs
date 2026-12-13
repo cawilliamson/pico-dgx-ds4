@@ -21,7 +21,7 @@
 //! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX, VERSION_REFUSE};
+use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -46,9 +46,14 @@ pub struct MockConfig {
     /// with a second HELLO, takes requests that carry only their suffix and ends every request that ran with the tail; from
     /// `VERSION_REFUSE` on, on a connection of that version, a request it will not run ends `Refused`, `TooLong` or `Unavailable` (an older
     /// connection reads `Error`). `VERSION` is an engine of the older version, which closes the connection of a front-end that says another.
+    /// From `VERSION_PULL` on it sends its CAPS after the second HELLO and pulls a pulling request's images one at a time, each PULL
+    /// answered by a PIXELS frame before the next (`Seen::Pixels`).
     pub version: u32,
     /// What it saw, in order (a test's view of the front-end); None: not recorded.
     pub seen: Option<Arc<Mutex<Vec<Seen>>>>,
+    /// Version 9: the largest lease its CAPS names, and the largest it grants (above it: kStagedRefused); `MOCK_LEASES` for both at
+    /// MOCK_LEASE_MAX. A test sets the second lower to see the front-end meet a refusal it did not foresee.
+    pub lease_max: (u64, u64),
 }
 
 /// One thing the mock engine saw a front-end do.
@@ -66,7 +71,27 @@ pub enum Seen {
     Images { pixels: bool, part: Vec<u8> },
     /// a CANCEL, and the request it named
     Cancel(u64),
+    /// a PIXELS frame (version 8): the request, the image, its byte count and its first byte
+    Pixels { req_id: u64, image: u32, len: usize, first: u8 },
+    /// a STAGE frame (version 9)
+    Stage(Stage),
+    /// a PIXELS frame with no bytes (version 9): the front-end let that image go
+    PixelsGone { req_id: u64, image: u32 },
+    /// a kReconcile (version 9): the leases the front-end listed open
+    Reconcile(Vec<u64>),
 }
+
+/// The largest lease the mock grants (its CAPS' lease_max_bytes): 4 GiB.
+pub const MOCK_LEASE_MAX: u64 = 4 << 30;
+/// The mock's CAPS and grant limits as most tests take them.
+pub const MOCK_LEASES: (u64, u64) = (MOCK_LEASE_MAX, MOCK_LEASE_MAX);
+/// A lease asked with this F is granted, then dropped from the mock's book with no frame (a terminal frame lost on the way).
+pub const MOCK_FORGET: u64 = 777;
+/// A lease asked with this F is granted 500 ms late (a grant on its way while the front-end ends the lease).
+pub const MOCK_SLOW_GRANT: u64 = 778;
+
+/// The image rows the mock says it takes in its CAPS (the engine's default --max-image-rows: 600 images of 1,024 rows).
+pub const MOCK_MAX_IMAGE_ROWS: u64 = 614_400;
 
 fn note(cfg: &MockConfig, what: Seen) {
     if let Some(s) = &cfg.seen {
@@ -97,6 +122,41 @@ type Sessions = Arc<Mutex<HashMap<u64, Entry>>>;
 /// The epochs handed out: never 0.
 static EPOCHS: AtomicU64 = AtomicU64::new(1000);
 
+/// A test's settings of the mock on a socket (`control`): how long its HELD waits after CAPS (a start still loading its kept
+/// sessions), or an engine of version 9 from before HELD (no CAPS flag, no HELD).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MockCtl {
+    pub held_delay: Duration,
+    pub no_held: bool,
+    /// How late every grant of a lease that is not closing comes (the store making room).
+    pub grant_delay: Duration,
+}
+static CTL: std::sync::LazyLock<Mutex<HashMap<PathBuf, MockCtl>>> = std::sync::LazyLock::new(Default::default);
+/// Each connection's frame sender, by its socket (`inject`): weak, so a connection that ends still closes its socket.
+static CONNS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Vec<mpsc::WeakUnboundedSender<Vec<u8>>>>>> = std::sync::LazyLock::new(Default::default);
+
+/// The settings the mock on `socket` greets its next connections with.
+pub fn control(socket: &std::path::Path, ctl: MockCtl) {
+    CTL.lock().unwrap().insert(socket.to_path_buf(), ctl);
+}
+
+/// Bytes sent as they are on every open connection of the mock on `socket` (a frame a newer engine might send); how many got them.
+pub fn inject(socket: &std::path::Path, bytes: &[u8]) -> usize {
+    let mut conns = CONNS.lock().unwrap();
+    let list = conns.entry(socket.to_path_buf()).or_default();
+    list.retain(|t| t.upgrade().is_some());
+    list.iter().filter_map(|t| t.upgrade()).filter(|t| t.send(bytes.to_vec()).is_ok()).count()
+}
+
+/// Each running mock's restart signal, by its socket (`restart`).
+static RESTARTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, tokio::sync::watch::Sender<u64>>>> = std::sync::LazyLock::new(Default::default);
+
+/// A test's engine restart: the mock on `socket` forgets every session it holds (an engine that starts without its kept sessions, a new
+/// binary) and closes its connections, so the front-end connects again. False: no mock runs there.
+pub fn restart(socket: &std::path::Path) -> bool {
+    RESTARTS.lock().unwrap().get(socket).map(|t| t.send_modify(|n| *n += 1)).is_some()
+}
+
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
     // a socket something answers on is a live engine's (a mock started without --socket takes the default path): never removed
     if std::os::unix::net::UnixStream::connect(&cfg.socket).is_ok() {
@@ -110,17 +170,21 @@ pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
     }
     eprintln!("mock engine: listening on {}", cfg.socket.display());
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(0u64);
+    RESTARTS.lock().unwrap().insert(cfg.socket.clone(), restart_tx);
     loop {
         let (stream, _) = listener.accept().await?;
         eprintln!("mock engine: front-end connected");
-        tokio::spawn(connection(stream, cfg.clone(), sessions.clone()));
+        tokio::spawn(connection(stream, cfg.clone(), sessions.clone(), restart_rx.clone()));
     }
 }
 
-async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
+async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut restart: tokio::sync::watch::Receiver<u64>) {
+    restart.borrow_and_update();
     note(&cfg, Seen::Open);
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    CONNS.lock().unwrap().entry(cfg.socket.clone()).or_default().push(tx.downgrade());
     tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
             if wr.write_all(&b).await.is_err() {
@@ -140,10 +204,23 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
     let _ = tx.send(Frame::HelloEngine(hello.clone()).encode());
     let mut ver = VERSION;
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
+    // a pulling request's PIXELS frames, to its task
+    type PixelsTx = mpsc::UnboundedSender<(u32, Vec<u8>)>;
+    let pulls: Arc<Mutex<HashMap<u64, PixelsTx>>> = Arc::new(Mutex::new(HashMap::new()));
+    // version 9: the leases staged on this connection (the last STAGE of each)
+    let leases: Arc<Mutex<HashMap<u64, Stage>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut greeted = false;
     let mut il = MockIl::default();
     loop {
-        let (ty, p) = match read_frame(&mut rd).await {
+        let read = tokio::select! {
+            r = read_frame(&mut rd) => r,
+            _ = restart.changed() => {
+                // a restart (`restart`): every session forgotten, the connection closed
+                sessions.lock().unwrap().clear();
+                break;
+            }
+        };
+        let (ty, p) = match read {
             Ok(Some(f)) => f,
             _ => break,
         };
@@ -157,13 +234,34 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         match frame {
             Frame::Hello { version } => {
                 note(&cfg, Seen::Hello(version));
-                if version != VERSION && !((VERSION_PREFIX..=VERSION_REFUSE).contains(&version) && cfg.version >= version) {
+                if version != VERSION && !((VERSION_PREFIX..=VERSION_LEASE).contains(&version) && cfg.version >= version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
                 }
                 ver = version;
                 if version >= VERSION_PREFIX {
                     let _ = tx.send(Frame::HelloEngine(HelloEngine { version, ..hello.clone() }).encode());
+                }
+                let ctl = CTL.lock().unwrap().get(&cfg.socket).copied().unwrap_or_default();
+                let held_follows = version >= VERSION_LEASE && !ctl.no_held;
+                if version >= VERSION_PULL {
+                    let mut c = Caps { max_images: crate::vision::MAX_IMAGES as u32, max_image_rows: MOCK_MAX_IMAGE_ROWS, ..Caps::default() };
+                    if version >= VERSION_LEASE {
+                        (c.lease_max_bytes, c.lease_unit_bytes, c.pull_window_bytes, c.text_frame_max_bytes, c.linger_ms) =
+                            (cfg.lease_max.0, 2_916_352, 2 * 9216 * 588, 32 << 20, 30_000);
+                    }
+                    if held_follows {
+                        c.flags |= crate::protocol::CAPS_HELD_FOLLOWS;
+                    }
+                    let _ = tx.send(Frame::Caps(c).encode());
+                }
+                if held_follows {
+                    // the sessions it holds, as the engine says them at every connect, once its kept sessions are loaded (`held_delay`):
+                    // nothing of the connection is read meanwhile, as the engine's reader waits
+                    tokio::time::sleep(ctl.held_delay).await;
+                    let mut held: Vec<u64> = sessions.lock().unwrap().keys().copied().collect();
+                    held.sort_unstable();
+                    let _ = tx.send(Frame::Held(held).encode());
                 }
                 greeted = true;
             }
@@ -187,13 +285,36 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                 if let (Some(part), true) = (&s.images, cfg.seen.is_some()) {
                     note(&cfg, Seen::Images { pixels: s.flags & FLAG_PIXELS != 0, part: part.clone() });
                 }
+                if s.flags & FLAG_PIXELS_PULL != 0 && ver < VERSION_PULL {
+                    eprintln!("mock engine: a pulling SUBMIT on a connection of version {ver}");
+                    break;
+                }
+                // version 9: an image request runs only under its final lease (the engine refuses it without one); its prompt read's
+                // end says "may read again" when its last user turn has MOCK_MAY_READ_AGAIN
+                let leased = ver >= VERSION_LEASE && s.flags & (FLAG_PIXELS | FLAG_PIXELS_PULL) != 0;
+                if leased && !leases.lock().unwrap().get(&s.req_id).is_some_and(|l| l.flags & STAGE_FINAL != 0) {
+                    let d = Done { req_id: s.req_id, reason: DoneReason::Refused, prompt_tokens: s.prompt.len() as u32, cached_tokens: 0, completion_tokens: 0,
+                                   queue_us: 0, prefill_us: 0, decode_us: 0, error: "no lease: an image request runs under its final STAGE".into(), tail: None };
+                    let _ = tx.send(Frame::Done(d).encode());
+                    continue;
+                }
+                let lease = leased.then(|| cfg.tok.decode(&s.prompt).contains("MOCK_MAY_READ_AGAIN"));
                 let flag = Arc::new(AtomicBool::new(false));
                 cancels.lock().unwrap().insert(s.req_id, flag.clone());
-                let (tx, cfg, sessions, cancels) = (tx.clone(), cfg.clone(), sessions.clone(), cancels.clone());
+                let pixels = (s.flags & FLAG_PIXELS_PULL != 0).then(|| {
+                    let (ptx, prx) = mpsc::unbounded_channel();
+                    pulls.lock().unwrap().insert(s.req_id, ptx);
+                    prx
+                });
+                let (tx, cfg, sessions, cancels, pulls, leases) = (tx.clone(), cfg.clone(), sessions.clone(), cancels.clone(), pulls.clone(), leases.clone());
                 tokio::spawn(async move {
                     let req_id = s.req_id;
-                    generate(s, flag, &tx, &cfg, &sessions, ver).await;
+                    generate(s, flag, &tx, &cfg, &sessions, ver, pixels, lease).await;
                     cancels.lock().unwrap().remove(&req_id);
+                    pulls.lock().unwrap().remove(&req_id);
+                    if lease.is_some() && leases.lock().unwrap().remove(&req_id).is_some() {
+                        let _ = tx.send(Frame::Staged(Staged { req_id, state: STAGED_CLOSED, ..Staged::default() }).encode());
+                    }
                 });
             }
             Frame::Cancel { req_id } => {
@@ -204,6 +325,67 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
             }
             Frame::Release { session_id } => {
                 sessions.lock().unwrap().remove(&session_id);
+            }
+            Frame::Stage(st) if ver >= VERSION_LEASE => {
+                // a lease (version 9): granted at once up to MOCK_LEASE_MAX (the engine waits for room; the mock always has it); all 0 closes
+                note(&cfg, Seen::Stage(st));
+                let total = st.f.saturating_add(st.e).saturating_add(st.w);
+                // a refusal is terminal: the lease ends; past the CAPS' largest: no flag (413); past what it
+                // grants (a test's lower limit, as a helper that cannot raise the workers' limits): STAGED_REFUSED_UNAVAILABLE (503)
+                let (state, flags) = if total == 0 {
+                    leases.lock().unwrap().remove(&st.req_id);
+                    (STAGED_CLOSED, 0)
+                } else if total > cfg.lease_max.0 || total > cfg.lease_max.1 {
+                    leases.lock().unwrap().remove(&st.req_id);
+                    (STAGED_REFUSED, if total > cfg.lease_max.0 { 0 } else { crate::protocol::STAGED_REFUSED_UNAVAILABLE })
+                } else {
+                    if st.f != MOCK_FORGET {
+                        leases.lock().unwrap().insert(st.req_id, st);
+                    }
+                    (STAGED_GRANTED, 0)
+                };
+                let held = if state == STAGED_GRANTED { st } else { Stage::default() };
+                let frame = Frame::Staged(Staged { req_id: st.req_id, f: held.f, e: held.e, w: held.w, state, flags }).encode();
+                let late = if st.f == MOCK_SLOW_GRANT {
+                    Duration::from_millis(500)
+                } else {
+                    CTL.lock().unwrap().get(&cfg.socket).map_or(Duration::ZERO, |c| c.grant_delay)
+                };
+                if state == STAGED_GRANTED && !late.is_zero() {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(late).await;
+                        let _ = tx.send(frame);
+                    });
+                } else {
+                    let _ = tx.send(frame);
+                }
+            }
+            Frame::Reconcile(ids) if ver >= VERSION_LEASE => {
+                note(&cfg, Seen::Reconcile(ids.clone()));
+                // Every lease not in the front-end's list ends (kStagedClosed), then the leases held are the answer
+                let mut l = leases.lock().unwrap();
+                let gone: Vec<u64> = l.keys().copied().filter(|id| !ids.contains(id)).collect();
+                for id in gone {
+                    l.remove(&id);
+                    let _ = tx.send(Frame::Staged(Staged { req_id: id, f: 0, e: 0, w: 0, state: STAGED_CLOSED, flags: 0 }).encode());
+                }
+                let mut held: Vec<u64> = l.keys().copied().collect();
+                held.sort_unstable();
+                let _ = tx.send(Frame::Reconciled(held).encode());
+            }
+            Frame::PixelsGone { req_id, image } if ver >= VERSION_LEASE => {
+                note(&cfg, Seen::PixelsGone { req_id, image });
+                if let Some(p) = pulls.lock().unwrap().get(&req_id) {
+                    let _ = p.send((image, Vec::new()));
+                }
+            }
+            Frame::Pixels { req_id, image, data } if ver >= VERSION_PULL => {
+                note(&cfg, Seen::Pixels { req_id, image, len: data.len(), first: data.first().copied().unwrap_or(0) });
+                // a request that ended, or an image not asked for: dropped, as the engine drops it
+                if let Some(p) = pulls.lock().unwrap().get(&req_id) {
+                    let _ = p.send((image, data));
+                }
             }
             Frame::StatsReq => {
                 let _ = tx.send(Frame::Stats(stats(&cfg, &sessions, &il)).encode());
@@ -372,7 +554,16 @@ fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender<Vec<u8>>, cfg: &MockConfig, sessions: &Sessions, ver: u32) {
+async fn generate(
+    mut s: Submit,
+    cancel: Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    cfg: &MockConfig,
+    sessions: &Sessions,
+    ver: u32,
+    pixels: Option<mpsc::UnboundedReceiver<(u32, Vec<u8>)>>,
+    lease: Option<bool>,
+) {
     let t0 = Instant::now();
     let mut done = Done {
         req_id: s.req_id,
@@ -451,6 +642,44 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         done.error = format!("bad request: {e}");
         let _ = tx.send(Frame::Done(done).encode());
         return;
+    }
+    // a pulling request (version 8): each image asked for in turn with a PULL, its PIXELS waited for; a frame of the wrong length ends
+    // the request in an error, as the engine's does; a cancel ends the wait
+    if let Some(mut rx) = pixels {
+        let grids = s.pixel_grids().unwrap_or_default();
+        for (k, &(h, w)) in grids.iter().enumerate() {
+            let _ = tx.send(Frame::Pull { req_id: s.req_id, image: k as u32 }.encode());
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    done.reason = DoneReason::Cancelled;
+                    let _ = tx.send(Frame::Done(done).encode());
+                    return;
+                }
+                match tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
+                    Ok(Some((img, data))) if img == k as u32 => {
+                        if data.is_empty() && lease.is_some() {
+                            // the front-end let that image go (PIXELS with its gone flag): the request ends at once, never waiting
+                            done.error = "its images were let go".into();
+                            let _ = tx.send(Frame::Done(done).encode());
+                            return;
+                        }
+                        if data.len() != crate::vision::PATCH_BYTES * h as usize * w as usize {
+                            done.error = format!("image {}'s pixels came as {} bytes, its grid takes {}", k + 1, data.len(), crate::vision::PATCH_BYTES * h as usize * w as usize);
+                            let _ = tx.send(Frame::Done(done).encode());
+                            return;
+                        }
+                        break;
+                    }
+                    Ok(Some(_)) | Err(_) => continue,
+                    Ok(None) => return,
+                }
+            }
+        }
+    }
+    if let Some(again) = lease {
+        // the prompt read ended (the engine's release_read_images): the front-end may let the images go unless they may be read again
+        let st = Staged { req_id: s.req_id, state: STAGED_READ_ENDED, flags: if again { STAGED_MAY_READ_AGAIN } else { 0 }, ..Staged::default() };
+        let _ = tx.send(Frame::Staged(st).encode());
     }
     let mut script = script(&s.prompt, &cfg.tok);
     if let Some((why, text)) = script.refuse.take() {
@@ -732,6 +961,7 @@ mod socket_tests {
             max_context: 1 << 20,
             version: crate::protocol::VERSION_PREFIX,
             seen: None,
+            lease_max: crate::mock::MOCK_LEASES,
         };
         let r = tokio::time::timeout(Duration::from_secs(2), run(cfg)).await;
         assert!(matches!(r, Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse), "the mock refuses the live socket: {r:?}");

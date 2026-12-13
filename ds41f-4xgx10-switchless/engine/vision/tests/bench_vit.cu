@@ -2,16 +2,20 @@
 // share of one block (the four-rank run's per-rank work, without the exchanges) and the unsplit block.
 // Median of N runs, each a launch timed with events after a warm-up.
 //   bench_vit [--iters N] [n ...]     n = patches (default 1521 3025 9189)
+//   bench_vit --corun [n ...]         a rank's attention and w1 GEMM alone and beside spinning blocks shaped like a waiting
+//                                     all-gather (k_spin's three polls), n default 5625 9189
 // Run with the engine stopped. A rank's share + the exchange time of the design (about 1.44 ms a block at
 // n = 3,025) times 32 is the split encode's time.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "common/check.h"
 #include "vision/vit.h"
+#include "vision/vit_overlap.h"
 
 using namespace vit;
 
@@ -48,24 +52,145 @@ bf16* rnd(size_t n, float scale) {
   return d;
 }
 
+// --corun: what a waiting all-gather block costs the compute beside it, on one GPU, no ring. k_spin is shaped like a block of
+// comm::allgather_multi waiting in wait_all (1024 threads, thread 0 polling a flag, the others at a barrier): mode 0 polls with
+// ld.acquire.gpu (wait_all's load: SASS LDG.E.64.STRONG.GPU + CCTL.IVALL every turn), mode 1 with ld.relaxed.gpu and one acquire
+// fence once set (allgather_multi_quiet's), mode 2 the same with __nanosleep(ns) between polls. The flag is set by k_flag on a
+// third stream once the timed kernels are done.
+// A spinner gives up after kSpinMaxNs (globaltimer) whatever happens, so the bench can never hold the GPU: a run whose spinners
+// timed out (the flag never came) reports it and its numbers are not used.
+constexpr unsigned long long kSpinMaxNs = 20ull * 1000 * 1000 * 1000;
+__device__ __forceinline__ unsigned long long gtime() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__global__ void __launch_bounds__(1024) k_spin(const unsigned long long* flag, int mode, unsigned ns, unsigned* timed_out) {
+  if (threadIdx.x == 0) {
+    const unsigned long long t0 = gtime();
+    unsigned long long v = 0;
+    if (mode == 0) {
+      do asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(flag) : "memory");
+      while (v == 0 && gtime() - t0 < kSpinMaxNs);
+    } else {
+      for (;;) {
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(flag) : "memory");
+        if (v || gtime() - t0 >= kSpinMaxNs) break;
+        if (mode == 2) __nanosleep(ns);
+      }
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+    if (!v) atomicAdd(timed_out, 1u);
+  }
+  __syncthreads();
+}
+__global__ void k_flag(unsigned long long* flag) { asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(flag), "l"(1ull) : "memory"); }
+
 void row(const char* name, double ms, double flop) {
   if (flop > 0) std::printf("  %-34s %8.3f ms  %6.1f TFLOPS\n", name, ms, flop / (ms * 1e-3) / 1e12);
   else std::printf("  %-34s %8.3f ms\n", name, ms);
+}
+
+// The timed kernels (a rank's attention and its w1 GEMM at n patches) alone, then beside `blocks` k_spin blocks of each mode.
+void corun(int n, int iters) {
+  cudaStream_t ts, sp, sr;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&ts, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&sp, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&sr, cudaStreamNonBlocking));
+  bf16* x = rnd((size_t)n * 3072, 1.0f);
+  bf16* out;
+  CUDA_CHECK(cudaMalloc(&out, (size_t)n * 1408 * 2));
+  bf16* w1 = rnd((size_t)1408 * 1024, 0.05f);
+  unsigned long long* flag;
+  CUDA_CHECK(cudaMalloc(&flag, 8));
+  unsigned* timed_out;
+  CUDA_CHECK(cudaMalloc(&timed_out, 4));
+  CUDA_CHECK(cudaMemset(timed_out, 0, 4));
+  // loaded now: a kernel's first launch may need its module loaded, which waits for the device, and the spinners wait for k_flag
+  // (CUDA's lazy loading: else the bench can hang)
+  cudaFuncAttributes fa;
+  CUDA_CHECK(cudaFuncGetAttributes(&fa, (const void*)k_spin));
+  CUDA_CHECK(cudaFuncGetAttributes(&fa, (const void*)k_flag));
+  vit::load_kernels();
+  cudaEvent_t a0, a1;
+  CUDA_CHECK(cudaEventCreate(&a0));
+  CUDA_CHECK(cudaEventCreate(&a1));
+  // median of iters, each one launch timed by events on ts
+  auto timed = [&](auto&& f) {
+    for (int i = 0; i < 3; i++) f();
+    std::vector<float> t;
+    for (int i = 0; i < iters; i++) {
+      CUDA_CHECK(cudaEventRecord(a0, ts));
+      f();
+      CUDA_CHECK(cudaEventRecord(a1, ts));
+      CUDA_CHECK(cudaEventSynchronize(a1));
+      float ms;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, a0, a1));
+      t.push_back(ms);
+    }
+    std::sort(t.begin(), t.end());
+    return (double)t[t.size() / 2];
+  };
+  auto attn = [&] { attention(x, 768, x + 256, 768, x + 512, 768, out, 256, n, 4, ts); };
+  auto gemm1 = [&] { gemm(rows_view(x, 1024), w1, nullptr, rows_out(out, 1408), n, 1408, 1024, ts); };
+  const double a_alone = timed(attn), g_alone = timed(gemm1);
+  std::printf("n = %d patches: attention (4 heads) %.3f ms, gemm w1 (rank) %.3f ms alone\n", n, a_alone, g_alone);
+  std::fflush(stdout);
+  std::printf("  %-50s %10s %8s %10s %8s\n", "beside", "attention", "%", "gemm w1", "%");
+  for (int blocks : {8, 16, 48})
+    for (int mode : {0, 1, 2, 3}) {
+      const unsigned sleep_ns = 300;
+      // mode 3: mode 0's acquire poll with the spinner's preferred shared-memory carveout at its largest, the one the GEMM (82,944 B
+      // of dynamic shared memory) needs: an SM runs blocks of one L1/shared split only, so a spinner placed under a small split
+      // keeps the GEMM's blocks off its SM (the hypothesis this arm tests); -1 (the default) for the other modes
+      CUDA_CHECK(cudaFuncSetAttribute((const void*)k_spin, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                      mode == 3 ? (int)cudaSharedmemCarveoutMaxShared : -1));
+      CUDA_CHECK(cudaMemsetAsync(flag, 0, 8, sp));
+      CUDA_CHECK(cudaStreamSynchronize(sp));
+      k_spin<<<blocks, 1024, 0, sp>>>(flag, mode == 3 ? 0 : mode, sleep_ns, timed_out);
+      CUDA_CHECK(cudaGetLastError());
+      usleep(2000);  // the spinners resident before the timed kernels
+      const double a = timed(attn), g = timed(gemm1);
+      k_flag<<<1, 1, 0, sr>>>(flag);
+      CUDA_CHECK(cudaGetLastError());
+      CUDA_CHECK(cudaStreamSynchronize(sp));
+      CUDA_CHECK(cudaStreamSynchronize(sr));
+      char what[96];
+      std::snprintf(what, sizeof what, "%d spinning blocks, %s", blocks,
+                    mode == 0 ? "acquire poll" : mode == 1 ? "relaxed poll" : mode == 2 ? "relaxed poll, 300 ns sleeps"
+                                                                                 : "acquire poll, carveout max shared");
+      unsigned to = 0;
+      CUDA_CHECK(cudaMemcpy(&to, timed_out, 4, cudaMemcpyDeviceToHost));
+      std::printf("  %-50s %10.3f %+7.1f%% %10.3f %+7.1f%%%s\n", what, a, 100.0 * (a / a_alone - 1), g, 100.0 * (g / g_alone - 1),
+                  to ? "  (SPINNERS TIMED OUT: not used)" : "");
+      std::fflush(stdout);
+      CUDA_CHECK(cudaMemset(timed_out, 0, 4));
+    }
+  cudaFree(x), cudaFree(out), cudaFree(w1), cudaFree(flag), cudaFree(timed_out);
+  CUDA_CHECK(cudaStreamDestroy(ts));
+  CUDA_CHECK(cudaStreamDestroy(sp));
+  CUDA_CHECK(cudaStreamDestroy(sr));
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   int iters = 20;
+  bool co = false;
   std::vector<int> ns;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     if (a == "--iters" && i + 1 < argc) iters = std::atoi(argv[++i]);
+    else if (a == "--corun") co = true;
     else ns.push_back(std::atoi(a.c_str()));
   }
-  if (ns.empty()) ns = {1521, 3025, 9189};
+  if (ns.empty()) ns = co ? std::vector<int>{5625, 9189} : std::vector<int>{1521, 3025, 9189};
   CUDA_CHECK(cudaEventCreate(&e0));
   CUDA_CHECK(cudaEventCreate(&e1));
+  if (co) {
+    for (int n : ns) corun(n, iters);
+    return 0;
+  }
   for (int n : ns) {
     std::printf("n = %d patches\n", n);
     const struct { const char* name; int N, K; } mm[] = {

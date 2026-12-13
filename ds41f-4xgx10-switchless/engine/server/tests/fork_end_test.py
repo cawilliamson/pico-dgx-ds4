@@ -18,7 +18,7 @@ a cache cut at end_pos.
 
 If "B restarts at A's end bookmark E0" fails, the precondition was missed (a checkpoint fell between A2 and B and moved A's bookmark
 to E): run again; it is not the defect's RED.
-RED, an engine before 12-08: step 4's "B against B2" DIFFERs (B restored E's state). GREEN: BIT-EQUAL.
+RED, an engine without the fix: step 4's "B against B2" DIFFERs (B restored E's state). GREEN: BIT-EQUAL.
   python3 engine/server/tests/fork_end_test.py --socket S --tokens T.npy [--flush-s 35]
 The engine must run with its served settings (DSGB10 served.h: --keep-gib, the SSD tier) so that checkpoint() runs while idle;
 --flush-s must exceed its --ssd-flush-s (30 by default). exit 0 when every check passes.
@@ -45,7 +45,7 @@ def check(cond, what):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--a', type=int, default=5 * 1024 + 100, help="A's first prompt (E0 = a + m1 - 1 lands just past a multiple of --every)")
     ap.add_argument('--m1', type=int, default=64)
     ap.add_argument('--m2', type=int, default=300, help="A's second turn, short so that no checkpoint falls between it and B: E > E0 + 128 + --d")

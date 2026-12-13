@@ -94,7 +94,7 @@ def same(name, rec, ref):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--phase', choices=['checks', 'stop'], default='checks')
     ap.add_argument('--ttft-only', action='store_true')
     a = ap.parse_args()

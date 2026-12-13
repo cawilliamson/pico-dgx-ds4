@@ -18,7 +18,7 @@ from serve_test import Engine, compare, load_npy_i32, show  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=300000, help='positions of an agent\'s first turn')
     ap.add_argument('--agents', type=int, default=4)
     ap.add_argument('--chats', type=int, default=12, help='short chats between the turns')

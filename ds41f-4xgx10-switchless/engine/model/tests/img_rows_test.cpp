@@ -1,4 +1,5 @@
-// A request's image rows as store numbers (model/img_rows.h, pool_rules.h; host only, no GPU): 204 whole rows to a number
+// A request's image rows as store numbers (model/img_rows.h, pool_rules.h; host only, no GPU): a rank holds its quarter of each row
+// (1,280 of the 5,120 columns), 819 to a number
 // and no row across a number's edge; the runs a span is cut into; and the flights' rows against the real allocator:
 // taken once per flight (a second take of the key takes nothing), held while other flights come and go, every number back
 // when the flight is released or all are, and no room means nothing taken. The reservation for rows not yet taken counts with
@@ -28,19 +29,21 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-  {  // the geometry: a number holds 204 whole rows
-    check(ir::kRowBytes == 10240 && ir::kPerNumber == 204 && 204 * ir::kRowBytes <= ir::kNumberBytes && 205 * ir::kRowBytes > ir::kNumberBytes,
-          "204 rows fit a number, 205 do not");
-    check(ir::numbers_for(1) == 1 && ir::numbers_for(204) == 1 && ir::numbers_for(205) == 2, "numbers_for at the edges");
-    check(ir::numbers_for(40000) == 197 && ir::numbers_for(110000) == 540, "numbers for the 40,000-row cap and the protocol's 110,000 rows");
+  {  // the geometry: a rank holds its quarter of a row (2,560 B), 819 of them to a number
+    check(ir::kRowBytes == 10240 && ir::kQuarterBytes == 2560 && ir::kPerNumber == 819 && 819 * ir::kQuarterBytes <= ir::kNumberBytes &&
+              820 * ir::kQuarterBytes > ir::kNumberBytes,
+          "a rank's quarters of 819 rows fit a number, 820 do not");
+    check(ir::numbers_for(1) == 1 && ir::numbers_for(819) == 1 && ir::numbers_for(820) == 2, "numbers_for at the edges");
+    check(ir::numbers_for(40000) == 49 && ir::numbers_for(110000) == 135 && ir::numbers_for(614400) == 751,
+          "numbers for 40,000 rows, 110,000 rows and the largest request's 614,400 (751 a rank; whole rows would take 3,012)");
     check(ir::numbers_for(0) == 0, "no rows, no numbers");
     bool inside = true;
     for (size_t r = 0; r < 110000; ++r) {
       const ir::Where w = ir::where(r);
-      inside = inside && w.number == r / 204 && w.offset + ir::kRowBytes <= ir::kNumberBytes && w.offset % 16 == 0;
+      inside = inside && w.number == r / 819 && w.offset + ir::kQuarterBytes <= ir::kNumberBytes && w.offset % 16 == 0;
     }
     check(inside, "every row of 110,000 lies inside one number, 16-byte aligned");
-    check(ir::where(203).number == 0 && ir::where(204).number == 1 && ir::where(204).offset == 0, "row 204 starts the second number");
+    check(ir::where(818).number == 0 && ir::where(819).number == 1 && ir::where(819).offset == 0, "row 819 starts the second number");
   }
   {  // runs: pieces inside one number, in order, covering the span exactly
     std::mt19937_64 g(7);
@@ -49,15 +52,15 @@ int main() {
       const size_t r0 = g() % 5000, len = g() % 1500;
       size_t next = r0, pieces = 0;
       ir::runs(r0, r0 + len, [&](size_t first, size_t n) {
-        ok = ok && first == next && n > 0 && first / 204 == (first + n - 1) / 204;
+        ok = ok && first == next && n > 0 && first / 819 == (first + n - 1) / 819;
         next = first + n, ++pieces;
       });
       ok = ok && next == r0 + len;
     }
     check(ok, "runs cover [r0, r1) in order, each inside one number");
     size_t pieces = 0;
-    ir::runs(100, 500, [&](size_t, size_t) { ++pieces; });
-    check(pieces == 3, "rows 100..500 cut at 204 and 408: three pieces");
+    ir::runs(700, 1700, [&](size_t, size_t) { ++pieces; });
+    check(pieces == 3, "rows 700..1700 cut at 819 and 1638: three pieces");
     pieces = 0;
     ir::runs(5, 5, [&](size_t, size_t) { ++pieces; });
     check(pieces == 0, "an empty span has no run");
@@ -84,7 +87,7 @@ int main() {
     check(apart, "two flights' numbers are different");
     check(L.release(2, give) && a.held() == n1 && L.find(1) && L.find(1)->nums == first, "flight 2 ends: its numbers back, flight 1's unchanged");
     check(!L.release(2, give), "a flight that holds nothing releases nothing");
-    check(L.take(3, 204 * 2000, take) == ir::Take::kNoRoom && L.flights() == 1 && a.held() == n1, "no room: nothing taken, nothing recorded");
+    check(L.take(3, 819 * 2000, take) == ir::Take::kNoRoom && L.flights() == 1 && a.held() == n1, "no room: nothing taken, nothing recorded");
     check(L.take(4, 204, take) == ir::Take::kTaken, "flight 4");
     check(L.release_all(give) == n1 + 1 && L.numbers() == 0 && L.flights() == 0 && a.held() == 0 && a.free() == 999,
           "release_all gives every flight's numbers back");
@@ -123,11 +126,31 @@ int main() {
     check(!model::rules::covers(100, reserved, 20, none), "a bookmark may not take the numbers a request's rows are reserved");
     check(model::rules::covers(100, reserved, 10, none), "one that leaves them covered may");
   }
+  {  // a pulling read's rows grow image by image, and the numbers wholly behind the read go back
+    Alloc a(64);
+    ir::Ledger L;
+    const auto take = [&](size_t n, ir::Nums* out) { return a.take((uint32_t)n, out); };
+    const auto give = [&](ir::Nums& v) {
+      for (const uint32_t c : v) a.give(c);
+      v.clear();
+    };
+    check(L.take(1, 500, take) == ir::Take::kTaken && L.find(1)->nums.size() == 1, "the first image's rows: one number");
+    const uint32_t n0 = L.find(1)->nums[0];
+    check(L.take(1, 900, take) == ir::Take::kTaken && L.find(1)->rows == 900 && L.find(1)->nums.size() == 2 && L.find(1)->nums[0] == n0,
+          "the next image's rows: the flight grows by a number, the one it held stays where it is");
+    check(L.take(1, 800, take) == ir::Take::kHeld && L.find(1)->rows == 900 && a.held() == 2, "rows it holds already: nothing taken");
+    check(L.take(1, 819 * 3, take) == ir::Take::kTaken && L.find(1)->nums.size() == 3 && a.held() == 3, "grown to three numbers");
+    check(L.trim(1, 819 + 10, give) == 1 && L.find(1)->nums.size() == 2 && L.numbers() == 2 && a.held() == 2,
+          "the read past row 829: the number wholly behind it goes back");
+    check(L.trim(1, 819 + 500, give) == 0 && a.held() == 2, "no other number wholly behind: nothing more");
+    check(L.take(1, 819 * 4, take) == ir::Take::kTaken && L.find(1)->nums.size() == 3 && a.held() == 3, "a grow after a trim takes only what is new");
+    check(L.release(1, give) && a.held() == 0, "its end gives the rest back");
+  }
   {  // repoint: a moved number's name changes in every flight that holds it
     Alloc a(64);
     ir::Ledger L;
     const auto take = [&](size_t n, ir::Nums* out) { return a.take((uint32_t)n, out); };
-    check(L.take(1, 500, take) == ir::Take::kTaken && L.take(2, 300, take) == ir::Take::kTaken && L.take(3, 100, take) == ir::Take::kTaken,
+    check(L.take(1, 819 * 2 + 500, take) == ir::Take::kTaken && L.take(2, 819 + 300, take) == ir::Take::kTaken && L.take(3, 100, take) == ir::Take::kTaken,
           "h10 premise: three flights hold 3, 2 and 1 numbers (1..3, 4..5, 6)");
     check(L.find(1)->nums == ir::Nums({1, 2, 3}) && L.find(2)->nums == ir::Nums({4, 5}) && L.find(3)->nums == ir::Nums({6}), "h10 premise: their numbers");
     ir::Ledger::Map map;

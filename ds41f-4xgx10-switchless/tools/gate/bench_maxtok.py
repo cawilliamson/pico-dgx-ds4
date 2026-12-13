@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """pico-dgx-ds4's tools/bench/bench.py with the replies' cap as a setting: BENCH_MAX_TOKENS (default 512, which gives
-bench.py's results). The README's 2,048-token row is `BENCH_MAX_TOKENS=2048 bench_maxtok.py URL distinct 16`.
+bench.py's results). Replies of up to 2,048 tokens: `BENCH_MAX_TOKENS=2048 bench_maxtok.py URL distinct 16`.
 
 It streams an OpenAI-compatible /v1/chat/completions.
 

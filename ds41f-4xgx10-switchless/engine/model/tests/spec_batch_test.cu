@@ -42,7 +42,7 @@ int lone_rows(int R, const int32_t* fb, const int32_t* tok, bool verify) {
 
 }  // namespace
 
-static_assert(kMaxSess == 32, "RED: a step takes up to 32 entries (the head's kMaxSess was 16)");
+static_assert(kMaxSess == 32, "RED: a step takes up to 32 entries (it was 16)");
 constexpr int kRopeRowsTest = 2;  // an entry's rows of the YaRN table's tail (attn.h kRopeTailRows), written out
 static_assert(attn::kRopeTailRows == kRopeRowsTest, "the tail's rows per entry");
 

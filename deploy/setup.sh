@@ -15,6 +15,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$REPO/ds41f-4xgx10-switchless            # the engine's and the front-end's sources
 B=$SRC/engine/build                          # the engine's build folder
 PICO=$HOME/dsgb10                            # everything installed lives here, on every Spark
+ETC=${SETUP_ETC:-/etc}                       # each Spark's /etc for the network check (a test's stand-in Sparks name their own)
 CUT=$PICO/cut                                # rank 0's scratch space for the files cut from the checkpoint
 LOG=$PICO/logs                               # the build's and the checks' full output
 RUST_VERSION=1.91.1                          # the Rust release the front-end was built and measured with
@@ -23,14 +24,14 @@ STEPS=(check network build install weights settings ring media units start)
 declare -A ABOUT=(  # what each step does and how long it took on four Sparks
   [check]="a few seconds: what the later steps need, on all four Sparks"
   [network]="about 1 minute: the rails' setup, then full-size frames between every pair of Sparks"
-  [build]="about 3 minutes: the engine and the front-end (Rust is installed first if missing)"
+  [build]="about 2 minutes: the engine and the front-end with every core (Rust is installed first if missing)"
   [install]="seconds: folders, the fleet file, binaries, tools and units"
   [weights]="about 18 minutes: each Spark's files cut and checked here (about 4 minutes a Spark), then sent over RDMA (about 1.5 minutes)"
   [settings]="seconds: the settings file, the abliteration file, the API key"
   [ring]="about 2 minutes: the engine's transport test on all four Sparks, in both modes"
   [media]="about 2 minutes: the media worker's container image"
-  [units]="seconds: the three services enabled at boot"
-  [start]="about 3 minutes: the engine loads on all four Sparks, then a first answer, the -ablit name and an image")
+  [units]="seconds: the services enabled at boot: the engine and the front-end on rank 0, the media worker and the memory-limit helper on every Spark"
+  [start]="about 1 minute: the media workers and helpers restarted, the engine loads on all four Sparks, then a first answer, the -ablit name and an image")
 
 say()  { printf '%s  %s\n' "$(date +%T)" "$*"; }
 warn() { printf '%s  NOTE: %s\n' "$(date +%T)" "$*"; }
@@ -93,12 +94,14 @@ EOF
 rail_plan() {  # the netplan file Spark r needs: the repository's template with its two addresses
   sed -e "s|10.255.0.N/|${RAIL_A[$1]}/|" -e "s|10.255.1.N/|${RAIL_B[$1]}/|" "$REPO/network/51-cx7-roce-static.yaml"
 }
-rail_setup_in_place() {  # the same settings (comments aside) in Spark r's netplan file, and the flow-control unit enabled
+rail_setup_in_place() {  # the same settings (comments aside) in Spark r's netplan file and flow-control unit, the unit enabled
   local want got
   want=$(rail_plan "$1" | grep -v '^\s*#')
-  got=$(on "$1" "sudo -n cat /etc/netplan/51-cx7-roce-static.yaml 2> /dev/null" | grep -v '^\s*#') || return 1
+  got=$(on "$1" "sudo -n cat $ETC/netplan/51-cx7-roce-static.yaml 2> /dev/null" | grep -v '^\s*#') || return 1
   [[ $want == "$got" ]] || return 1
-  [[ $(on "$1" "md5sum < /etc/systemd/system/roce-pfc.service 2> /dev/null") == "$(md5sum < "$REPO/network/roce-pfc.service")" ]] &&
+  want=$(grep -v '^\s*#' "$REPO/network/roce-pfc.service")
+  got=$(on "$1" "cat $ETC/systemd/system/roce-pfc.service 2> /dev/null" | grep -v '^\s*#') || return 1
+  [[ $want == "$got" ]] &&
     on "$1" "systemctl is-enabled -q roce-pfc.service"
 }
 step_network() {
@@ -154,10 +157,13 @@ step_build() {
       die "Rust's installer failed: $LOG/setup-rust.log"
   fi
   export PATH=$HOME/.cargo/bin:$PATH
-  say "building the engine (about 2 minutes; the output goes to $LOG/setup-build.log)"
-  { cmake -S "$SRC/engine" -B "$B" && cmake --build "$B" -j4; } > "$LOG/setup-build.log" 2>&1 || die "the engine's build failed: $LOG/setup-build.log"
-  say "building the front-end (about 1 minute)"
-  (cd "$SRC/frontend" && cargo build --release -j4) >> "$LOG/setup-build.log" 2>&1 || die "the front-end's build failed: $LOG/setup-build.log"
+  # every core unless setup.conf's BUILD_JOBS says otherwise: setup runs only with the engine stopped (refuse_beside_a_running_engine)
+  local jobs=${BUILD_JOBS:-$(nproc)}
+  [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "BUILD_JOBS in setup.conf is '$jobs': a whole number of jobs, or empty for every core"
+  say "building the engine with $jobs jobs (the output goes to $LOG/setup-build.log)"
+  { cmake -S "$SRC/engine" -B "$B" && cmake --build "$B" -j"$jobs"; } > "$LOG/setup-build.log" 2>&1 || die "the engine's build failed: $LOG/setup-build.log"
+  say "building the front-end with $jobs jobs"
+  (cd "$SRC/frontend" && cargo build --release -j"$jobs") >> "$LOG/setup-build.log" 2>&1 || die "the front-end's build failed: $LOG/setup-build.log"
   make -C "$REPO/deploy/fabric-xfer" >> "$LOG/setup-build.log" 2>&1 || die "the file copy's build failed: $LOG/setup-build.log"
   "$REPO/deploy/fabric-xfer/fabric-xfer" selftest --addr "${RAIL_A[0]}" --addr "${RAIL_B[0]}" >> "$LOG/setup-build.log" 2>&1 ||
     die "the file copy's self-test found no RDMA on rank 0's rails: $LOG/setup-build.log"
@@ -175,8 +181,24 @@ step_install() {
   done
   cp "$PICO/fleet.conf" "$PICO/bin/fleet.conf"
   "$REPO/deploy/pico-ctl.sh" install "$SRC"
-  ln -sfn "$CHECKPOINT" "$PICO/model"
-  say "installed: the binaries and tools in $PICO/bin, the three units in ~/.config/systemd/user, the checkpoint as $PICO/model"
+  # ~/dsgb10/model is the checkpoint: a link to setup.conf's CHECKPOINT, or the folder itself when the checkpoint was downloaded into it
+  if [[ -d $PICO/model && ! -L $PICO/model ]]; then
+    [[ $(realpath "$PICO/model") == "$(realpath "$CHECKPOINT")" ]] ||
+      die "$PICO/model is a folder, not the checkpoint setup.conf names ($CHECKPOINT): set CHECKPOINT to it, or move it away"
+  else
+    ln -sfn "$CHECKPOINT" "$PICO/model"
+  fi
+  # the workers: the memory-limit helper and its config, the media worker's unit, and the checkpoint's inference/config.json the
+  # worker reads (small files; rank 0 has its own from pico-ctl.sh install)
+  for r in 1 2 3; do
+    on "$r" "mkdir -p ~/.config/systemd/user ~/dsgb10/media-model/inference"
+    scp -q -o BatchMode=yes "$REPO/deploy/pico-memlimit/pico_memlimit.py" "${LAN[r]}:dsgb10/bin/pico_memlimit.py"
+    scp -q -o BatchMode=yes "$REPO/deploy/pico-memlimit.service" "$REPO/deploy/pico-media.service" "${LAN[r]}:.config/systemd/user/"
+    scp -q -o BatchMode=yes "$CHECKPOINT/inference/config.json" "${LAN[r]}:dsgb10/media-model/inference/config.json"
+    on "$r" "test -r ~/dsgb10/pico-memlimit.json" ||  # the socket in that Spark's $HOME, where its engine looks
+      on_in "$r" "sed \"s|<home>|\$HOME|g\" > ~/dsgb10/pico-memlimit.json" < "$REPO/deploy/pico-memlimit.json.example"
+  done
+  say "installed: the binaries and tools in $PICO/bin, the units in ~/.config/systemd/user (the media worker's and the memory-limit helper's on every Spark), the checkpoint as $PICO/model"
 }
 
 # ---- weights: every Spark's files cut from the checkpoint on rank 0, checked against it, and sent over the fabric ----
@@ -244,7 +266,18 @@ step_settings() {
   if [[ ! -x /usr/local/bin/dgx-fan-fleet ]]; then  # no fan tool: the dashboard shows no cooling box (docs/setup.md section 9)
     sed -i -e 's| --fan-tool /usr/local/bin/dgx-fan-fleet||' -e '/^DGX_FAN_/d' "$new"
   fi
+  # the worker image's tag from its files (the Dockerfile and the two scripts it copies): another release's image keeps its own tag
+  local tag; tag=$(cat "$SRC/tools/vision/Dockerfile.media-worker" "$SRC/tools/vision/media_worker.py" "$SRC/tools/vision/video_frames.py" | sha256sum | cut -c1-12)
+  sed -i "s|^MEDIA_IMAGE=pico-media:<worker-files>$|MEDIA_IMAGE=pico-media:$tag|" "$new"
   grep -v '^#' "$new" | grep '<' > /dev/null && die "pico.env would keep a <placeholder>: $new"
+  # every Spark's media worker: where it listens and whom it answers (rank 0: loopback; a worker: its rail A address, rank 0 only).
+  # Rank 0's media.env holds only that: its image and checkpoint come from pico.env (the media step carries them to the workers)
+  local image; image=$(sed -n 's/^MEDIA_IMAGE=//p' "$new")
+  printf 'MEDIA_HOST=127.0.0.1\nMEDIA_ALLOW=\n' > "$PICO/media.env"
+  for r in 1 2 3; do
+    printf 'MEDIA_IMAGE=%s\nMODEL_SNAPSHOT=%s\nMEDIA_HOST=%s\nMEDIA_ALLOW=%s,%s\n' "$image" "$PICO/media-model" "${RAIL_A[r]}" "${RAIL_A[0]}" "${RAIL_B[0]}" |
+      on_in "$r" "cat > ~/dsgb10/media.env"
+  done
   if [[ -e $env ]] && ! cmp -s "$new" "$env"; then cp "$env" "$env.before-setup"; say "kept your previous pico.env as $env.before-setup"; fi
   mv "$new" "$env"
   say "settings: $env (the served settings: README, As served), ablit.bin, the API key"
@@ -266,23 +299,53 @@ step_ring() {
 step_media() {
   local image; image=$(sed -n 's/^MEDIA_IMAGE=//p' "$PICO/pico.env")
   (cd "$SRC/tools/vision" && docker build -q -f Dockerfile.media-worker -t "$image" .) > "$LOG/setup-media.log" 2>&1 || die "the media worker's image failed: $LOG/setup-media.log"
-  say "media worker image built: $image"
+  # the same image on every worker (one is the same image when its layers are: a docker on the containerd image store gives it
+  # another id), sent over the fabric
+  local layers r targets=() addresses=()
+  layers=$(docker image inspect "$image" --format '{{json .RootFS.Layers}}')
+  for r in 1 2 3; do
+    [[ $(on "$r" "docker image inspect $image --format '{{json .RootFS.Layers}}' 2>/dev/null") == "$layers" ]] && continue
+    targets+=("${LAN[r]}"); addresses+=("${RAIL_A[r]},${RAIL_B[r]}")
+  done
+  if (( ${#targets[@]} )); then
+    mkdir -p "$CUT"; docker save "$image" -o "$CUT/media-image.tar"
+    echo media-image.tar | "$REPO/deploy/fabric-xfer/fabric-xfer.sh" -l media "$(IFS=,; echo "${targets[*]}")" "$(IFS=';'; echo "${addresses[*]}")" \
+      "$CUT" "\$HOME/dsgb10" >> "$LOG/setup-media.log" 2>&1 || die "sending the workers the media worker's image failed: $LOG/setup-media.log"
+    rm -f "$CUT/media-image.tar"
+    for r in 1 2 3; do
+      on "$r" "test ! -e ~/dsgb10/media-image.tar || { docker load -i ~/dsgb10/media-image.tar > /dev/null && rm -f ~/dsgb10/media-image.tar; }"
+      [[ $(on "$r" "docker image inspect $image --format '{{json .RootFS.Layers}}'") == "$layers" ]] || die "Spark $r's media worker image is not rank 0's"
+    done
+  fi
+  for r in 1 2 3; do  # the workers, which have no pico.env, run the image pico.env names
+    on "$r" "sed -i 's|^MEDIA_IMAGE=.*|MEDIA_IMAGE=$image|' ~/dsgb10/media.env" || die "Spark $r: its media.env"
+  done
+  say "media worker image built: $image, the same on every Spark"
 }
 
-# ---- units: the three services start at boot -------------------------------------------------------------------
+# ---- units: the four services start at boot --------------------------------------------------------------------
 step_units() {
-  if [[ $(loginctl show-user "$USER" -p Linger --value 2> /dev/null) != yes ]]; then
-    sudo -n loginctl enable-linger "$USER" || die "starting the services at boot needs: sudo loginctl enable-linger $USER"
-  fi
-  systemctl --user daemon-reload
-  systemctl --user enable pico-media pico-engine pico-front 2> /dev/null
-  say "pico-media, pico-engine and pico-front start at boot"
+  local r
+  for r in 0 1 2 3; do
+    [[ $(on "$r" "loginctl show-user \$USER -p Linger --value 2> /dev/null") == yes ]] ||
+      on "$r" "loginctl enable-linger 2> /dev/null || sudo -n loginctl enable-linger \$USER" ||
+      die "starting the services at boot needs, on Spark $r: sudo loginctl enable-linger $USER"
+    on "$r" "systemctl --user daemon-reload && systemctl --user enable pico-media pico-memlimit 2> /dev/null"
+  done
+  systemctl --user enable pico-engine pico-front 2> /dev/null
+  say "pico-media and pico-memlimit start at boot on every Spark, pico-engine and pico-front on rank 0"
 }
 
 # ---- start: the services, then the checks of a first answer ----------------------------------------------------
 step_start() {
-  say "starting the media worker, the engine on all four Sparks and the front-end"
-  systemctl --user start pico-media pico-engine || die "the engine did not start: journalctl --user -u pico-engine"
+  say "restarting the media worker and the memory-limit helper on every Spark, then starting the engine on all four Sparks and the front-end"
+  local r
+  # restart, not start: on an upgrade the old worker still runs, and start would leave it serving the old image; the engine is
+  # stopped (setup refuses otherwise), so no request is in flight
+  for r in 0 1 2 3; do
+    on "$r" "systemctl --user restart pico-media pico-memlimit" || die "Spark $r: the media worker or the memory-limit helper did not start"
+  done
+  systemctl --user start pico-engine || die "the engine did not start: journalctl --user -u pico-engine"
   systemctl --user start pico-front
   for _ in $(seq 60); do curl -sf http://127.0.0.1:8000/health > /dev/null && break; sleep 2; done
   PICO_KEY_FILE=$PICO/api-key python3 - <<'EOF' || die "the first-answer checks failed (above)"
@@ -313,10 +376,20 @@ EOF
   say "pico is serving: http://$lan:8000/v1 (OpenAI and Anthropic APIs), the dashboard at http://$lan:8000/dashboard, the key in $PICO/api-key"
 }
 
+# setup replaces the binaries and starts the services; beside a running engine the old one would keep serving. Stopping it
+# ends the requests in flight, so it is the user's choice: setup names the command and stops nothing itself.
+refuse_beside_a_running_engine() {
+  local u running=()
+  for u in pico-front pico-engine; do systemctl --user is-active -q "$u" 2> /dev/null && running+=("$u"); done
+  (( ${#running[@]} )) || return 0
+  die "${running[*]} running: setup replaces the binaries and restarts the services, and stopping them ends the requests in flight, so stop them when you choose: systemctl --user stop pico-front pico-engine (an upgrade with the engine serving: docs/operations.md, Upgrade)"
+}
+
 # ---- main ------------------------------------------------------------------------------------------------------
 load_config
 mkdir -p "$LOG"
-(( $# )) || { say "pico-dgx-ds4's setup: ${#STEPS[@]} steps, about 25 minutes on four Sparks"; set -- "${STEPS[@]}"; }
+refuse_beside_a_running_engine
+(( $# )) || { say "pico-dgx-ds4's setup: ${#STEPS[@]} steps, about 25 minutes on four Sparks for a first install (the weights about 18), about 5 for an upgrade (the weights kept)"; set -- "${STEPS[@]}"; }
 for step in "$@"; do
   [[ " ${STEPS[*]} " == *" $step "* ]] || die "no step '$step': the steps are ${STEPS[*]}"
   say "== $step (${ABOUT[$step]})"

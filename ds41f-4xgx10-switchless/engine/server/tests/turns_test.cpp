@@ -439,7 +439,7 @@ int main() {
     // serve.cpp's loop around an arrival while others decode: burst_step_due (BurstStep::due) forces one decode step, else io_.pop takes
     // the arrival (arrival_taken). A step brings the age of the decoders it ran down to `after` ms (0: all ran; the turns: the group that
     // did not run). Returns the forced steps before the arrival is taken, or -1 when it is not taken in 10,000 passes (it waits until the
-    // last decoder ends: night 12-09 A4 and A6, requests 2 and 3 after the ~1M lead).
+    // last decoder ends, as measured: requests 2 and 3 after the ~1M lead).
     auto steps_before_taken = [](double age, double prompt_ms, double first_ms, double G, double step_ms, double after) {
       turns::BurstStep b;
       for (int k = 0; k < 10000; ++k) {
@@ -468,7 +468,7 @@ int main() {
     b.arrival_taken();
     check(b.due(1900, 100, 50, 2000), "the next arrival of a burst gets its own step");
   }
-  {  // night 12-09 A6: req 1's first token at t=0 (its whole read), its re-read in pieces after the crossing ends at t=1135.7 s
+  {  // measured: req 1's first token at t=0 (its whole read), its re-read in pieces after the crossing ends at t=1135.7 s
     check(turns::reader_t_tok(true, 0.001, 1135.7) == 1135.7, "red (PICO_RESUME_TTOK_V1: 0.001): a resume's last token is the one its read just sent");
     check(turns::reader_t_tok(false, 50.0, 50.2) == 50.0, "a first read: its first token, as before");
     check(turns::reader_t_tok(false, 0, 50.2) == 50.2, "no first token yet: the time it enters");

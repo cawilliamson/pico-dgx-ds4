@@ -15,6 +15,7 @@ the decoder and must equal the same prompt prefilled cold, bit for bit; a shorte
 exactly and must equal the same history replayed in a fresh session.
 """
 import argparse
+import os
 import array
 import ast
 import socket
@@ -25,7 +26,7 @@ import time
 HELLO, SUBMIT, CANCEL, RELEASE = 0x01, 0x02, 0x03, 0x04
 HELLO_E, TOKENS, DONE, PROGRESS = 0x81, 0x82, 0x83, 0x84
 F_SEED, F_KEEP, F_LOGPROBS, F_ABLIT, F_PREFIX = 1, 2, 4, 16, 64
-REASONS = ['stop', 'length', 'cancelled', 'context', 'error', 'too_large', 'prefix_gone']
+REASONS = ['stop', 'length', 'cancelled', 'context', 'error', 'too_large', 'prefix_gone', 'refused', 'too_long', 'unavailable']  # frontend_protocol.h DoneReason 0-9
 
 
 def load_npy_i32(fn):
@@ -382,7 +383,7 @@ def speed(e, T):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/long/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--speed', action='store_true')
     ap.add_argument('--ced', action='store_true', help="CED's turn rule (the server's default; else --exact)")
     ap.add_argument('--reuse-exact', action='store_true', help='the engine runs DSGB10_REUSE_EXACT=1: a regenerate must equal the first reply bit for bit')

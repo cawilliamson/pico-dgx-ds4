@@ -41,8 +41,11 @@ inline constexpr Flag kFlags[] = {
     {"--max-ctx", "4194304", false},        {"--slots", "32", false},               {"--big-slots", "0", false},
     {"--pool-free-gib", "6.3", false},      {"--prefill-rows-max", "16384", false}, {"--engram-vram", "on", true},
     {"--disk-gib", "512", false},           {"--draft-head4", nullptr, true},       {"--draft-markov8", nullptr, true},
-    {"--engram-cache-mib", "2032", true},   {"--front-mib", "840", false},          {"--media-mib", "512", false},
+    {"--engram-cache-mib", "2032", true},   {"--front-mib", "840", false},          {"--media-mib", "2048", false},
     {"--pscan", "all", true},               {"--kv-split", "tiered", false},        {"--keep-gib", "64", false},
+    // image memory lent per request, and this Spark's helper that sets the media worker's and the front-end's limits (a leading ~/ is
+    // $HOME); --no-leases and --memlimit-socket off turn them off, and a start with images then refuses
+    {"--leases", nullptr, false},           {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock", false},
 };
 inline constexpr Env kEnv[] = {
     {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},       {"DSGB10_PF_TUNE", "hc,small,down"},

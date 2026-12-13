@@ -96,7 +96,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('cmd', choices=['record', 'check'])
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--prompt-len', type=int, default=24576)
     ap.add_argument('--max-new', type=int, default=24)
     ap.add_argument('--salt', type=int, default=0)

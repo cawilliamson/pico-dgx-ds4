@@ -109,6 +109,7 @@ async fn rig_mock(
         max_context,
         version,
         seen: Some(seen.clone()),
+        lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
     let engine = EngineClient::start_with(path.clone(), true);
@@ -566,19 +567,17 @@ async fn a_cut_between_the_invoke_closers_dsml_and_its_name_is_max_tokens_with_t
     }
 }
 
-/// An image request refused for the image work in flight (here the front-end over its memory limit) answers 429 in its route's
-/// own error shape, with Retry-After 5: /v1/messages Anthropic's `{"type": "error", "error": {"type": "rate_limit_error",
-/// "message"}}` (docs.claude.com/en/api/errors, "429 - rate_limit_error" and "Error shapes"), /v1/responses OpenAI's with its code
-/// a string (the kind, as every /v1/responses error writes it), chat as the chat route's errors are (code 429). Nothing
-/// reaches the engine.
+/// An image request is never refused for the front-end's memory (--front-mib): over its limit the governor drops idle sessions
+/// for the sessions' own share only, and image requests wait for room in their own budget. Before, each route answered 429 here.
 #[tokio::test]
-async fn an_image_request_refused_for_rows_in_flight_answers_in_its_routes_error_shape() {
+async fn an_image_request_over_front_mib_is_never_refused_for_it() {
     let r = rig_with("rows429", None, false, |c| {
         c.vision_addr = Some("127.0.0.1:1".into());
         c.media_addr = Some("127.0.0.1:1".into());
+        c.front_mib = 64;
     })
     .await;
-    r.app.image_rows.set_refusing(true);
+    r.app.govern(1 << 40); // a reading far over the limit
     let png = "data:image/png;base64,AAAA";
     let ask = "What is in the image?";
     let routes = [
@@ -591,21 +590,12 @@ async fn an_image_request_refused_for_rows_in_flight_answers_in_its_routes_error
     ];
     let mut wrong = Vec::new();
     for (path, body) in routes {
-        let (status, head, text) = post_head(r.addr, path, &body, &[]).await;
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let retry = head.lines().any(|l| l.eq_ignore_ascii_case("retry-after: 5"));
-        let said = v["error"]["message"].as_str().is_some_and(|m| m.starts_with("the front-end is over its memory limit (--front-mib)"));
-        let shape = match path {
-            "/v1/messages" => v["type"] == "error" && v["error"]["type"] == "rate_limit_error" && v["error"].get("code").is_none(),
-            "/v1/responses" => v["error"]["type"] == "rate_limit_error" && v["error"]["code"] == "rate_limit_error",
-            _ => v["error"]["type"] == "rate_limit_error" && v["error"]["code"] == 429,
-        };
-        if !(status == 429 && retry && said && shape) {
-            wrong.push(format!("{path}: {status}, Retry-After 5 {retry}: {text}"));
+        let (status, _head, text) = post_head(r.addr, path, &body, &[]).await;
+        if status == 429 || text.contains("--front-mib") {
+            wrong.push(format!("{path}: {status}: {text}"));
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(!r.seen.lock().unwrap().iter().any(|s| matches!(s, crate::mock::Seen::Submit { .. })), "nothing reached the engine");
+    assert!(wrong.is_empty(), "refused for the front-end's memory: {wrong:#?}");
 }
 
 /// The bytes of a list of token log-probabilities, joined.

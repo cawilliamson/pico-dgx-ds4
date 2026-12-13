@@ -1,13 +1,17 @@
 // The image encoder's kernels. Rules for every one of them: no atomics, and no reduction whose order depends on
 // the launch (grid, tile, number of heads or output columns). An output element is computed the same way
 // whatever slice of the matrix it sits in, which is what lets four ranks give an unsplit run's bytes.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+
+#include <chrono>
 
 #include "common/check.h"
 #include "kernels/common.cuh"
 #include "kernels/pa_common.cuh"
 #include "vision/vit.h"
+#include "vision/vit_overlap.h"
 
 namespace vit {
 namespace {
@@ -404,6 +408,24 @@ __global__ void k_span(View g, const bf16* start, const bf16* nl, const bf16* en
   *reinterpret_cast<uint4*>(dst + (size_t)(i / kChunks) * kLm + c) = *reinterpret_cast<const uint4*>(src);
 }
 
+// k_span for columns [col0, col0 + width) of each row (g's column 0 is span column col0; the delimiters are whole rows).
+__global__ void k_span_cols(View g, const bf16* start, const bf16* nl, const bf16* end, int lh, int lw, int first,
+                            int count, int col0, int width, bf16* dst) {
+  const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+  const int chunks = width / 8;
+  if (i >= (size_t)count * chunks) return;
+  const int r = first + (int)(i / chunks), c = (int)(i % chunks) * 8;
+  const int total = lh * (lw + 1) + 2;
+  const bf16* src;
+  if (r == 0) src = start + col0 + c;
+  else if (r == total - 1) src = end + col0 + c;
+  else {
+    const int q = r - 1, ri = q / (lw + 1), ci = q % (lw + 1);
+    src = ci == lw ? nl + col0 + c : at(g, ri * lw + ci, c);
+  }
+  *reinterpret_cast<uint4*>(dst + (size_t)(i / chunks) * width + c) = *reinterpret_cast<const uint4*>(src);
+}
+
 __device__ __forceinline__ uint64_t mix64(uint64_t x) {
   x ^= x >> 33, x *= 0xff51afd7ed558ccdull, x ^= x >> 33, x *= 0xc4ceb9fe1a85ec53ull, x ^= x >> 33;
   return x;
@@ -427,6 +449,22 @@ __global__ void k_digest(View x, int rows, int cols, uint64_t* part) {
     uint64_t s = 0;
     for (int i = 0; i < (int)blockDim.x / 32; i++) s += w[i];
     part[blockIdx.x] = s;
+  }
+}
+
+// The sum of k_digest's partials, on the device (one block).
+__global__ void k_digest_sum(const uint64_t* part, int n, uint64_t* out) {
+  uint64_t h = 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) h += part[i];
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) h += __shfl_xor_sync(0xffffffffu, h, off);
+  __shared__ uint64_t w[32];
+  if ((threadIdx.x & 31) == 0) w[threadIdx.x / 32] = h;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    uint64_t s = 0;
+    for (int i = 0; i < (int)blockDim.x / 32; i++) s += w[i];
+    *out = s;
   }
 }
 
@@ -501,7 +539,31 @@ void unfold3(const bf16* x, int nh, int nw, bf16* u, int variant, cudaStream_t s
 void span_rows(const View& g, const bf16* start, const bf16* newline, const bf16* end, int lh, int lw, int first,
                int count, bf16* dst, cudaStream_t st) {
   if (g.cb % 8) die("vit::span_rows: block width %d", g.cb);
+  const int rows = lh * (lw + 1) + 2;
+  if (first < 0 || count < 0 || first + count > rows) die("vit::span_rows: rows [%d, %d) of a span of %d", first, first + count, rows);
+  if (count == 0) return;
   k_span<<<blocks_for((size_t)count * (kLm / 8)), kT, 0, st>>>(g, start, newline, end, lh, lw, first, count, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void span_rows_cols(const View& g, const bf16* start, const bf16* newline, const bf16* end, int lh, int lw, int first,
+                    int count, int col0, int width, bf16* dst, cudaStream_t st) {
+  if (g.cb % 8 || col0 % 8 || width % 8 || width < 8 || col0 < 0 || col0 + width > kLm)
+    die("vit::span_rows_cols: block width %d, columns [%d, %d)", g.cb, col0, col0 + width);
+  const int rows = lh * (lw + 1) + 2;
+  if (first < 0 || count < 0 || first + count > rows)
+    die("vit::span_rows_cols: rows [%d, %d) of a span of %d", first, first + count, rows);
+  if (count == 0) return;
+  k_span_cols<<<blocks_for((size_t)count * (width / 8)), kT, 0, st>>>(g, start, newline, end, lh, lw, first, count, col0,
+                                                                      width, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void digest_to(const View& x, int rows, int cols, uint64_t* scratch_dev, uint64_t* out_dev, cudaStream_t st) {
+  const int nb = (rows + 15) / 16;
+  k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev);
+  CUDA_CHECK(cudaGetLastError());
+  k_digest_sum<<<1, 256, 0, st>>>(scratch_dev, nb, out_dev);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -517,6 +579,20 @@ uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaSt
   uint64_t s = 0;
   for (uint64_t v : h) s += v;
   return s;
+}
+
+int load_kernels(double* ms) {  // in the current context, each call: a green context loads its own (the encoder beside decode)
+  const auto t0 = std::chrono::steady_clock::now();
+  cudaFuncAttributes a;
+  const void* const ks[] = {(const void*)k_gemm,     (const void*)k_attn,    (const void*)k_rope_table,
+                            (const void*)k_rope_apply, (const void*)k_rmsnorm, (const void*)k_add,
+                            (const void*)k_swiglu,   (const void*)k_gelu,    (const void*)k_patchify,
+                            (const void*)k_unfold3,  (const void*)k_span,    (const void*)k_span_cols,
+                            (const void*)k_digest,   (const void*)k_digest_sum};
+  for (const void* k : ks) CUDA_CHECK(cudaFuncGetAttributes(&a, k));
+  CUDA_CHECK(cudaFuncSetAttribute(k_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, kGemmSmem));  // gemm()'s, in this context too
+  if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return (int)(sizeof ks / sizeof ks[0]);
 }
 
 }  // namespace vit

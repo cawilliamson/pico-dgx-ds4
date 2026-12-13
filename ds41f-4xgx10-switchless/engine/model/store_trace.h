@@ -5,7 +5,7 @@
 // What a trace holds. One file per engine start, <dir>/store.rank<R>.<n>.t1, n the first number not yet used in the
 // directory; text, one line each, `key=value` fields, lists comma-separated, a space or '%' inside a value escaped as %20 / %25:
 //   pico-store-trace 1
-//   geom rank=.. nslots=.. nunits=.. list_len=.. max_ctx=.. image=.. snap=.. end=.. spec=0|1 poison=0|1 host_ring=0|1 split=0|1 imager=0|1 mark=0|1
+//   geom rank=.. nslots=.. nunits=.. list_len=.. max_ctx=.. image=.. snap=.. end=.. spec=0|1 poison=0|1 host_ring=0|1 split=0|1 imager=0|1 mark=0|1 end_own=0|1
 //   geom unit_of=a,b,.. slot_ctx=a,b,..
 //   pool numbers=<the allocator's size when the file opens> disk=<the disk tier's file size, 0: none>
 //   pre numbers=<the allocator's size at the first entry before the file opened>      (only when such entries exist)

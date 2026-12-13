@@ -88,8 +88,8 @@ uint64_t Model::Impl::TenantEnv::handles() const { return m.slot_pool->total(); 
 uint64_t Model::Impl::TenantEnv::avail() const { return mem_avail(); }
 uint64_t Model::Impl::TenantEnv::chunks_for(size_t n) const { return m.pool_chunks_for(n); }
 uint64_t Model::Impl::TenantEnv::chunk_bytes() const { return vmm::kChunk; }
-size_t Model::Impl::TenantEnv::whole() const { return m.lend_whole(); }
-size_t Model::Impl::TenantEnv::room_whole() const { return m.lend_room_whole(); }
+size_t Model::Impl::TenantEnv::whole(int id) const { return m.lend_whole(id); }
+size_t Model::Impl::TenantEnv::room_whole(int id) const { return m.lend_room_whole(id); }
 uint64_t Model::Impl::TenantEnv::null_bytes() const { return (uint64_t)m.opt.lend_null_mib << 20; }
 
 // The groups of the windows the options allow that are not open: each is the largest estimate of any rank, one all-gather for
@@ -314,6 +314,8 @@ struct DummyBody {
 // Phase kLendBegin starts tenant `id`'s change to `mib` MiB, kLendPoll finishes it once every rank's body has. The same status on
 // every rank (Model::LendStatus; tenant.h's Status has the same values).
 int Model::Impl::tenant_lend(int id, int phase, int64_t mib, bool capped) {
+  // no drain: the encoder beside decode writes only its own output slots, and the engine copies them into the store, so nothing
+  // that moves or frees the store's numbers waits for it (the main path never waits for the encoder)
   const int groups0 = lent.groups;
   lend_who = lend::tenant_name(id);
   const int st = tenant_lend_run(id, phase, mib, capped);
@@ -322,6 +324,52 @@ int Model::Impl::tenant_lend(int id, int phase, int64_t mib, bool capped) {
   if (lent.groups != groups0) split_zone_update();
   return st;
 }
+
+namespace {
+
+// Image staging, tenant 2: the groups the open leases need leave the store and their memory is the
+// system's for the borrowers outside the engine (dsfront, rank 0's frames, the media workers): the engine holds no block, so its body
+// makes nothing and drops nothing; the driver's proof is proof_outside (the memory still the system's once the groups left). Its size
+// is what the server's lease book wants (lease::Book::want_bytes, always at least the granted leases': the floor); a grow the pool's
+// room does not cover is refused whole and the asks wait (lend::media_plan). The workers' limits (the helper) are set outside the
+// store change, after it.
+struct MediaBody {
+  Model::Impl& m;
+  uint64_t gb() const { return (uint64_t)lend::kGroupNums * m.chunk_image(); }
+  tenant::BodyPlan plan(uint64_t want, int room) {
+    const lend::MediaPlan mp = lend::media_plan(want, 0, m.tenants.groups_of(lend::kTenantMedia), room, gb());
+    tenant::BodyPlan p;
+    p.status = mp.status, p.groups = mp.groups, p.bytes = (uint64_t)mp.groups * gb();
+    return p;
+  }
+  uint64_t size_for_groups(int groups) { return (uint64_t)groups * gb(); }
+  bool begin(uint64_t) { return true; }
+  tenant::BodyState state() { return tenant::kBodyDone; }
+  tenant::BodyInfo info() { return tenant::BodyInfo{}; }
+  bool at_size(uint64_t) { return true; }
+  void ack() {}
+  void say(tenant::Note n, const tenant::Change& c, const tenant::BodyInfo&, int groups, bool back) {
+    if (m.rank != 0) return;
+    switch (n) {
+      case tenant::kNoteFailed:
+        std::printf("store: image staging %d -> %d groups failed: %s; the leases that wait go on waiting\n", c.from_groups, c.target_groups, c.reason);
+        break;
+      case tenant::kNoteGrown:
+        std::printf("store: image staging %d -> %d groups (%.0f MiB): %d groups left the pool for the image requests' leases\n", c.from_groups,
+                    c.target_groups, c.target_size / 1048576.0, groups);
+        break;
+      case tenant::kNoteShrunk:
+        std::printf("store: image staging %d -> %d groups: %d groups %s the pool\n", c.from_groups, c.target_groups, groups, back ? "back in" : "owed to");
+        break;
+      case tenant::kNoteStuck:
+      case tenant::kNoteShrinkProof:
+        std::printf("store: image staging: a change's accounting did not add up (counted)\n");
+        break;
+    }
+  }
+};
+
+}  // namespace
 
 int Model::Impl::tenant_lend_run(int id, int phase, int64_t mib, bool capped) {
   if (!host_ring || !calloc || !tenants.find(id)) return kLendIdle;
@@ -338,6 +386,10 @@ int Model::Impl::tenant_lend_run(int id, int phase, int64_t mib, bool capped) {
   }
   if (id == lend::kTenantPrefill) return rows_tenant_lend(phase, mib);
   if (id == lend::kTenantWork) return vit_tenant_lend(phase, mib, capped);  // the image encoder's work area (vit_area.cu)
+  if (id == lend::kTenantMedia) {  // image staging: the leases (MediaBody)
+    MediaBody b{*this};
+    return phase == kLendBegin ? drv.begin(id, b, (uint64_t)std::max<int64_t>(mib, 0) << 20, capped) : drv.poll(b);
+  }
 #ifdef DSGB10_TEST_FAULTS
   if (id == 15) {
     if (!dummy) dummy = std::make_shared<DummyBlock>(*this);
@@ -354,6 +406,8 @@ int Model::Impl::engram_lend(int phase, int64_t mib) { return tenant_lend(lend::
 bool Model::engram_lend_enabled() const { return d_->el.enabled; }
 int Model::engram_lend(int phase, int64_t mib) { return d_->engram_lend(phase, mib); }
 int Model::tenant_lend(int tenant, int phase, int64_t mib) { return d_->tenant_lend(tenant, phase, mib); }
+void Model::set_lend_keep(size_t numbers, int k_groups) { d_->lend_keep_extra = numbers, d_->lend_keep_groups = k_groups; }
+size_t Model::lend_room_numbers() const { return d_->lend_room_whole(); }
 bool Model::tenant_active() const { return d_->drv.active(); }
 bool Model::window_may_run() const { return d_->drv.queue.window_may_run(); }
 int Model::tenant_change_id() const { return d_->drv.active() ? d_->drv.change().id : -1; }

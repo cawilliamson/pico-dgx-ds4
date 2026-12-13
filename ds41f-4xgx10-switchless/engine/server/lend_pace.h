@@ -24,17 +24,19 @@ struct State {
   bool begin_wanted = false;    // the server would begin a change now
   bool settle_due = false;      // groups are owed, the settle's interval has passed and a window command may run
   bool watch_due = false;       // the memory watch's period has passed (a reason only under PICO_OLD_RULES)
+  bool lease_due = false;       // an image request's lease can be granted, or the request admitted (--leases): the loop does both
   double now = 0, poll_at = 0;  // the time, and when the next poll of a change in flight is due
 };
 
 // Which of the terms is true, the first in this order: a setting (the CONFIG waiting), a tenant's change in flight whose poll is due, a change the server
-// would begin, a settle of owed groups. None when no term is: under PICO_OLD_RULES a pause for the watch alone has no reason of ours to name.
-enum class Why { None, Setting, Change, Begin, Settle };
+// would begin, an image request's lease (a grant, or its admission), a settle of owed groups. None when no term is: under PICO_OLD_RULES a pause for the watch alone has no reason of ours to name.
+enum class Why { None, Setting, Change, Begin, Settle, Lease };
 
 inline Why pause_why(const State& s) {
   if (s.config_waiting) return Why::Setting;
   if (s.change_active && s.now >= s.poll_at) return Why::Change;
   if (!s.change_active && s.begin_wanted) return Why::Begin;
+  if (s.lease_due) return Why::Lease;
   if (s.settle_due) return Why::Settle;
   return Why::None;
 }
@@ -46,6 +48,7 @@ inline const char* why_text(Why w) {
     case Why::Change:
     case Why::Begin: return "a tenant's change";
     case Why::Settle: return "groups owed";
+    case Why::Lease: return "an image request's lease";
     case Why::None: break;
   }
   return "";

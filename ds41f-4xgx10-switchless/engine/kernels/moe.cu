@@ -54,7 +54,7 @@ struct Params {
   // moe_up's task queue in the workspace: [0] tasks claimed past the first wave, [1] CTAs done; both
   // zero between launches (the last CTA out resets them). Null: CTA b takes tasks b, b + grid, ...
   int* ctr;
-  // night T3 (EXPERIMENT): batch-aware re-routing (common.cuh router_row_oea) for calls of at least min_rows rows: the
+  // Batch-aware re-routing (lossy, DSGB10_OEA; common.cuh router_row_oea) for calls of at least min_rows rows: the
   // setting {k0, kp, min_rows, ..} in device memory (oea_dev), read when the kernel runs; null or k0 0: off
   const int* oea_cfg = nullptr;
   // exact: the step's row -> session table and row count (device memory, read when the kernel runs); given, the
@@ -3193,7 +3193,7 @@ void oea_init() {
   CUDA_CHECK(cudaMalloc(&g_oea_dev, sizeof g_oea_now));
   int start[kOeaN];
   std::copy(kOeaOff, kOeaOff + kOeaN, start);
-  // night T3: DSGB10_OEA=K0,KP,MINROWS (e.g. 4,12,9) turns batch-aware re-routing on (lossy; off by default)
+  // DSGB10_OEA=K0,KP,MINROWS (e.g. 4,12,9) turns batch-aware re-routing on (lossy; off by default)
   if (const char* e = getenv("DSGB10_OEA")) {
     int k0 = 0, kp = 0, mr = 0;
     if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && oea_ok(k0, kp) && mr >= 2) {

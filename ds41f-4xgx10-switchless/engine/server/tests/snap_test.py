@@ -137,7 +137,7 @@ def far(e, T, a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=40000)
     ap.add_argument('--ced', action='store_true', help='the server runs CED (its default); else --exact')
     ap.add_argument('--snap-all', action='store_true', help='the server keeps every snapshot (--snap-all)')

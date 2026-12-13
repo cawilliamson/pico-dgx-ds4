@@ -22,7 +22,9 @@ Cases (each exits 0 on pass, 1 on a failure, 2 when the run did not reach what i
           same continuation on a CONTROL start with the cap off: start the engine with a large --ids-host-mib (4096), run `ids --ids-control C.json`;
           then start with --ids-host-mib 32 and run `ids --ids-ref C.json` (it also checks the engine's ids-file count fell by one while the
           continuation ran).
-  frame   request frames of the cap: 2 requests of 36 x 1,100 image rows (387 MiB, under the default --frame-stage-mib 400).
+  frame   large image requests: 2 requests of 36 images. With --v9 (the served engine) they are pixels of 1,024 rows each, about
+          190 MiB a frame, read within their lease; without it 36 x 1,100 rows sent as rows (387 MiB, under the default
+          --frame-stage-mib 400) on a fault build without leases (image_store_test.py's header).
   heap    the glibc heap by a checkpoint of 64 conversations (--heap-sessions, 20K tokens each), then --ssd-flush-s + 60 s idle
           for the checkpoint to be written.
   front   dsfront's table past its budget: --front URL --key K posts --front-sessions distinct long conversations through dsfront,
@@ -30,21 +32,24 @@ Cases (each exits 0 on pass, 1 on a failure, 2 when the run did not reach what i
           release's PICO_FRONT_MIB.
   all     null (if --null-file is missing), bench, ids, frame, heap in turn, the verdict over the whole run ("the sum at the end").
 
-Verdict per case: every box's lowest reading >= (--keep-gib - spread). A reading under it exits 1 with the box, the time and the value.
+Verdict per case: every box's lowest reading >= (keep - spread), keep being what the engine keeps free on that box: its own start
+table's line "kept free (--pool-free-gib)" (one column a rank), read from --log (rank 0's engine log) or, without it, from the engine
+service's journal on this box since its start. --keep-gib G replaces it with G on every box (a control). A reading under it exits 1 with the box, the time and the value.
 The sampler also prints each box's lowest reading, its end value and its start value.
 
-Engine settings (the release's, with the three that make the cases reachable; every start the double reset and the quiet lock):
-  start as production does (the service's prepare and start) with ENGINE_ARGS holding --pool-free-gib 10, PICO_FRONT_MIB set
+Engine settings (the served ones, with three that make the cases reachable):
+  start as the units do (pico-ctl.sh prepare, then the start) with ENGINE_ARGS holding its --pool-free-gib, PICO_FRONT_MIB set
   (a --pool-free-gib start is refused without --front-mib), and for the ids case --ids-host-mib 32; for the frame case the default
   --frame-stage-mib 400. The engine's start line "store: ..." gives the numbers this test checks the readings against.
   python3 engine/server/tests/free_at_start_test.py --socket ~/dsgb10/run/engine.sock --tokens TOKENS.npy \
-      --keep-gib 10 null
+      null
   python3 engine/server/tests/free_at_start_test.py ... all
 The null control's own value sets the spread every other case uses: a case run with --spread 0 and no null file is refused.
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -52,7 +57,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import struct  # noqa: E402
-from image_store_test import Conn, S0 as IMG_S0, big, collect as img_collect, NotReached, need  # noqa: E402
+from image_store_test import S0 as IMG_S0, big, collect as img_collect, connect, NotReached, need  # noqa: E402
 from serve_test import DONE, TOKENS, Engine, load_npy_i32  # noqa: E402
 from stats_test import stats  # noqa: E402
 
@@ -113,11 +118,36 @@ def spread_of(s):
     return out
 
 
+def engine_keep(log):
+    """What the engine keeps free on each rank, GiB, rank order: its start table's last line "kept free (--pool-free-gib)", from
+    `log` (rank 0's engine log; under engine-test.sh ~/dsgb10/logs/engine-free_at_start_test.log) or else from the engine service's
+    journal on this box (rank 0's Spark) since its current start began.
+    None when no such line is found"""
+    if log:
+        with open(log, errors='replace') as f:
+            txt = f.read()
+    else:
+        # the start's own beginning: the unit leaves inactive when its start begins (ActiveEnterTimestamp comes after its ready step,
+        # after the start table is printed)
+        since = subprocess.run(['systemctl', '--user', 'show', '-p', 'InactiveExitTimestamp', '--value', 'pico-engine.service'],
+                               capture_output=True, text=True, timeout=30).stdout.split()
+        cmd = ['journalctl', '--user', '-u', 'pico-engine.service', '-o', 'cat', '--no-pager']
+        if len(since) >= 3:  # "<weekday> <date> <time> <zone>": the date and the time
+            cmd += ['--since', '%s %s' % (since[1], since[2])]
+        txt = subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+    rows = re.findall(r'^\s*kept free \(--pool-free-gib\)((?:[ \t]+[\d.]+)+)[ \t]*$', txt, re.M)
+    return [float(x) for x in rows[-1].split()] if rows else None
+
+
 def verdict(name, s, keep, spread):
+    """`keep`: GiB, one for every box (the rank order of s.nodes) or one for all"""
     need(all(len(r) >= 2 for r in s.rows.values()), '%s: every box was read at least twice' % name)
     print('  %s readings (GiB, MemAvailable over ssh): box lowest / start / end' % name)
-    low = keep - spread
-    for n, r in s.rows.items():
+    keeps = keep if isinstance(keep, list) else [keep] * len(s.nodes)
+    need(len(keeps) == len(s.nodes), '%s: a keep for every box (%d for %d)' % (name, len(keeps), len(s.nodes)))
+    for n, keep in zip(s.nodes, keeps):
+        r = s.rows[n]
+        low = keep - spread
         v = [x for _, x in r]
         print('    %-24s %.2f / %.2f / %.2f' % (n, min(v), v[0], v[-1]))
         t_bad = [(t, x) for t, x in r if x < low]
@@ -248,7 +278,7 @@ def case_frame(a, e, T, s):
     for k in range(2):
         req, rows = big(e, T, IMG_S0 + 0x500 + k, 36, max_new=8)
         o = img_collect(e, req)
-        check(not o['error'] and o['reason'] in ('stop', 'length'), 'frame %d of %d rows (%.0f MiB) ran: %s %s' % (k + 1, rows, rows * 10240 / 2 ** 20, o['reason'], o['error']))
+        check(not o['error'] and o['reason'] in ('stop', 'length'), 'frame %d of %d image rows ran: %s %s' % (k + 1, rows, o['reason'], o['error']))
 
 
 def case_heap(a, e, T, s):
@@ -311,7 +341,12 @@ def run_case(a, name, e, T, spread):
         print('  wrote %s: spread %.3f GiB' % (a.null_file, worst))
         need(worst > 0, 'the instrument moved at all in %d s (a flat null cannot show a drop)' % a.seconds)
         return s
-    verdict(name, s, a.keep_gib, spread)
+    keep = a.keep_gib if a.keep_gib is not None else engine_keep(a.log)
+    need(keep is not None, '%s: the engine\'s kept-free figure was read (its start table\'s "kept free (--pool-free-gib)" line: --log, or the '
+         'service journal on this box)' % name)
+    print('  keep (GiB, %s): %s' % ('--keep-gib' if a.keep_gib is not None else 'the engine\'s start table',
+                                   ' '.join('%.2f' % k for k in (keep if isinstance(keep, list) else [keep]))))
+    verdict(name, s, keep, spread)
     if e is not None:
         v = engine_view(e)
         check(v['mem_avail_low_count'] == 0, '%s: the engine reported no new low under --pool-free-gib' % name)
@@ -324,7 +359,8 @@ def main():
     ap.add_argument('--tokens', default='')
     ap.add_argument('--nodes', default='', help='local,user@host,... in rank order; default: read from --fleet')
     ap.add_argument('--fleet', default='~/dsgb10/bin/fleet.conf', help='the fleet file: RANK1_SSH, RANK2_SSH, RANK3_SSH name the workers')
-    ap.add_argument('--keep-gib', type=float, default=10.0, dest='keep_gib')
+    ap.add_argument('--keep-gib', type=float, default=None, dest='keep_gib', help='GiB on every box; default: the engine\'s own start table')
+    ap.add_argument('--log', help='rank 0\'s engine log, for the start table; default: the engine service\'s journal on this box')
     ap.add_argument('--spread', type=float, default=None, help='GiB; default: the null file')
     ap.add_argument('--null-file', default='free-at-start-null.json', dest='null_file')
     ap.add_argument('--seconds', type=int, default=600)
@@ -340,6 +376,8 @@ def main():
     ap.add_argument('--front')
     ap.add_argument('--key')
     ap.add_argument('--front-sessions', type=int, default=120, dest='front_sessions')
+    ap.add_argument('--v9', action='store_true', help='protocol 9 (pixels and leases, the served engine); else rows sent as rows (a fault '
+                    'build without leases: image_store_test.py\'s header)')
     ap.add_argument('cmds', nargs='+', choices=list(CASES) + ['all'])
     a = ap.parse_args()
     cases = ['null', 'bench', 'ids', 'frame', 'heap'] if a.cmds == ['all'] else a.cmds
@@ -347,7 +385,7 @@ def main():
     if cases != ['front']:
         T = [int(x) for x in load_npy_i32(a.tokens)]
         assert len(T) >= 100000, 'the token file is too short'
-        e = Conn(a.socket)
+        e = connect(a.socket, a.v9)
         print('engine: %s, context %d' % (e.name, e.max_ctx))
     try:
         for name in cases:

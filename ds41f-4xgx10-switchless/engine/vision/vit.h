@@ -75,13 +75,22 @@ void unfold3(const bf16* x, int nh, int nw, bf16* u, int variant, cudaStream_t s
 
 // Rows [first, first + count) of the image's span, written to dst [count][5120]: start, then per aligner row
 // its lw tokens and a newline, then end. g is the aligner's output [lh*lw][5120] as a view.
+// 0 <= first, first + count <= the span's rows (checked); count 0 writes nothing.
 void span_rows(const View& g, const bf16* start, const bf16* newline, const bf16* end, int lh, int lw, int first,
                int count, bf16* dst, cudaStream_t st);
+// The same rows, columns [col0, col0 + width) only, written to dst [count][width]: g holds those columns of the aligner's
+// output ([lh*lw][width] as a view, column 0 = span column col0); start, newline and end are the whole [5120] rows. col0
+// and width are multiples of 8. Each element is the byte span_rows writes at (row, col0 + column).
+void span_rows_cols(const View& g, const bf16* start, const bf16* newline, const bf16* end, int lh, int lw, int first,
+                    int count, int col0, int width, bf16* dst, cudaStream_t st);
 
 // 64-bit digest of a [rows][cols] view: the sum over elements of a mix of (row, column, value), so equal
 // contents give equal digests whatever the layout. Blocks of 16 rows each write a partial; sum them on the host.
 uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st);
 size_t digest_scratch_bytes(int rows);
+// The same digest left on the device, with no stream sync: the partials (scratch_dev, digest_scratch_bytes(rows)) and then
+// their sum into *out_dev (integer adds: the value is digest()'s, whatever the order).
+void digest_to(const View& x, int rows, int cols, uint64_t* scratch_dev, uint64_t* out_dev, cudaStream_t st);
 
 // ---------------------------------------------------------------------------------------------------------
 // Weights on the device and the two tower runs.

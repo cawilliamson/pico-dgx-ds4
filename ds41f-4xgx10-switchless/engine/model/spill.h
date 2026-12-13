@@ -40,6 +40,10 @@ class SpillFile {
   // `bytes` of device memory at src to the file at `off`, after the work queued on st so far. Waits
   // while staging is full. Returns the write's number (wait() for it).
   uint64_t write(const void* src, size_t bytes, size_t off, cudaStream_t st);
+  // A staging slot for `bytes` of the file at `off`, to be filled by kernels the caller queues on st after this call and before the flush:
+  // the block is made where it is written from, with no copy to staging. Returns the slot (pinned host memory mapped for the device) and
+  // the write's number in *seq. Waits while staging is full, as write() does.
+  void* stage(size_t bytes, size_t off, cudaStream_t st, uint64_t* seq);
   // Whether staging takes `bytes` more now, so that a write of them does not wait (the image writer asks first and queues less).
   bool room(size_t bytes);
   // The stream the writes not yet flushed were queued on (nullptr: none pending). Two writers on two streams each flush before they
@@ -88,6 +92,8 @@ class SpillFile {
     cudaEvent_t pre = nullptr, start = nullptr;  // the last job's: begin() and the first copy
     size_t batch = 0;                            // the last job's: the flush's bytes
   };
+  static constexpr size_t kMergeMax = 64u << 20;  // the most the writer puts into one write of adjacent blocks
+  size_t slot(size_t n, size_t off, cudaStream_t st);
   void writer();
 
   std::string path_;

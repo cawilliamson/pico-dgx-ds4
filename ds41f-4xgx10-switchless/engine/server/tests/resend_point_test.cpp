@@ -185,7 +185,7 @@ int main() {
   //    it (serve.cpp persist_ops). The base checkpointed at 5,283, then decoded to 5,934; the fork's common prefix 5,303 (no window
   //    snapshot in (5,283, 5,303]): the plan restores the bookmark at 5,283 and cuts at 5,283.
   {
-    auto old_rule = [](int end_pos, int E, bool) { return end_pos != E ? E : end_pos; };  // the save before 12-08
+    auto old_rule = [](int end_pos, int E, bool) { return end_pos != E ? E : end_pos; };  // the save before the fix
     const int E0 = 5283, E = 5934;
     expect(resend::restored_end(E0, E, true), E0, "fork restoring the base's older end bookmark: the bookmark the plan chose");
     expect(old_rule(E0, E, true), E, "control: the old save moves it to the base's end first [red before: the fork got E's rings over a cut at 5,283]");

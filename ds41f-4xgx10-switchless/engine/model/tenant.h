@@ -16,7 +16,9 @@
 //   say(Note, const Change&, const BodyInfo&, int groups, bool back)   the body's log line, if it prints one
 // Env (the pool's backend of lend::Lender, plus):
 //   handles() avail() chunks_for(numbers) chunk_bytes()   the readings and the pool's arithmetic
-//   whole() room_whole()                  numbers one conversation of the longest open window / the longest allowed window needs
+//   whole(id) room_whole(id)              numbers tenant `id` leaves: one conversation of the longest open window / the longest allowed
+//                                         window, one largest image request's rows and, for a non-image tenant, the image set's keep left
+//                                         (lend::image_keep_numbers)
 //   later_groups()                        groups of the windows the options allow that are not open (the largest of the ranks')
 //   null_bytes()                          the null control's spread (the proof's tolerance)
 //   fault(Step)                           a test build's injected failure of this rank at this step
@@ -104,7 +106,7 @@ class Driver {
     if (!t) return kIdle;
     const size_t n0 = led_.groups ? led_.n0 : e_.numbers();
     const int later = e_.later_groups();
-    const int room = (int)e_.agree_min((uint64_t)tn_.room(id, led_, n0, e_.room_whole(), later), kStepRoom);
+    const int room = (int)e_.agree_min((uint64_t)tn_.room(id, led_, n0, e_.room_whole(id), later), kStepRoom);
     BodyPlan plan = body.plan(want, room);
     const uint64_t least = e_.agree_min(plan.bytes, kStepPlan);  // every rank takes the smallest any can have
     if (least != plan.bytes) plan = body.plan(least, room);
@@ -134,7 +136,7 @@ class Driver {
     const size_t before = e_.numbers();
     lend::Lender<E> L(e_, led_);
     if (g > 0) {
-      const int st = L.take(g, e_.whole());
+      const int st = L.take(g, e_.whole(id));
       if (st != lend::kOk) {  // replicated: nothing left the pool on any rank
         const int r = st == lend::kBusy ? kBusy : st == lend::kNoRoom ? kNoRoom : kFailed;
         return counts(id).last_status = r;
@@ -184,6 +186,7 @@ class Driver {
         int pc = lend::kProofOk;
         if (t->kind == lend::kKindHost) pc = lend::proof_c(ch_.a, b, c, committed, ch_.tol);
         else if (t->kind == lend::kKindDevice) pc = c.avail + ch_.tol < ch_.a.avail ? lend::kProofAvail : lend::kProofOk;
+        else if (t->kind == lend::kKindOutside) pc = lend::proof_outside(ch_.a, c, ch_.tol);
         if (e_.agree_all(pc == lend::kProofOk, kStepC)) {
           const int grown = ch_.target_groups - ch_.from_groups;
           t->groups = ch_.target_groups, t->pending = 0, t->size = ch_.target_size;

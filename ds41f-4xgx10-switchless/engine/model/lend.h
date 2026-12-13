@@ -279,20 +279,24 @@ struct Backoff {
 // of a grow in flight (they left the pool at its begin and reach the tenant at its end); a shrink in flight has none (its
 // groups leave the tenant when they are back in the pool). Groups owed to the pool belong to no tenant. At every command's
 // boundary: sum(groups) + sum(pending) + owed == the ledger's groups.
-enum TenantKind : uint8_t { kKindHost = 0, kKindDevice };
+// kKindOutside: the groups' memory is used outside the engine (image staging: dsfront, rank 0's frames, the media workers): the tenant
+// holds no block, and its proof is that the memory is still the system's once the groups have left (proof_outside)
+enum TenantKind : uint8_t { kKindHost = 0, kKindDevice, kKindOutside };
 enum Standing : uint8_t { kRequired = 0, kCache, kOnDemand };
 constexpr int kTenantMax = 16;
 // Ids are protocol constants.
 enum : int {
   kTenantWindows = 0,
   kTenantEngram = 1,
+  kTenantMedia = 2,       // image staging: the image requests' leases (dsfront's bytes, rank 0's frames, the media workers' calls), memory
+                          // the system's borrowers use outside the store
   kTenantWork = 3,        // a model's work area
   kTenantPrefill = 4,     // the second set of the prefill's row-sized buffers (model/rows_lend.cu)
   kTenantModel0 = 8,      // 8-15: models loaded while the engine runs
   kTenantModelLast = 15,
 };
 inline const char* tenant_name(int id) {
-  return id == kTenantWindows ? "windows" : id == kTenantEngram ? "Engram cache"
+  return id == kTenantWindows ? "windows" : id == kTenantEngram ? "Engram cache" : id == kTenantMedia ? "image staging"
          : id == kTenantWork ? "work area" : id == kTenantPrefill ? "prefill rows" : id == 15 ? "model 15 (a test build's dummy block)" : id >= kTenantModel0 ? "model" : "tenant";
 }
 struct Tenant {
@@ -372,6 +376,46 @@ class Tenants {
   Tenant t_[kTenantMax];
   int n_ = 0;
 };
+
+// ---- image staging, tenant 2 ----
+
+// Tenant 2's change toward `want_bytes` (the open leases' grants and waiting asks: lease::Book::want_bytes) in whole groups of
+// `group_bytes`, from `have` groups, with `room` groups the pool can lend it now. It never goes under `floor` (the groups covering
+// the leases granted: a grant the front-end holds is never taken back). A grow the room does not cover is refused whole: the ask
+// waits, and nothing is given back for it (no kept conversation is evicted for a grow that is then refused).
+struct MediaPlan {
+  int status = kPlanSame;
+  int groups = 0;
+};
+inline MediaPlan media_plan(uint64_t want_bytes, int floor, int have, int room, uint64_t group_bytes) {
+  const int want = group_bytes ? (int)((want_bytes + group_bytes - 1) / group_bytes) : 0;
+  const int target = std::max(want, floor);
+  if (target > have) return target > room ? MediaPlan{kPlanRefused, have} : MediaPlan{kPlanGrow, target};
+  if (target < have) return {kPlanShrink, target};
+  return {kPlanSame, have};
+}
+// An outside tenant's proof after its groups left (C against A): the memory is still available to the system (its borrowers use it
+// later, outside the engine)
+inline int proof_outside(const Reading& a, const Reading& c, uint64_t tol) { return c.avail + tol < a.avail ? kProofAvail : kProofOk; }
+
+// ---- the image set's keep ----
+
+// The image tenants: image staging (the leases) and the encoder's work areas. Every other tenant is a non-image tenant.
+inline bool image_tenant(int id) { return id == kTenantMedia || id == kTenantWork; }
+// The numbers tenant `id` leaves beyond one conversation and one largest image request's rows, for the image set's maxima K
+// (`k_groups`: the work areas + one largest lease): an image tenant leaves none of K; any other tenant leaves K less what the image
+// tenants hold or have in flight, never below 0 (once they hold more than K, the others are held back by those groups already:
+// Tenants::room subtracts them).
+inline size_t image_keep_numbers(int id, const Tenants& t, int k_groups) {
+#ifdef PICO_OLD_RULES
+  (void)id, (void)t, (void)k_groups;
+  return 0;  // the old rule: one keep (the rows) for every tenant, the image set's room not kept from the others
+#else
+  if (image_tenant(id) || k_groups <= 0) return 0;
+  const int held = t.groups_of(kTenantMedia) + t.pending_of(kTenantMedia) + t.groups_of(kTenantWork) + t.pending_of(kTenantWork);
+  return held >= k_groups ? 0 : (size_t)(k_groups - held) * kGroupNums;
+#endif
+}
 
 // ---- the one queue of store changes ----
 

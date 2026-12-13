@@ -24,7 +24,7 @@ at 1,024. Checks, for each case:
     and the two replies are equal bit for bit.
 
 Engine settings: the served ones (served.h: CED on, not --exact; DSGB10_REUSE_EXACT=1, so the one-position remainder of an odd n takes
-the prefill path and its reply is the cold one's), production or engine-test.sh; tokens file of at least 3,000 ids.
+the prefill path and its reply is the cold one's), as served or through engine-test.sh; tokens file of at least 3,000 ids.
   python3 engine/server/tests/resend_test.py --socket S --tokens T.npy [--lengths 624,625,1758,1770,1771,2048,2049]
     [--turns 1770:1770:60:300,1770:1770:60:32,1770:1770:2:300,1771:1770:60:300]
 (--turns: first prompt : ids the second turn keeps of it : the second turn's new ids : the first reply's length; a reply of 32 leaves
@@ -108,7 +108,7 @@ def turn2(e, T, i, n1, keep, new, reply):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--lengths', default='624,625,1758,1770,1771,2048,2049')
     ap.add_argument('--turns', default='1770:1770:60:300,1770:1770:60:32,1770:1770:2:300,1771:1770:60:300')
     a = ap.parse_args()

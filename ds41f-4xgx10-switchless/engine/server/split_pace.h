@@ -181,21 +181,30 @@ constexpr double kRideMs = 250;   // --kv-split-ride-ms: the most often a ride i
 constexpr int kRidePieces = 4;    // --kv-split-ride-pieces: pieces a ride queues
 constexpr int kRideRaised = 64;   // pieces a ride queues under the low mark
 
-// Whether rank 0 flips the split bit now. `ready`: the blocks that can be given back without a write (Model::slot_spare plus the clean pieces
-// of conversations on no line), read against the marks; `pending`: a conversation has pieces to image, or a command's images are not settled.
-// tiered (and off, which images by the same gate: it has the same disk tier and only marks nothing) ride only while `ready` is under the high mark,
-// so on a pool that is not short a run's steps are as they were; max rides whenever work is pending. A pause being asked or a flip no step has read
-// yet: not due. PICO_OLD_RULES: never.
+// Whether a decoding run carries work for the store between two of its steps: never. Before, the imager rode the runs (a host exchange of
+// the four ranks and the store's bookkeeping between two steps, the image kernels beside the next ones), in the served mode while `ready` was
+// under the high mark or a request waited: on the first real load a run's longest ride took 1.2 ms at the median and 90 ms at the 90th
+// percentile, and still left every stored conversation without its copy. Nothing is done during decode now: a conversation is written when its
+// request ends, inside the command that end already sends (rest_leftover below; Server::finish), and by the idle engine as before.
+// PICO_RIDES builds the gate of before (the red run of tests/split_pace_test.cpp).
 inline bool ride_due(Mode mode, int64_t ready, const Marks& m, bool pending, double now, double last, bool pausing, bool flip_waiting,
                      double ride_ms = kRideMs, bool waiter = false) {
-#ifdef PICO_OLD_RULES
+#ifdef PICO_RIDES
+  if (!pending || pausing || flip_waiting || now - last < ride_ms / 1e3) return false;
+  return waiter || mode == kMax || ready < m.high;
+#else
   (void)mode, (void)ready, (void)m, (void)pending, (void)now, (void)last, (void)pausing, (void)flip_waiting, (void)ride_ms, (void)waiter;
   return false;
-#else
-  if (!pending || pausing || flip_waiting || now - last < ride_ms / 1e3) return false;
-  return waiter || mode == kMax || ready < m.high;  // a request waiting for clean blocks is the reason to ride, in every mode
 #endif
 }
+
+// ---- the copy at a request's end ---------------------------------------------------------------------------------------------
+// kRestUnits: the most units (a cache piece's quarter or a window bookmark's slice is one, an end bookmark's two) the command of a request's end
+// images for the conversation that just came to rest; every rank waits for its own image stream before the command ends. What the conversation
+// did not need of it goes, in a second command of the same pause, to the least recently used other conversation at rest that still has units
+// without a copy (a long conversation's remainder is written over the following ends, and by the idle engine).
+constexpr int kRestUnits = 32;
+inline int rest_leftover(int budget, int done) { return done >= budget ? 0 : budget - (done > 0 ? done : 0); }
 
 // The pieces a ride queues: `pieces` normally, kRideRaised under the low mark (the pool is short: the imager must outrun the takers)
 inline int ride_pieces(int64_t ready, const Marks& m, int pieces = kRidePieces, bool waiter = false) {
@@ -276,7 +285,7 @@ inline double run_window(bool pf_waits, bool reading, double owed_ms, double bur
 // Whether a decode run's window is over (serve.cpp burst_over). `window_ms` is the window il_pass gave the run (0: none: the loop's own run of
 // rot_, or a burst's step, both chosen while pfq_ was empty). A run with no window while a long prompt is queued and busy (`pf_busy`: being
 // read, or able to begin) is over at once: nothing else bounds it (pause_for_others returns this before any other term, an arrival's too), so a
-// resume that run()'s own pass queued (resumes in pieces) would wait for the run's own end (night 12-09 A6: 188 s, the decoder's reservation).
+// resume that run()'s own pass queued (resumes in pieces) would wait for the run's own end (measured: 188 s, the decoder's reservation).
 // PICO_WINDOW_V1 (its RED): such a run is never over.
 inline bool window_over(double window_ms, double elapsed_ms, bool pf, bool pf_busy) {
   if (!pf) return false;

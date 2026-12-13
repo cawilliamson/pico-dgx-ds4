@@ -48,16 +48,148 @@ enum Api {
 
 type ChunkOf<T> = <<<T as ProtocolRequest>::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk;
 
-pub(super) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    serve::<MessagesRequest>(app, headers, body, Api::Messages).await
+pub(super) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    read_then_serve::<MessagesRequest>(app, headers, body, Api::Messages).await
 }
 
-pub(super) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    serve::<ResponsesRequest>(app, headers, body, Api::Responses).await
+pub(super) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    read_then_serve::<ResponsesRequest>(app, headers, body, Api::Responses).await
 }
 
-pub(super) async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    serve::<ChatCompletionRequest>(app, headers, body, Api::Chat).await
+pub(super) async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    read_then_serve::<ChatCompletionRequest>(app, headers, body, Api::Chat).await
+}
+
+/// A body that stopped arriving (--body-idle-s with no byte): the request ends 408.
+const BODY_STALLED: &str = "the request body stopped arriving";
+/// A body that came under --body-min-kib-s over a --body-idle-s: the request ends 408.
+const BODY_SLOW: &str = "the request body came too slowly";
+
+/// Whether image requests run under a memory lease here: the engine speaks protocol 9 and the engine encodes (the pulled path).
+fn lend_on(app: &App) -> bool {
+    app.engine.speaks_lease() && app.cfg.vision == crate::vision::VisionKind::Engine && app.cfg.image_addr().is_some()
+}
+
+/// The body read (within --max-body-mb), with its lease when it has image parts: a body over T_read (the engine's
+/// window x 6 B: more than its window as text) is staged before it is read, its upload waiting in the client's socket until the
+/// grant; any other is read first and staged only when its byte scan finds image parts, before it is parsed. A text request never
+/// takes a lease.
+async fn read_then_serve<T>(app: Arc<App>, headers: HeaderMap, body: axum::body::Body, api: Api) -> Response
+where
+    T: ProtocolRequest + DeserializeOwned + 'static,
+    ChunkOf<T>: Serialize + Send,
+{
+    if check_auth(&app, &headers).is_err() {
+        return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
+    }
+    // a lease past the engine's largest is the request's own error (400); one the engine could not lend now, or never answered, 503
+    let refused = |e: String| {
+        if crate::vision::is_too_large(&e) {
+            api_error(api, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", e)
+        } else if crate::vision::is_request_error(&e) {
+            api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e)
+        } else {
+            api_error(api, StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
+        }
+    };
+    let mut lease: Option<Arc<crate::lease::Lease>> = None;
+    let t_read = app.engine.info().map_or(u64::MAX, |i| i.max_context as u64 * crate::lease::BODY_BYTES_A_TOKEN);
+    // with leases, the body is read piece by piece, its lease following the bytes that came: once they pass T_read (the engine's
+    // window x 6 B: more than its window as text) the lease covers them up to the next BODY_STEP before more is kept, so a body
+    // declared large that does not come holds nothing, and one that stops coming for --body-idle-s ends (408) with its lease
+    // a declared length over the limit is refused before a byte of it is read or leased
+    if headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > app.cfg.max_body_bytes as u64) {
+        return api_error(api, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", format!("the request body is over {} bytes", app.cfg.max_body_bytes));
+    }
+    let read = if lend_on(&app) {
+        let (max, idle, min_rate) = (app.cfg.max_body_bytes, app.cfg.body_idle, app.cfg.body_min_rate);
+        let (mut stream, mut buf, mut covered) = (body.into_data_stream(), Vec::new(), 0u64);
+        // when the current measure began, and the bytes then: every body must send at least `min_rate` a second over each `idle`
+        // (one rule for every body: a drip under the idle bound holds neither a lease nor up to T_read of the front-end's memory).
+        // The front-end's own waits for a grant are not the client's: the measure starts again after every ask
+        let mut window = (std::time::Instant::now(), 0u64);
+        let mut out = Ok(());
+        loop {
+            let piece = match tokio::time::timeout(idle, stream.next()).await {
+                Err(_) => {
+                    out = Err(format!("{BODY_STALLED} for {} s", idle.as_secs()));
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    out = Err(e.to_string());
+                    break;
+                }
+                Ok(Some(Ok(p))) => p,
+            };
+            let have = (buf.len() + piece.len()) as u64;
+            if have > max as u64 {
+                out = Err(format!("length limit exceeded: the request body is over {max} bytes"));
+                break;
+            }
+            let (t0, at) = window;
+            let took = t0.elapsed();
+            if min_rate > 0 && took >= idle {
+                if ((have - at) as f64) < min_rate as f64 * took.as_secs_f64() {
+                    out = Err(format!("{BODY_SLOW}: {} bytes in {:.0} s, under {} KiB/s", have - at, took.as_secs_f64(), min_rate >> 10));
+                    break;
+                }
+                window = (std::time::Instant::now(), have);
+            }
+            if have > t_read && have > covered {
+                let want = have.div_ceil(crate::lease::BODY_STEP).saturating_mul(crate::lease::BODY_STEP).min(max as u64);
+                let asked = if let Some(l) = lease.clone() {
+                    l.ask(Some(crate::lease::BODY_COPIES * want), None, None).await
+                } else {
+                    match crate::lease::Lease::open(&app.engine, crate::lease::BODY_COPIES * want).await {
+                        Ok(l) => {
+                            lease = Some(l);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(e) = asked {
+                    return refused(e);
+                }
+                covered = want;
+                window = (std::time::Instant::now(), have); // the ask's wait was the front-end's, not the client's
+            }
+            buf.extend_from_slice(&piece);
+        }
+        out.map(|()| Bytes::from(buf))
+    } else {
+        axum::body::to_bytes(body, app.cfg.max_body_bytes).await.map_err(|e| {
+            let too_large = std::error::Error::source(&e).is_some_and(|s| s.to_string().contains("length limit")) || e.to_string().contains("length limit");
+            if too_large { "length limit exceeded".to_string() } else { e.to_string() }
+        })
+    };
+    let body = match read {
+        Ok(b) => b,
+        Err(e) => {
+            // over the limit, or the client gone mid-upload: the lease (if any) is closed as it drops
+            let too_large = e.contains("length limit");
+            return if too_large {
+                api_error(api, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", format!("the request body is over {} bytes", app.cfg.max_body_bytes))
+            } else if e.starts_with(BODY_STALLED) || e.starts_with(BODY_SLOW) {
+                // DeepSeek's 408 Request Timeout: the upload was too slow
+                api_error(api, StatusCode::REQUEST_TIMEOUT, "invalid_request_error", e)
+            } else {
+                api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", format!("the request body could not be read: {e}"))
+            };
+        }
+    };
+    if lease.is_none() && lend_on(&app) {
+        let big = body.len() > BIG_BODY;
+        let scan = body.clone();
+        if off_runtime(big, move || crate::lease::has_image_parts(&scan)).await {
+            match crate::lease::Lease::open(&app.engine, crate::lease::BODY_COPIES * body.len() as u64).await {
+                Ok(l) => lease = Some(l),
+                Err(e) => return refused(e),
+            }
+        }
+    }
+    serve::<T>(app, headers, body, api, lease).await
 }
 
 /// Anthropic's token count: the prompt the request would render, tokenised (an image counts as its one placeholder: its
@@ -71,10 +203,20 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
-    let (prompt, _) = match render(&cr, &app.tok) {
+    let (prompt, images) = match render(&cr, &app.tok) {
         Ok(r) => r,
         Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
+    // the same image limits as /v1/messages: their number on the way they would go, DeepSeek's limits on the inline ones
+    if !images.is_empty() && app.cfg.image_addr().is_some() {
+        let shown = match crate::server::too_many_images(&app, images.len()) {
+            Some(e) => Err(e),
+            None => off_runtime(body.len() > BIG_BODY, move || crate::vision::check_inline(&images)).await,
+        };
+        if let Err(e) = shown {
+            return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e);
+        }
+    }
     let app2 = app.clone();
     match tokio::task::spawn_blocking(move || app2.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app2.cfg.tokenize_threads).len()).await {
         Ok(n) => (StatusCode::OK, [("content-type", "application/json")], json!({"input_tokens": n}).to_string()).into_response(),
@@ -430,6 +572,38 @@ fn mentions_json(msgs: Option<&Value>) -> bool {
     msgs.and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| text(&m["content"]).to_ascii_lowercase().contains("json")))
 }
 
+/// The image payloads still held in the request's conversation (its sources' data URLs and bytes).
+#[cfg(test)]
+pub(crate) fn image_payload_bytes(cr: &ConversationRequest) -> usize {
+    use deepseek_recipe_core::messages::InputMessage;
+    let one = |s: &ImageSource| match s {
+        ImageSource::DataUrl { data_url, .. } => data_url.len(),
+        ImageSource::Url { url, .. } => url.len(),
+        ImageSource::Bytes { data, .. } => data.len(),
+    };
+    cr.conversation
+        .messages
+        .iter()
+        .map(|m| match m {
+            InputMessage::System { image_sources, .. } | InputMessage::User { image_sources, .. } | InputMessage::Tool { image_sources, .. } => image_sources.iter().map(one).sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The request's conversation without its images' payloads, once `render` has taken them: the conversation is kept
+/// for the request's life (its parsing options and thinking mode), and its image sources were a second copy of every inline image
+/// beside the records the workers read, uncounted. Nothing renders the conversation again (recipe's reply side reads only its
+/// thinking mode).
+pub(crate) fn forget_image_payloads(cr: &mut ConversationRequest) {
+    use deepseek_recipe_core::messages::InputMessage;
+    for m in &mut cr.conversation.messages {
+        if let InputMessage::System { image_sources, .. } | InputMessage::User { image_sources, .. } | InputMessage::Tool { image_sources, .. } = m {
+            *image_sources = Vec::new();
+        }
+    }
+}
+
 /// The prompt as recipe renders it, with its special ranges, and the media worker's image records in prompt order. A range whose
 /// spelling is no added token of `tok` is refused here (500): past this, encoding the prompt cannot fail.
 fn render(cr: &ConversationRequest, tok: &crate::tokenizer::Tokenizer) -> Result<(Rendered, Vec<Value>), ApiError> {
@@ -437,12 +611,21 @@ fn render(cr: &ConversationRequest, tok: &crate::tokenizer::Tokenizer) -> Result
     let rendered = DeepseekV41Encoding::new().render_conversation(&cr.conversation);
     let prompt = Rendered { text: rendered.prompt, ranges: rendered.special_ranges };
     tok.check_ranges(&prompt.text, &prompt.ranges).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?;
+    // `detail: low` goes with its image (DeepSeek: downscaled to 512 x 512 before inference; the worker does it, and puts the detail in
+    // the image's hash); high, original and auto are the original, and their records stay as they were
+    let record = |url: &str, low: bool| {
+        let mut r = json!({"type": "image", "url": url});
+        if low {
+            r["detail"] = json!("low");
+        }
+        r
+    };
     let images = rendered
         .image_sources
         .iter()
         .map(|s| match s {
-            ImageSource::DataUrl { data_url, .. } => Ok(json!({"type": "image", "url": data_url})),
-            ImageSource::Url { url, .. } => Ok(json!({"type": "image", "url": url})),
+            ImageSource::DataUrl { data_url, .. } => Ok(record(data_url, s.detail().is_low())),
+            ImageSource::Url { url, .. } => Ok(record(url, s.detail().is_low())),
             ImageSource::Bytes { path, .. } => Err(bad(format!("{path}: an image given as bytes is not taken here; send a data URL or an http(s) URL"))),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -469,23 +652,47 @@ pub(super) async fn key_first(State(app): State<Arc<App>>, req: axum::extract::R
     next.run(req).await
 }
 
-async fn serve<T>(app: Arc<App>, headers: HeaderMap, body: Bytes, api: Api) -> Response
+/// A body over this is worked on off the async runtime (`off_runtime`).
+const BIG_BODY: usize = 1 << 20;
+
+/// `f` on the blocking pool when `big` (CPU work of tens of ms or more that would hold a runtime thread other requests' streams need),
+/// else here.
+async fn off_runtime<R: Send + 'static>(big: bool, f: impl FnOnce() -> R + Send + 'static) -> R {
+    if big {
+        tokio::task::spawn_blocking(f).await.expect("a request body's work panicked")
+    } else {
+        f()
+    }
+}
+
+async fn serve<T>(app: Arc<App>, headers: HeaderMap, body: Bytes, api: Api, lease: Option<Arc<crate::lease::Lease>>) -> Response
 where
-    T: ProtocolRequest + DeserializeOwned,
+    T: ProtocolRequest + DeserializeOwned + 'static,
     ChunkOf<T>: Serialize + Send,
 {
     if check_auth(&app, &headers).is_err() {
         return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
     }
+    // A big body's work (its JSON, the pass, recipe's conversion and rendering, the inline images' checks: tens to hundreds of ms on
+    // tens of MB) runs on the blocking pool, never on a runtime thread another user's stream needs.
+    let big = body.len() > BIG_BODY;
     // the chat route: videos to frames, then the translation onto recipe's request
     let (body, extras, received) = if api == Api::Chat {
-        let mut req: Value = match serde_json::from_slice(&body) {
+        let parsed = {
+            let body = body.clone();
+            off_runtime(big, move || serde_json::from_slice::<Value>(&body)).await
+        };
+        let mut req: Value = match parsed {
             Ok(v) => v,
             Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
         };
         drop(body);
-        if let Err(e) = crate::video::expand(&mut req, app.cfg.image_addr()).await {
-            return if e.starts_with("cannot read") {
+        // a clip's frames are images: the request's images and frames together are at most its path's own limit (image_limit); its
+        // clips go to the media workers like any image call
+        if let Err(e) = crate::video::expand(&mut req, app.cfg.image_addr(), crate::server::image_limit(&app), Some(&app.workers), lease.as_ref()).await {
+            return if crate::vision::is_too_large(&e) {
+                api_error(api, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", e)
+            } else if e.starts_with("cannot read") || crate::vision::is_request_error(&e) {
                 api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e)
             } else {
                 api_error(api, StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
@@ -493,26 +700,43 @@ where
         }
         // the dump keeps the body as the client sent it (videos as their frames), not the pass's translation
         let received = if app.cfg.dump_dir.is_some() { Some(req.clone()) } else { None };
-        let x = match chat_prepass(&mut req, app.cfg.max_tokens_cap, app.cfg.default_thinking) {
-            Ok(x) => x,
+        let (cap, thinking) = (app.cfg.max_tokens_cap, app.cfg.default_thinking);
+        let passed = off_runtime(big, move || chat_prepass(&mut req, cap, thinking).map(|x| (Bytes::from(serde_json::to_vec(&req).unwrap_or_default()), x))).await;
+        match passed {
+            Ok((b, x)) => (b, x, received),
             Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e),
-        };
-        (Bytes::from(serde_json::to_vec(&req).unwrap_or_default()), x, received)
+        }
     } else {
         (body, ChatExtras::default(), None)
     };
-    let (mut cr, mut asked) = match convert::<T>(&app.cfg, &body, &app.repair, api) {
-        Ok(c) => c,
-        Err(r) => return api_error(api, r.0, &r.1, r.2),
+    let worked = {
+        let app = app.clone();
+        off_runtime(big, move || -> Result<(ConversationRequest, Asked, Rendered, Vec<Value>), ApiError> {
+            let (mut cr, asked) = convert::<T>(&app.cfg, &body, &app.repair, api)?;
+            drop(body);
+            let (prompt, images) = render(&cr, &app.tok)?;
+            forget_image_payloads(&mut cr); // the records are the one copy of the images kept for the request's life
+            // what the request itself shows of its images is checked before its stream opens, so a refusal is the protocol's 400 and
+            // not an error event in a 200: their number on the way it will go (image_limit), and DeepSeek's limits on its inline
+            // images (32 MiB an image, 64 MiB a request, the sides from each header). URL images are checked by their PLAN.
+            if !images.is_empty() && app.cfg.image_addr().is_some() {
+                let shown = match crate::server::too_many_images(&app, images.len()) {
+                    Some(e) => Err(e),
+                    None => crate::vision::check_inline(&images),
+                };
+                shown.map_err(|e| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), e))?;
+            }
+            Ok((cr, asked, prompt, images))
+        })
+        .await
+    };
+    let (mut cr, mut asked, mut prompt, images) = match worked {
+        Ok(w) => w,
+        Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
     if let Some(r) = received {
         asked.dump = r;
     }
-    drop(body);
-    let (mut prompt, images) = match render(&cr, &app.tok) {
-        Ok(r) => r,
-        Err(e) => return api_error(api, e.0, &e.1, e.2),
-    };
     if extras.close_reasoning {
         if !matches!(cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation | ThinkingInitialStage::ReasoningStart)) {
             return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", "close_reasoning closes a continued reasoning: thinking on, the last message an assistant prefix with reasoning_content and no content");
@@ -525,6 +749,7 @@ where
         return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", "image, audio and video input are not supported");
     }
     let io = &cr.inference_options;
+    let has_images = !images.is_empty();
     let mut p = Prepared {
         prompt,
         mode: if cr.parsing_options.thinking_initial_stage.is_some() { ThinkingMode::Thinking } else { ThinkingMode::Chat },
@@ -542,8 +767,10 @@ where
         stops: cr.parsing_options.stop_sequences.clone(),
         stop_ids: extras.stop_ids,
         ignore_eos: extras.ignore_eos,
-        images,
-        rows_held: None,
+        images: Arc::new(images),
+        image_held: None,
+        // a request with nothing to read lets its lease go at once (a body whose scan matched text that names an image part)
+        lease: lease.filter(|_| has_images),
         model: asked.model.clone(),
         key_label: asked.key_label.clone(),
         ablit: asked.ablit,
@@ -551,15 +778,8 @@ where
         // where recipe's parser starts: a continued answer (DeepSeek's prefix with content) is the answer from its first id
         reasoning_first: cr.parsing_options.thinking_initial_stage.is_some_and(|s| s.starts_in_reasoning()),
     };
-    // too much image work in flight (or the front-end over its memory): 429 in the route's own error shape, Anthropic's
-    // rate_limit_error on /v1/messages (docs.claude.com/en/api/errors: "429 - rate_limit_error", the shape {"type": "error",
-    // "error": {"type", "message"}}), OpenAI's on the others (developers.openai.com/api/docs/guides/error-codes: type
-    // rate_limit_error), with Retry-After, which both SDKs follow
-    if let Err(msg) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
-        let mut resp = api_error(api, StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
-        resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
-        return resp;
-    }
+    // the request's share of the image memory (it waits for room in the images' own budget at its start; never refused)
+    hold_images(&app.image_mem, &mut p);
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
         return stream::<T>(app, api, p, cr, asked.dump, Begin::Wait);
     }
@@ -596,6 +816,7 @@ where
         Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
     dump(&app, &asked.dump, &p, &gen);
+    records_to_source(&mut p);
     gen.hold_done_end(); // the engine's end is recorded once recipe has read the reply (finish_end below)
     let mut chunks = vec![ready(&gen)];
     let mut out = Vec::new();
@@ -913,7 +1134,15 @@ enum Begin {
     Started(Gen),
 }
 
-fn stream<T>(app: Arc<App>, api: Api, p: Prepared, cr: ConversationRequest, dump_req: Value, begin: Begin) -> Response
+/// Protocol 9: once an image request under a lease has gone, its records are held by its pixel source alone, so they go with it when
+/// the prompt read ends, not at the request's end.
+fn records_to_source(p: &mut Prepared) {
+    if p.lease.is_some() {
+        p.images = Arc::new(Vec::new());
+    }
+}
+
+fn stream<T>(app: Arc<App>, api: Api, mut p: Prepared, cr: ConversationRequest, dump_req: Value, begin: Begin) -> Response
 where
     T: ProtocolRequest,
     ChunkOf<T>: Serialize + Send,
@@ -941,11 +1170,19 @@ where
                 }
             }
         };
+        // an image request's start (its images' PLAN, a whole request's wait for room) ends when its client leaves: the work and the
+        // wait are dropped with it
         let mut gen = match pass {
             Err(gen) => gen,
-            Ok(pass) => match start(&app, &p, pass).await {
-                Ok(g) => g,
-                Err(e) => return error_event(&tx, api, 0, e.0, &e.1, e.2).await,
+            Ok(pass) => tokio::select! {
+                r = start(&app, &p, pass) => match r {
+                    Ok(g) => {
+                        records_to_source(&mut p);
+                        g
+                    }
+                    Err(e) => return error_event(&tx, api, 0, e.0, &e.1, e.2).await,
+                },
+                _ = tx.closed() => return,
             },
         };
         dump(&app, &dump_req, &p, &gen);

@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "dspark/dspark.h"
 #include "server/cmd.h"
+#include "server/memlimit_client.h"
 #include "server/ride_wire.h"
 #include "server/turns.h"
 
@@ -52,6 +53,17 @@ Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
         std::fprintf(stderr, "watchdog: step running for %d s, aborting\n%s\n", timeout_s, ring.describe().c_str());
         std::fflush(stderr);
         _exit(3);
+      }
+      const double u = unit_started ? unit_started->load() : 0;
+      if (u > 0 && now_s() - u > kUnitDeadlineS) {  // an image encoder unit past its deadline: the stacks, the vision ring, then abort
+        std::fprintf(stderr, "watchdog: an image encoder unit running beside decode for %d s, aborting; the main thread's and the worker's "
+                     "stacks follow\n", kUnitDeadlineS);
+        std::fflush(stderr);
+        for (const pthread_t th : unit_threads) pthread_kill(th, SIGUSR2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (unit_ring) std::fprintf(stderr, "%s\n", unit_ring->describe().c_str());
+        std::fflush(stderr);
+        std::abort();
       }
     }
   });
@@ -206,6 +218,7 @@ void apply_state(model::Model& m, const StateOp& o) {
       if (!m.image_take(o.h, (size_t)(uint32_t)o.a, o.b)) die("state: no room for the image rows of flight %d (%d rows), or the flight holds them already", o.h, o.a);
       break;
     case kStImgFree: m.image_free(o.h); break;
+    case kStImgTrim: m.image_trim(o.h, (size_t)(uint32_t)o.a); break;
     case kStSplit: m.state_split(o.h, o.a); break;
     case kStJoin: m.state_join(o.h, o.a, o.b); break;
     case kStLast: break;  // apply_ops passed its session as the evict-last list
@@ -215,6 +228,8 @@ void apply_state(model::Model& m, const StateOp& o) {
       model::lossy_set(o.a != 0);
       std::printf("rank %d: the expert re-route %s (lossy; applied between steps)\n", m.rank(), o.a ? "on" : "off");
       break;
+    case kStImage: m.state_image(o.h, o.a); break;
+    case kStClean: m.state_clean(o.a); break;
     case kStRide: die("state: a ride is a command of its own");
     default: die("state: unknown operation %d", o.op);
   }
@@ -263,8 +278,8 @@ void apply_ops(model::Model& m, const Cmd& c) {
       last.push_back(c.ops[i].h);
       continue;
     }
-    if (c.ops[i].op == kStUnreserve || c.ops[i].op == kStReserve || c.ops[i].op == kStImgTake || c.ops[i].op == kStImgFree ||
-        c.ops[i].op == kStMemWatch || c.ops[i].op == kStSplit)
+    if (c.ops[i].op == kStUnreserve || c.ops[i].op == kStReserve || c.ops[i].op == kStImgTake || c.ops[i].op == kStImgFree || c.ops[i].op == kStImgTrim ||
+        c.ops[i].op == kStMemWatch || c.ops[i].op == kStSplit || c.ops[i].op == kStClean)
       continue;  // names a slot or a flight, or nothing: no session
     pin.push_back(c.ops[i].h);
     if (c.ops[i].op == kStCopySnaps) pin.push_back(c.ops[i].a);
@@ -385,7 +400,31 @@ int run_window(model::Model& m, const Cmd& c) {
 }
 
 int run_vit(model::Model& m, const Cmd& c, const uint8_t* pixels) {
+  if (c.vit_beside) {  // queued beside decode: its state comes later (vision_span_state)
+    m.vision_run_beside(c.vit_key, c.vit_span, c.vit_row0, c.vit_nh, c.vit_nw, pixels);
+    return model::Model::kVitOk;
+  }
   return m.vision_run(c.vit_key, c.vit_span, c.vit_row0, c.vit_nh, c.vit_nw, c.vit_b0, c.vit_b1, pixels);
+}
+
+memlimit::Limiter* g_limiter = nullptr;
+
+void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, uint64_t out[4]) {
+  uint64_t mine = ~0ull;
+  if (g_limiter) {
+    g_limiter->want((uint64_t)std::max<int32_t>(c.pos0, 0) << 20, fe);
+    mine = g_limiter->applied_tenant();
+  }
+  ring.allgather_host(&mine, out, sizeof mine, comm::kCallOther);
+}
+
+int run_vit_unit(model::Model& m, const Cmd& c, const model::Model::VitUnitImage* im, const uint8_t* const* pixels, int* bad) {
+  if (c.vit_beside) {  // queued beside decode: its images' state comes later (vision_span_state)
+    if (bad) *bad = -1;
+    m.vision_run_beside_unit(c.vit_key, im, c.n, pixels);
+    return model::Model::kVitOk;
+  }
+  return m.vision_unit(c.vit_key, im, c.n, pixels, bad);
 }
 
 int run_lend(model::Model& m, const Cmd& c) {
@@ -521,17 +560,9 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
   int launched = 1, prev_rows = 1;
   if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kR), ++launched;
-  // The watch riding the run: the step whose output shows the bit's other value runs the reading on every rank, between two steps.
-  uint32_t watch_seen = 0, split_seen = 0;
-  auto ride = [&](uint32_t ctl) {
-    // a ride is watched as a step is (only when the bit flipped: no cost on a step without one): a rank that stops inside it ends with the watchdog's line
-    if (memwatch::flipped(watch_seen, ctl)) wd.started = now_s(), mem_watch_run(m.rank()), wd.started = 0;
-    if (memwatch::split_flipped(split_seen, ctl)) wd.started = now_s(), split_ride_run(m, g_ride.req), wd.started = 0;
-  };
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
-    const uint32_t wctl = o.ctl;
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
     if (i + 1 < launched) m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
@@ -640,7 +671,6 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 #endif
       e.fed = kv_end - c.pos0;
       e.last = toks[e.fed - 1];
-      ride(wctl);
       return e;
     }
     if (i + 1 == launched) {  // not queued ahead: the rows are known now
@@ -651,7 +681,6 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
       verify(o.next_pos0 + o.next_rows + kR), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
-    ride(wctl);
     if (step) step();
   }
 }
@@ -679,17 +708,9 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
   int launched = 1;
   if (c.ahead && may_run(1)) launch(c.pos0 + 1, &from_device), ++launched;
   int32_t fed = c.tokens[0];
-  // The watch riding the run: the step whose output shows the bit's other value runs the reading on every rank, between two steps.
-  uint32_t watch_seen = 0, split_seen = 0;
-  auto ride = [&](uint32_t ctl) {
-    // a ride is watched as a step is (only when the bit flipped: no cost on a step without one): a rank that stops inside it ends with the watchdog's line
-    if (memwatch::flipped(watch_seen, ctl)) wd.started = now_s(), mem_watch_run(m.rank()), wd.started = 0;
-    if (memwatch::split_flipped(split_seen, ctl)) wd.started = now_s(), split_ride_run(m, g_ride.req), wd.started = 0;
-  };
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
-    const uint32_t wctl = o.ctl;
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
     const int32_t t = o.row[0].token;
@@ -718,13 +739,11 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
         e.fed = i + 1, e.last = fed;
       }
       e.written = c.pos0 + e.fed;
-      ride(wctl);
       return e;
     }
     fed = t;
     if (c.ahead && may_run(i + 2)) launch(c.pos0 + i + 2, &from_device), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
-    ride(wctl);
     if (step) step();
   }
 }
@@ -790,19 +809,11 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
   };
   launch();
   launch();  // queued behind the first, its tokens from the device
-  // The watch riding the run: the step whose output shows the bit's other value runs the reading on every rank, between two steps.
-  uint32_t watch_seen = 0, split_seen = 0;
-  auto ride = [&](uint32_t ctl) {
-    // a ride is watched as a step is (only when the bit flipped: no cost on a step without one): a rank that stops inside it ends with the watchdog's line
-    if (memwatch::flipped(watch_seen, ctl)) wd.started = now_s(), mem_watch_run(m.rank()), wd.started = 0;
-    if (memwatch::split_flipped(split_seen, ctl)) wd.started = now_s(), split_ride_run(m, g_ride.req), wd.started = 0;
-  };
   while (!q.empty()) {
     const Step s = q.front();
     q.pop_front();
     wd.started = now_s();
     const model::SampleOut& o = m.wait(s.id);
-    const uint32_t wctl = o.ctl;
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
     std::vector<int> row_of(n, -1);  // entry -> its row in this step
@@ -842,7 +853,6 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     }
     launch();
     if (g_log_detail) g_t_launch.push_back(now_s());
-    ride(wctl);
     if (step) step();
   }
   m.use_slot(slot0);
@@ -1086,19 +1096,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   }
   uint64_t prev_id = 0;
   int prev_R = 0;
-  // The watch riding the run: the step whose output shows the bit's other value runs the reading on every rank, between two steps.
-  uint32_t watch_seen = 0, split_seen = 0;
-  auto ride = [&](uint32_t ctl) {
-    // a ride is watched as a step is (only when the bit flipped: no cost on a step without one): a rank that stops inside it ends with the watchdog's line
-    if (memwatch::flipped(watch_seen, ctl)) wd.started = now_s(), mem_watch_run(m.rank()), wd.started = 0;
-    if (memwatch::split_flipped(split_seen, ctl)) wd.started = now_s(), split_ride_run(m, g_ride.req), wd.started = 0;
-  };
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
     wd.started = now_s();
     const model::SampleOut& o = m.wait(s.id);
-    const uint32_t wctl = o.ctl;
     wd.started = 0;
     if (g_log_detail) g_t_wait.push_back(now_s());
     for (int k = 0; k < n; ++k) {  // each entry's next rows, the device's choice
@@ -1197,7 +1199,6 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     if (c.ahead && q.size() == 1 && fits() && may_launch()) launch(false, true);
     if (g_log_detail) g_t_launch.push_back(now_s());
-    ride(wctl);
     if (step) step();
   }
   // The loop's end: no step is queued and none launches more. Every entry still live is settled (turns::settle_at_end): one that stopped and
@@ -1225,7 +1226,10 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   pmirror::Book mirrors;  // this rank's records of the slots' copy mirrors, from the commands (pmirror.h)
   for (;;) {
     const Cmd c = bcast(ring, Cmd{});
-    if (c.op == kCmdStop) break;
+    if (c.op == kCmdStop) {
+      m.vision_drain(0);  // rank 0 drained its own before the stop: this rank's worker ends the same images
+      break;
+    }
     mirror_note(mirrors, c);
     NVTX_RANGE("cmd %d pos0 %d rows %d n %d", c.op, c.pos0, c.rows, c.n);
     if ((c.flags & model::kFlagProfile) && !prof) {
@@ -1282,6 +1286,19 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdVit) {
       wd.started = now_s();
       (void)run_vit(m, c, nullptr);
+      wd.started = 0;
+    } else if (c.op == kCmdLimits) {
+      uint64_t all[4];
+      run_limits(ring, c, memlimit::Fe{}, all);
+    } else if (c.op == kCmdVitCopy) {
+      m.vision_copy(c.vit_key, c.vit_span);
+    } else if (c.op == kCmdVitUnit) {
+      if (c.n < 2 || c.n > model::Model::kVitUnitMax) die("cmd: an image unit of %d images", c.n);
+      std::vector<model::Model::VitUnitImage> u((size_t)c.n);
+      bcast_payload(ring, u.data(), u.size() * sizeof(u[0]), rank);
+      wd.started = now_s();
+      int bad = -1;
+      (void)run_vit_unit(m, c, u.data(), nullptr, &bad);
       wd.started = 0;
     } else if (c.op == kCmdWindow) {
       wd.started = now_s();  // capturing the graphs takes seconds of CPU

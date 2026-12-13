@@ -46,7 +46,7 @@ def load_media_worker(max_rows=100):
     enc.planned = []
     enc.padded = []
 
-    def plan(raw):
+    def plan(raw, *args, **kw):  # the worker's plan(raw, args, limit, low): the stand-in takes the bytes only
         enc.planned.append(raw)
         return raw, int(raw), (1, 1, 1, 1)
 
@@ -306,13 +306,15 @@ class HeldOnceTests(unittest.TestCase):
         self.assertEqual((len(recs), last["images"]), (6, 6))
         self.assertEqual(max(most), 0, "an image is let go before the next is padded")
 
-    def test_one_lock_is_taken_after_the_length_and_before_the_body(self):
+    def test_a_body_that_does_not_fit_the_intake_waits_unread(self):
+        # the PLAN lane's bodies are held up to --intake-mib together: here room for the first request's body only, so the second
+        # connection's body stays in its sender (only its length is read) until the first request ends
         enc = self.enc
         srv = self.serve()
         inside, release, reads = threading.Event(), threading.Event(), []
-        real_plan, real_recv = enc.plan, enc.recv_exact
+        real_plan, real_recv, real_intake = enc.plan, enc.recv_exact, enc._intake
 
-        def plan(raw):
+        def plan(raw, *a, **k):
             inside.set()
             self.assertTrue(release.wait(20))
             return real_plan(raw)
@@ -327,15 +329,17 @@ class HeldOnceTests(unittest.TestCase):
             s.sendall(struct.pack("<I", len(body)) + body)
             return len(body)
 
+        first_req = {"images": [image(30)]}
+        enc._intake = enc.Intake(len(json.dumps(first_req).encode()) + 1)
         enc.plan, enc.recv_exact = plan, recv_exact
         try:
             with socket.create_connection(srv.server_address, timeout=30) as first, \
                     socket.create_connection(srv.server_address, timeout=30) as second:
-                send(first, {"images": [image(30)]})
+                send(first, first_req)
                 self.assertTrue(inside.wait(20))
                 second_body = send(second, {"images": [image(11)] * 7})
                 time.sleep(0.5)
-                self.assertNotIn(second_body, reads, "a second connection's body is not read while the first request runs")
+                self.assertNotIn(second_body, reads, "a second connection's body is not read while the first holds the intake")
                 self.assertIn(4, reads)
                 release.set()
                 self.assertEqual(read_reply(enc, first)[-1][0], {"ok": True, "images": 1})
@@ -343,7 +347,7 @@ class HeldOnceTests(unittest.TestCase):
                 self.assertIn(second_body, reads)
         finally:
             release.set()
-            enc.plan, enc.recv_exact = real_plan, real_recv
+            enc.plan, enc.recv_exact, enc._intake = real_plan, real_recv, real_intake
 
 
 @unittest.skipUnless(MODULE == "media_worker", "the media worker's memory")
@@ -372,13 +376,15 @@ class RequestBoundAndAllocatorTests(unittest.TestCase):
             with socket.create_connection(srv.server_address, timeout=10) as s:
                 big = json.dumps({"images": [image(1)], "pad": "x" * 4000}).encode()
                 self.assertGreater(len(big), 4000)
-                held = enc._lock.acquire(timeout=5)  # the bound is checked without the lock
+                # the bound is checked before any lane: every decode slot held elsewhere, the refusal still comes
+                held = [enc._decode.acquire(("held", k), 5) for k in range(enc.a.decodes)]
                 try:
                     s.sendall(struct.pack("<I", len(big)) + big)
                     frames = read_reply(enc, s)
                 finally:
-                    if held:
-                        enc._lock.release()
+                    for k, h in enumerate(held):
+                        if h:
+                            enc._decode.release(("held", k))
                 hdr, data = frames[0]
                 self.assertEqual((hdr["ok"], hdr["code"], data), (False, "request_too_large", b""))
                 self.assertEqual(hdr["error"], "the request is %d bytes; the media worker takes at most 4000" % len(big))

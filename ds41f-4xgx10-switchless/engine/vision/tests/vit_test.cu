@@ -1,21 +1,37 @@
 // The image encoder on the GPU: every kernel and the tower, four ranks against the unsplit run, in bytes.
-//   vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW ...]
-// With no selection it runs the five parts kernels, tower, repeat, lockstep (a rank's phase machine, vit::RankRun,
-// stepped four at a time on this one GPU) and wrong. The weights are the checkpoint's under --model DIR, else a
+//   vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW ...]
+// With no selection it runs the eight parts kernels, tower, repeat, lockstep (a rank's phase machine, vit::RankRun,
+// stepped four at a time on this one GPU), pair, quarter, hooks and wrong. The weights are the checkpoint's under --model DIR, else a
 // reproducible random set. --blocks N runs the first N blocks only (default 4; 32 is the whole tower).
 // --wrong runs the split tower with one deliberate error: it must give other bytes than the unsplit run.
 // --lockstep: four RankRuns with the copy gather give run_split's bytes (spans, x after every block, the number of
 // gathers), also run as two calls with every buffer but x and the rotary table poisoned between them; a driver that skips
 // one gather and the swap-shard weights must give other bytes.
+// --pair: images through vit::run_overlapped (two in flight, each on its own stream, every gather on one comm stream):
+// each image's span rows equal the image alone's, bytes, small + large, large + small, one in flight, a sequence of five of
+// mixed sizes, a split image's second range beside the next image; the gathers in the turn order; and a control: rank 1's
+// runs exchanged between two images of one grid (what the ring does when one rank takes the turns the other way round)
+// must put the other image's span on rank 1.
+// --quarter: RankRun's quarter output (no aligner gather, each rank its 1280 columns of every span row) at 1,521 / 3,025 /
+// 5,625 / 8,649 / 9,189 patches: the four quarters side by side equal the whole span, bytes; write_span_rows_quarter after the
+// run writes the same; one gather fewer; ranks 1 and 2's quarters swapped must give other bytes (control).
+// --pair also checks the driver's and the span writers' guards (a named work area past image 0; rows past a span's end).
+// --hooks: the engine's way through run_overlapped (quarter output; pixels by on_image_enter with pixels_staged; rows by
+// on_image_done; g1_sum; slot_of), two in flight and one: the rows equal the whole spans, every rank's g1_sum the unsplit run's
+// merger 1 digest; controls: an image's pixels skipped, the rows written after the run, rank 2 missing a block of a "g" gather.
 // Run it with the engine stopped (it takes about 2 GiB of device memory and the whole GPU).
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "common/check.h"
 #include "vision/vit.h"
+#include "vision/vit_overlap.h"
 #include "vision/vit_rank.h"
 #include "vision/vit_ref.h"
 
@@ -396,6 +412,16 @@ void test_copies() {
     bf16* d3 = devb(y);
     expect(a == b, "digest: column blocks and contiguous rows give the same value");
     expect(digest(rows_view(d3, kDim), n, kDim, scratch, st) != a, "digest changes with one flipped bit");
+    uint64_t* out;
+    CUDA_CHECK(cudaMalloc(&out, 16));
+    digest_to(blocks_view(d2, n, 256), n, kDim, scratch, out, st);  // the column blocks
+    digest_to(rows_view(d3, kDim), n, kDim, scratch, out + 1, st);    // the flipped bit
+    uint64_t h[2];
+    CUDA_CHECK(cudaMemcpyAsync(h, out, 16, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    expect(h[0] == a, "digest_to: digest's value, left on the device (column blocks against contiguous rows)");
+    expect(h[1] != a, "digest_to changes with one flipped bit (control)");
+    cudaFree(out);
     cudaFree(d1), cudaFree(d2), cudaFree(d3), cudaFree(scratch);
   }
 }
@@ -576,10 +602,629 @@ void test_wrong(Setup& S, const std::vector<Wrong>& which, int nh, int nw) {
   }
 }
 
+// ------------------------------------------------------------------------------------------------- quarter
+
+// The four quarter spans side by side, in the order `order` names (rank order: {0, 1, 2, 3}): [rows][5120].
+std::vector<u16> join_quarters(const std::vector<u16> q[4], int rows, const int order[4]) {
+  std::vector<u16> j((size_t)rows * kLm);
+  for (int r = 0; r < rows; r++)
+    for (int k = 0; k < 4; k++)
+      std::copy_n(q[order[k]].begin() + (size_t)r * kSpanQuarter, kSpanQuarter, j.begin() + (size_t)r * kLm + (size_t)k * kSpanQuarter);
+  return j;
+}
+
+struct QuarterResult {
+  std::vector<u16> q[4];       // rank r's quarter span as RankRun wrote it, [rows][1280]
+  std::vector<u16> late[4];    // the same rows by write_span_rows_quarter after the run, in two pieces
+  int gathers = 0;
+};
+
+QuarterResult run_lock_quarter(Setup& S, int nh, int nw, uint64_t seed) {
+  const Grid gr = make_grid(nh, nw);
+  const int rows = gr.rows();
+  uint8_t* dpx = dev(noise_image(nh, nw, seed));
+  bf16 *span[4], *late[4];
+  void* works[4];
+  for (int r = 0; r < 4; r++) {
+    CUDA_CHECK(cudaMalloc(&span[r], (size_t)rows * kSpanQuarter * 2));
+    CUDA_CHECK(cudaMalloc(&late[r], (size_t)rows * kSpanQuarter * 2));
+    CUDA_CHECK(cudaMemset(late[r], 0xFF, (size_t)rows * kSpanQuarter * 2));
+    CUDA_CHECK(cudaMalloc(&works[r], rank_work_bytes(gr.patches(), gr.merged())));
+  }
+  QuarterResult res;
+  LockstepOpts o;
+  o.quarter_span = true, o.gathers = &res.gathers;
+  run_lockstep(S.dr, Image{gr, dpx}, works, span, Wrong::None, o, st);
+  const int cut = rows / 3;  // the engine writes a span in runs that do not cross a store number's edge
+  for (int r = 0; r < 4; r++) {
+    write_span_rows_quarter(S.dr[r], works[r], gr, r, 0, cut, late[r], st);
+    write_span_rows_quarter(S.dr[r], works[r], gr, r, cut, rows - cut, late[r] + (size_t)cut * kSpanQuarter, st);
+  }
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  for (int r = 0; r < 4; r++) {
+    res.q[r] = down(span[r], (size_t)rows * kSpanQuarter);
+    res.late[r] = down(late[r], (size_t)rows * kSpanQuarter);
+    cudaFree(span[r]), cudaFree(late[r]), cudaFree(works[r]);
+  }
+  cudaFree(dpx);
+  return res;
+}
+
+void test_quarter(Setup& S) {
+  const int nb = (int)S.whole.blocks.size();
+  const int in_order[4] = {0, 1, 2, 3}, swapped[4] = {0, 2, 1, 3};
+  for (auto g : std::vector<std::pair<int, int>>{{39, 39}, {55, 55}, {75, 75}, {93, 93}, {3, 3063}}) {
+    const uint64_t seed = 400 + g.first;
+    const std::string tag = "quarter " + std::to_string(g.first) + "x" + std::to_string(g.second) + " (" +
+                            std::to_string(g.first * g.second) + " patches, " + std::to_string(nb) + " blocks)";
+    const int rows = make_grid(g.first, g.second).rows();
+    const Result whole = run_lock(S, g.first, g.second, Wrong::None, seed, {{0, -1}});
+    const QuarterResult q = run_lock_quarter(S, g.first, g.second, seed);
+    bool whole_same = true;
+    for (int r = 1; r < 4; r++) whole_same &= whole.span[r] == whole.span[0];
+    expect(whole_same && join_quarters(q.q, rows, in_order) == whole.span[0],
+           tag + ": the four ranks' quarter spans side by side, rank order, equal the whole span, bytes");
+    bool late_same = true;
+    for (int r = 0; r < 4; r++) late_same &= q.late[r] == q.q[r];
+    expect(late_same, tag + ": write_span_rows_quarter after the run, in two pieces, writes the same quarters");
+    expect(q.gathers == RankRun::gather_count(0, -1, nb, true) && q.gathers == RankRun::gather_count(0, -1, nb) - 1,
+           tag + ": " + std::to_string(q.gathers) + " gathers, one fewer than the whole span's (no aligner gather)");
+    expect(join_quarters(q.q, rows, swapped) != whole.span[0], tag + ": ranks 1 and 2's quarters swapped: other bytes (control)");
+  }
+}
+
+// ------------------------------------------------------------------------------------------------- pair
+
+// One image of an overlapped run: its grid, its pixels' seed, its range. An image whose range starts past block 0 is
+// first run alone through [0, b0) on work areas of its own (as a server that splits a large image does), every buffer
+// but x and the rotary table then poisoned, and those work areas carry its range into the overlapped run.
+struct PairImg {
+  int nh, nw;
+  uint64_t seed;
+  int b0 = 0, b1 = -1;
+};
+
+struct PairRun {
+  std::vector<Result> res;                    // each image's four span copies (ranks 0..3)
+  std::vector<std::pair<int, int>> order;     // (image, index) of every gather, in issue order
+};
+
+// The images through vit::run_overlapped on this GPU: four RankRuns an image on the image's slot stream, the copy gather
+// (run_lockstep's) on one comm stream. swap_rank1: images 0 and 1 (equal grids) exchange their rank-1 runs, which is
+// what the ring does when rank 1 alone takes the two images' turns the other way round: its contributions go to the
+// other image's collectives, so ranks 0, 2 and 3 compute image 0 with rank 1's run of image 1 (the control).
+PairRun run_pair(Setup& S, const std::vector<PairImg>& ims, int in_flight, bool swap_turns = false, bool swap_rank1 = false,
+                 bool quarter = false, int lead = 0, const std::string& pattern = "") {
+  const int nimg = (int)ims.size();
+  int maxp = 0, maxm = 0;
+  for (const PairImg& im : ims) {
+    const Grid g = make_grid(im.nh, im.nw);
+    maxp = std::max(maxp, g.patches()), maxm = std::max(maxm, g.merged());
+  }
+  cudaStream_t cs[2], comm;
+  for (auto& s : cs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&comm, cudaStreamNonBlocking));
+  OverlapSetup su;
+  su.compute[0] = cs[0], su.compute[1] = cs[1], su.comm = comm, su.in_flight = in_flight, su.swap_turns = swap_turns;
+  su.lead = lead, su.pattern = pattern;
+  std::vector<void*> owned;
+  for (int k = 0; k < 2; k++)
+    for (int r = 0; r < 4; r++) {
+      void* w;
+      CUDA_CHECK(cudaMalloc(&w, rank_work_bytes(maxp, maxm)));
+      su.work[k].push_back(w), owned.push_back(w);
+    }
+  std::vector<uint8_t*> dpx(nimg);
+  std::vector<std::vector<bf16*>> spans(nimg);
+  std::vector<OverlapImage> images(nimg);
+  for (int i = 0; i < nimg; i++) {
+    const PairImg& im = ims[i];
+    const Grid gr = make_grid(im.nh, im.nw);
+    dpx[i] = dev(noise_image(im.nh, im.nw, im.seed));
+    for (int r = 0; r < 4; r++) {
+      bf16* p;
+      CUDA_CHECK(cudaMalloc(&p, (size_t)gr.rows() * kLm * 2));
+      CUDA_CHECK(cudaMemset(p, 0, (size_t)gr.rows() * kLm * 2));
+      spans[i].push_back(p);
+    }
+    void* own[4] = {};
+    if (im.b0 > 0) {  // [0, b0) alone, then its work areas go into the overlapped run with its range
+      for (auto& w : own) {
+        CUDA_CHECK(cudaMalloc(&w, rank_work_bytes(gr.patches(), gr.merged())));
+        owned.push_back(w);
+      }
+      LockstepOpts o;
+      o.b0 = 0, o.b1 = im.b0;
+      run_lockstep(S.dr, Image{gr, dpx[i]}, own, nullptr, Wrong::None, o, st);
+      for (auto& w : own) RankRun::poison_all_but_state(w, gr, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+    for (int r = 0; r < 4; r++) {
+      RankRunConfig c;
+      c.w = &S.dr[r], c.rank = r, c.grid = gr, c.work = own[r];
+      c.pixels = r == 0 ? dpx[i] : nullptr;
+      c.span = spans[i][r], c.b0 = im.b0, c.b1 = im.b1, c.quarter_span = quarter;
+      images[i].runs.push_back(c);
+    }
+  }
+  if (swap_rank1) std::swap(images[0].runs[1], images[1].runs[1]);
+  CUDA_CHECK(cudaDeviceSynchronize());  // the set-up ran on the legacy stream, which the run's non-blocking streams do not wait for
+  PairRun out;
+  su.order = &out.order;
+  run_overlapped(
+      images,
+      [](int, int, const GatherPoint* gp, int nruns, cudaStream_t cst) {
+        const size_t bb = gp[0].block_bytes;
+        for (int src = 0; src < nruns; src++)
+          for (int dst = 0; dst < nruns; dst++)
+            if (dst != src)
+              CUDA_CHECK(cudaMemcpyAsync((char*)gp[dst].buf + src * bb, (char*)gp[src].buf + src * bb, bb,
+                                         cudaMemcpyDeviceToDevice, cst));
+      },
+      su);
+  CUDA_CHECK(cudaStreamSynchronize(comm));
+  for (int i = 0; i < nimg; i++) {
+    const Grid gr = make_grid(ims[i].nh, ims[i].nw);
+    Result res;
+    for (int r = 0; r < 4; r++) res.span[r] = down(spans[i][r], (size_t)gr.rows() * (quarter ? kSpanQuarter : kLm));
+    out.res.push_back(std::move(res));
+    for (bf16* p : spans[i]) cudaFree(p);
+    cudaFree(dpx[i]);
+  }
+  for (void* w : owned) cudaFree(w);
+  for (auto& s : cs) CUDA_CHECK(cudaStreamDestroy(s));
+  CUDA_CHECK(cudaStreamDestroy(comm));
+  return out;
+}
+
+std::string grid_name(const PairImg& im) {
+  std::string s = std::to_string(im.nh) + "x" + std::to_string(im.nw);
+  if (im.b0 > 0 || im.b1 >= 0) s += "[" + std::to_string(im.b0) + "," + (im.b1 < 0 ? std::string("end") : std::to_string(im.b1)) + ")";
+  return s;
+}
+
+// The order the driver must issue: the slots take turns, an image that completes hands its slot to the next one, which
+// steps in the same turn. lead: an image that enters a slot while the other slot holds an image waits until that image has
+// issued `lead` gathers. Worked out here from the gather counts alone, independently of the driver's code.
+// pattern: the slots' turns in that order, cyclically (A = slot 0), instead of alternating.
+std::vector<std::pair<int, int>> expected_order(const std::vector<int>& counts, bool swap_turns, int lead = 0,
+                                                std::vector<int>* slots = nullptr, const std::string& pattern = "") {
+  std::vector<std::pair<int, int>> o;
+  int img[2] = {-1, -1}, idx[2] = {0, 0}, held[2] = {-1, -1}, next = 0;
+  const int n = (int)counts.size();
+  if (slots) slots->assign(counts.size(), -1);
+  auto enter = [&](int k) {
+    img[k] = next < n ? next++ : -1, idx[k] = 0;
+    if (slots && img[k] >= 0) (*slots)[(size_t)img[k]] = k;
+    held[k] = img[k] >= 0 && lead > 0 && img[1 - k] >= 0 ? img[1 - k] : -1;
+  };
+  enter(0), enter(1);
+  auto turn = [&](int k) {
+    for (;;) {
+      if (img[k] < 0) return;
+      if (held[k] >= 0) {
+        if (img[1 - k] == held[k] && idx[1 - k] < lead) return;
+        held[k] = -1;
+      }
+      if (idx[k] < counts[img[k]]) {
+        o.push_back({img[k], idx[k]++});
+        return;
+      }
+      enter(k);
+    }
+  };
+  if (!pattern.empty()) {
+    for (size_t p = 0; img[0] >= 0 || img[1] >= 0; p = (p + 1) % pattern.size()) turn(pattern[p] == 'A' ? 0 : 1);
+    return o;
+  }
+  for (bool any = true; any;) {
+    any = false;
+    for (int t = 0; t < 2; t++) {
+      const int k = swap_turns ? 1 - t : t;
+      any |= img[k] >= 0;
+      turn(k);
+    }
+  }
+  return o;
+}
+
+void test_pair(Setup& S) {
+  const int nb = (int)S.whole.blocks.size();
+  // each image's reference: the same image alone through run_lockstep, which vit_test --lockstep ties to run_split
+  auto ref_of = [&](const PairImg& im) { return run_lock(S, im.nh, im.nw, Wrong::None, im.seed, {{0, -1}}); };
+  auto count = [&](const PairImg& im) { return RankRun::gather_count(im.b0, im.b1, nb); };
+  auto check = [&](const std::string& tag, const std::vector<PairImg>& ims, int in_flight, bool swap_turns, bool order_too) {
+    const PairRun p = run_pair(S, ims, in_flight, swap_turns);
+    for (size_t i = 0; i < ims.size(); i++)
+      expect(spans_equal(p.res[i], ref_of(ims[i])),
+             tag + ": image " + std::to_string(i) + " (" + grid_name(ims[i]) + "), every rank's span rows equal the image alone's, bytes");
+    if (order_too) {
+      std::vector<int> counts;
+      for (const PairImg& im : ims) counts.push_back(count(im));
+      const auto want = in_flight == 2 ? expected_order(counts, swap_turns) : std::vector<std::pair<int, int>>{};
+      if (in_flight == 2)
+        expect(p.order == want, tag + ": the gathers in the turn order (" + std::to_string(p.order.size()) + " gathers)");
+      else {
+        bool seq = true;
+        size_t j = 0;
+        for (size_t i = 0; i < ims.size(); i++)
+          for (int x = 0; x < counts[i]; x++, j++) seq &= j < p.order.size() && p.order[j] == std::make_pair((int)i, x);
+        expect(seq && j == p.order.size(), tag + ": one image at a time, each image's gathers in a row");
+      }
+    }
+  };
+  const PairImg small{39, 39, 201}, large{3, 3063, 202}, mid{55, 55, 203}, wide{49, 65, 204};
+  check("pair small + large", {small, large}, 2, false, true);
+  check("pair large + small", {large, small}, 2, false, true);
+  check("pair small + large, one in flight", {small, large}, 1, false, true);
+  check("pair small + large, turns 1 then 0", {small, large}, 2, true, true);
+  check("sequence of five, mixed sizes, two in flight", {small, large, mid, wide, small}, 2, false, true);
+  if (nb >= 2) {  // a large image split by block ranges: its second range overlapped with the next image's first blocks
+    const int k = nb / 2;
+    PairImg rest = large;
+    rest.b0 = k;
+    PairImg head = mid;
+    head.b1 = k;
+    check("pair large[" + std::to_string(k) + ", end) + 55x55", {rest, mid}, 2, false, true);
+    // a range that stops before the end writes no span: it is checked by its gather order only
+    const PairRun p = run_pair(S, {head, small}, 2);
+    expect(p.order == expected_order({count(head), count(small)}, false) && p.res[1].span[0] == ref_of(small).span[0],
+           "pair 55x55[0," + std::to_string(k) + ") + 39x39: the gathers in the turn order, 39x39 equal to alone");
+  }
+  {  // the lead at every entry: five images of mixed sizes, lead 2 (the driver's default)
+    const std::vector<PairImg> five{small, large, mid, wide, small};
+    const PairRun p = run_pair(S, five, 2, false, false, false, 2);
+    bool same = true;
+    std::vector<int> counts;
+    for (size_t i = 0; i < five.size(); i++) same &= spans_equal(p.res[i], ref_of(five[i])), counts.push_back(count(five[i]));
+    expect(same && p.order == expected_order(counts, false, 2),
+           "sequence of five, mixed sizes, lead 2: each span equal to alone; the turn order (holds at every entry)");
+  }
+  for (const auto& tu : std::vector<std::pair<const char*, int>>{{"AABABBAB", 3}, {"ABBABAAB", 2}, {"AAB", 2}}) {
+    // a turn pattern instead of alternation (with a lead), five images of mixed sizes
+    const std::vector<PairImg> five{small, large, mid, wide, small};
+    const PairRun p = run_pair(S, five, 2, false, false, false, tu.second, tu.first);
+    bool same = true;
+    std::vector<int> counts;
+    for (size_t i = 0; i < five.size(); i++) same &= spans_equal(p.res[i], ref_of(five[i])), counts.push_back(count(five[i]));
+    const auto want = expected_order(counts, false, tu.second, nullptr, tu.first);
+    expect(same && p.order == want && want != expected_order(counts, false, tu.second),
+           std::string("sequence of five, turn pattern ") + tu.first + ", lead " + std::to_string(tu.second) +
+               ": each span equal to alone; the pattern's order (not the alternating one)");
+  }
+  if (nb >= 2) {  // two images that end in one round: the next two enter together, and the lead must hold between them too
+    const int k = nb / 2;
+    PairImg rest = large, head = mid;
+    rest.b0 = k, head.b1 = k;
+    const std::vector<PairImg> four{rest, head, small, wide};
+    const PairRun p = run_pair(S, four, 2, false, false, false, 2);
+    std::vector<int> counts;
+    for (const PairImg& im : four) counts.push_back(count(im));
+    expect(spans_equal(p.res[0], ref_of(large)) && spans_equal(p.res[2], ref_of(small)) && spans_equal(p.res[3], ref_of(wide)) &&
+               p.order == expected_order(counts, false, 2),
+           "sequence 3x3063[" + std::to_string(k) + ",end), 55x55[0," + std::to_string(k) +
+               "), 39x39, 49x65, lead 2: spans equal to alone; the last two enter together and keep the lead");
+  }
+  for (int lead : {1, 2, 3}) {  // image 1 starts `lead` phases behind image 0
+    const PairImg b{39, 39, 205};
+    const PairRun p = run_pair(S, {small, b, mid}, 2, false, false, false, lead);
+    const bool same = spans_equal(p.res[0], ref_of(small)) && spans_equal(p.res[1], ref_of(b)) && spans_equal(p.res[2], ref_of(mid));
+    expect(same && p.order == expected_order({count(small), count(b), count(mid)}, false, lead),
+           "pair 39x39 + 39x39b (+ 55x55 after), image 1 starting " + std::to_string(lead) +
+               " gathers behind: each span equal to alone; the turn order");
+  }
+  {  // quarter output through the driver: two in flight, each image's quarters side by side equal its whole span
+    const PairRun p = run_pair(S, {small, large}, 2, false, false, true);
+    const int in_order[4] = {0, 1, 2, 3};
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+      const PairImg& im = i == 0 ? small : large;
+      ok &= join_quarters(p.res[i].span, make_grid(im.nh, im.nw).rows(), in_order) == ref_of(im).span[0];
+    }
+    expect(ok && p.order == expected_order({RankRun::gather_count(0, -1, nb, true), RankRun::gather_count(0, -1, nb, true)}, false),
+           "pair small + large, quarter output: each image's four quarters side by side equal its whole span; the turn order");
+  }
+  // controls: the check must see a wrong interleave
+  {
+    const PairImg a{49, 65, 301}, b{49, 65, 302};
+    const Result ra = ref_of(a), rb = ref_of(b);
+    expect(ra.span[0] != rb.span[0], "control: two images of one grid give other bytes (the pixels are not ignored)");
+    const PairRun p = run_pair(S, {a, b}, 2, false, true);
+    bool others = true;
+    for (int r : {0, 2, 3}) others &= p.res[0].span[r] == ra.span[r] && p.res[1].span[r] == rb.span[r];
+    expect(p.res[0].span[1] != ra.span[1] && p.res[1].span[1] != rb.span[1],
+           "control: rank 1 taking the two images' turns the other way round: its spans differ from the images alone (detected)");
+    expect(p.res[0].span[1] == rb.span[1] && p.res[1].span[1] == ra.span[1] && others,
+           "control: ... and rank 1 holds the other image's span, every other rank its own (the gathers paired across the images)");
+  }
+}
+
+// ------------------------------------------------------------------------------------------------- hooks
+
+// The engine's way through run_overlapped (the driver's hooks): quarter output, no span in the configs; on_image_enter writes rank
+// 0's pixels into the slot's pixel slot (pixels_staged); on_image_done writes each rank's quarter rows out of the slot's work
+// area (write_span_rows_quarter, in two pieces); every run's g1_sum into a device array. Faults for the controls: skip_pixels
+// (an image whose pixels on_image_enter does not write), late_rows (the rows written after the run instead of in
+// on_image_done), g1_fault (at that image's "g" gather, rank 2 does not receive rank 0's block).
+struct HookRun {
+  std::vector<std::array<std::vector<u16>, 4>> q;  // [image][rank] quarter rows
+  std::vector<std::array<uint64_t, 4>> g1;         // [image][rank]
+  std::vector<int> slots;
+  std::vector<std::pair<int, int>> order;
+};
+HookRun run_hooks(Setup& S, const std::vector<PairImg>& ims, int in_flight, int skip_pixels = -1, bool late_rows = false,
+                  int g1_fault = -1) {
+  const int nimg = (int)ims.size();
+  int maxp = 0, maxm = 0;
+  for (const PairImg& im : ims) {
+    const Grid g = make_grid(im.nh, im.nw);
+    maxp = std::max(maxp, g.patches()), maxm = std::max(maxm, g.merged());
+  }
+  cudaStream_t cs[2], comm;
+  for (auto& s : cs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&comm, cudaStreamNonBlocking));
+  OverlapSetup su;
+  su.compute[0] = cs[0], su.compute[1] = cs[1], su.comm = comm, su.in_flight = in_flight;
+  std::vector<void*> owned;
+  for (int k = 0; k < 2; k++)
+    for (int r = 0; r < 4; r++) {
+      void* w;
+      CUDA_CHECK(cudaMalloc(&w, rank_work_bytes(maxp, maxm)));
+      CUDA_CHECK(cudaMemset(w, 0, rank_work_bytes(maxp, maxm)));
+      su.work[k].push_back(w), owned.push_back(w);
+    }
+  uint64_t* g1;
+  CUDA_CHECK(cudaMalloc(&g1, (size_t)nimg * 4 * 8));
+  CUDA_CHECK(cudaMemset(g1, 0, (size_t)nimg * 4 * 8));
+  std::vector<uint8_t*> dpx(nimg);
+  std::vector<std::array<bf16*, 4>> q(nimg);
+  std::vector<OverlapImage> images(nimg);
+  for (int i = 0; i < nimg; i++) {
+    const Grid gr = make_grid(ims[i].nh, ims[i].nw);
+    dpx[i] = dev(noise_image(ims[i].nh, ims[i].nw, ims[i].seed));
+    for (int r = 0; r < 4; r++) {
+      CUDA_CHECK(cudaMalloc(&q[i][r], (size_t)gr.rows() * kSpanQuarter * 2));
+      CUDA_CHECK(cudaMemset(q[i][r], 0xFF, (size_t)gr.rows() * kSpanQuarter * 2));
+      RankRunConfig c;
+      c.w = &S.dr[r], c.rank = r, c.grid = gr, c.quarter_span = true, c.g1_sum = g1 + (size_t)i * 4 + r;
+      c.pixels_staged = r == 0;
+      images[i].runs.push_back(c);
+    }
+  }
+  auto write_rows = [&](int i, int slot, cudaStream_t s) {
+    const Grid gr = make_grid(ims[i].nh, ims[i].nw);
+    const int rows = gr.rows(), cut = rows / 3;
+    for (int r = 0; r < 4; r++) {
+      write_span_rows_quarter(S.dr[r], su.work[slot][r], gr, r, 0, cut, q[i][r], s);
+      write_span_rows_quarter(S.dr[r], su.work[slot][r], gr, r, cut, rows - cut, q[i][r] + (size_t)cut * kSpanQuarter, s);
+    }
+  };
+  su.on_image_enter = [&](int i, int slot, cudaStream_t s) {
+    if (i == skip_pixels) return;
+    const Grid gr = make_grid(ims[i].nh, ims[i].nw);
+    uint8_t* pix = pixel_slot(su.work[slot][0], gr.patches(), gr.merged());
+    CUDA_CHECK(cudaMemsetAsync(pix, 0, pixel_block_bytes(gr.patches()), s));
+    CUDA_CHECK(cudaMemcpyAsync(pix, dpx[i], (size_t)gr.patches() * kPatchK, cudaMemcpyDeviceToDevice, s));
+  };
+  if (!late_rows) su.on_image_done = write_rows;
+  HookRun out;
+  su.slot_of = &out.slots, su.order = &out.order;
+  CUDA_CHECK(cudaDeviceSynchronize());
+  run_overlapped(
+      images,
+      [&](int image, int, const GatherPoint* gp, int nruns, cudaStream_t cst) {
+        const size_t bb = gp[0].block_bytes;
+        const bool fault = image == g1_fault && std::strcmp(gp[0].what, "g") == 0;
+        for (int src = 0; src < nruns; src++)
+          for (int dst = 0; dst < nruns; dst++)
+            if (dst != src && !(fault && dst == 2 && src == 0))
+              CUDA_CHECK(cudaMemcpyAsync((char*)gp[dst].buf + src * bb, (char*)gp[src].buf + src * bb, bb,
+                                         cudaMemcpyDeviceToDevice, cst));
+      },
+      su);
+  if (late_rows)
+    for (int i = 0; i < nimg; i++) write_rows(i, out.slots[(size_t)i], comm);
+  CUDA_CHECK(cudaStreamSynchronize(comm));
+  std::vector<uint64_t> hg((size_t)nimg * 4);
+  CUDA_CHECK(cudaMemcpy(hg.data(), g1, hg.size() * 8, cudaMemcpyDeviceToHost));
+  for (int i = 0; i < nimg; i++) {
+    const Grid gr = make_grid(ims[i].nh, ims[i].nw);
+    std::array<std::vector<u16>, 4> qi;
+    std::array<uint64_t, 4> gi;
+    for (int r = 0; r < 4; r++) {
+      qi[r] = down(q[i][r], (size_t)gr.rows() * kSpanQuarter);
+      gi[r] = hg[(size_t)i * 4 + r];
+      cudaFree(q[i][r]);
+    }
+    out.q.push_back(std::move(qi)), out.g1.push_back(gi);
+    cudaFree(dpx[i]);
+  }
+  cudaFree(g1);
+  for (void* w : owned) cudaFree(w);
+  for (auto& s : cs) CUDA_CHECK(cudaStreamDestroy(s));
+  CUDA_CHECK(cudaStreamDestroy(comm));
+  return out;
+}
+
+// The digest of merger 1's output in the unsplit run (its tap "g"): what every rank's g1_sum must be.
+uint64_t unsplit_g1(Setup& S, const PairImg& im) {
+  const Grid gr = make_grid(im.nh, im.nw);
+  uint8_t* dpx = dev(noise_image(im.nh, im.nw, im.seed));
+  void* work;
+  CUDA_CHECK(cudaMalloc(&work, unsplit_work_bytes(gr.patches(), gr.merged())));
+  bf16* span;
+  CUDA_CHECK(cudaMalloc(&span, (size_t)gr.rows() * kLm * 2));
+  uint64_t* scratch;
+  CUDA_CHECK(cudaMalloc(&scratch, digest_scratch_bytes(gr.merged())));
+  uint64_t d = 0;
+  RunOut out{span};
+  out.tap = [&](const char* point, const bf16* rows, int nrows, int ncols) {
+    if (std::strcmp(point, "g") == 0) d = digest(rows_view(rows, ncols), nrows, ncols, scratch, st);
+  };
+  run_unsplit(S.dw, Image{gr, dpx}, work, out, st);
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  cudaFree(scratch), cudaFree(span), cudaFree(work), cudaFree(dpx);
+  return d;
+}
+
+void test_hooks(Setup& S) {
+  const int nb = (int)S.whole.blocks.size();
+  const int in_order[4] = {0, 1, 2, 3};
+  const PairImg small{39, 39, 501}, large{3, 3063, 502}, mid{55, 55, 503}, wide{49, 65, 504}, sq{39, 39, 505};
+  const std::vector<PairImg> five{small, large, mid, wide, sq};
+  std::vector<std::vector<u16>> ref;
+  std::vector<uint64_t> refg;
+  std::vector<int> counts;
+  for (const PairImg& im : five) {
+    ref.push_back(run_lock(S, im.nh, im.nw, Wrong::None, im.seed, {{0, -1}}).span[0]);
+    refg.push_back(unsplit_g1(S, im));
+    counts.push_back(RankRun::gather_count(0, -1, nb, true));
+  }
+  auto rows_ok = [&](const HookRun& h, size_t i) { return join_quarters(h.q[i].data(), (int)(ref[i].size() / kLm), in_order) == ref[i]; };
+  auto g1_ok = [&](const HookRun& h, size_t i) {
+    for (int r = 0; r < 4; r++)
+      if (h.g1[i][r] != refg[i]) return false;
+    return true;
+  };
+  for (int in_flight : {2, 1}) {
+    const std::string tag = "hooks, five images, " + std::to_string(in_flight) + " in flight";
+    const HookRun h = run_hooks(S, five, in_flight);
+    bool rows = true, g1s = true;
+    for (size_t i = 0; i < five.size(); i++) rows &= rows_ok(h, i), g1s &= g1_ok(h, i);
+    expect(rows, tag + ": rows written by on_image_done (quarters, two pieces) side by side equal each image's whole span; "
+                       "pixels written by on_image_enter");
+    expect(g1s, tag + ": every rank's g1_sum equals the digest of the unsplit run's merger 1 output, every image");
+    std::vector<int> slots;
+    const auto want = in_flight == 2 ? expected_order(counts, false, kOverlapLead, &slots) : std::vector<std::pair<int, int>>{};
+    if (in_flight == 1) slots.assign(five.size(), 0);
+    expect(h.slots == slots && (in_flight == 1 || h.order == want), tag + ": slot_of names each image's slot");
+  }
+  // controls: each must be seen
+  {
+    const HookRun h = run_hooks(S, five, 2, 2);
+    expect(!rows_ok(h, 2) && rows_ok(h, 0) && rows_ok(h, 4),
+           "control: image 2's pixels not written by on_image_enter: its rows differ, the others' do not");
+  }
+  {
+    const HookRun h = run_hooks(S, five, 2, -1, true);
+    std::vector<int> slots;
+    (void)expected_order(counts, false, kOverlapLead, &slots);
+    // an image whose slot a later image of as many patches or more ran in has had its aligner output overwritten (that image's
+    // buffers cover the area up to past this one's); one whose slot a smaller image ran in may keep it (the smaller image's
+    // layout can end before it), so it is not judged; the last image of each slot keeps its own
+    int covered = 0;
+    bool covered_differ = true, last_ok = true;
+    for (size_t i = 0; i < five.size(); i++) {
+      bool reused = false, bigger = false;
+      for (size_t j = i + 1; j < five.size(); j++)
+        if (slots[j] == slots[i]) reused = true, bigger |= five[j].nh * five[j].nw >= five[i].nh * five[i].nw;
+      if (!reused) last_ok &= rows_ok(h, i);
+      else if (bigger) covered++, covered_differ &= !rows_ok(h, i);
+    }
+    expect(covered > 0 && covered_differ && last_ok,
+           "control: the rows written after the run instead of in on_image_done: the " + std::to_string(covered) +
+               " image(s) whose slot a later image at least as large ran in differ, the last in each slot does not");
+  }
+  {
+    const HookRun h = run_hooks(S, five, 2, -1, false, 1);
+    const bool others = h.g1[1][0] == h.g1[1][1] && h.g1[1][1] == h.g1[1][3] && h.g1[1][0] == refg[1];
+    expect(h.g1[1][2] != h.g1[1][0] && others && g1_ok(h, 0) && g1_ok(h, 2),
+           "control: rank 2 misses rank 0's block of image 1's \"g\" gather: its g1_sum differs (the vote sees it), the others' "
+           "and the other images' do not");
+  }
+}
+
+// ------------------------------------------------------------------------------------------------- guards
+
+struct Died : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+[[noreturn]] void die_throws(const std::string& m) { throw Died(m); }
+// Runs f with die() throwing; returns the message, or "" when f did not die.
+template <class F>
+std::string dies(F&& f) {
+  g_die_handler = die_throws;
+  std::string msg;
+  try {
+    f();
+  } catch (const Died& d) {
+    msg = d.what();
+  }
+  g_die_handler = nullptr;
+  return msg;
+}
+
+void test_guards(Setup& S) {
+  const int nb = (int)S.whole.blocks.size();
+  // run_overlapped: a named work area on an image past the first. [Y, X[0,k), Z, X[k,end) naming slot 1's area]: X[0,k) runs in
+  // slot 1 and ends first, Z enters slot 1 over X's x, and X[k,end) would read Z's (the hole the check closes)
+  if (nb >= 2) {
+    const int k = nb / 2;
+    const PairImg y{55, 55, 601}, x{39, 39, 602}, z{49, 65, 603};
+    cudaStream_t cs[2], comm;
+    for (auto& s : cs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&comm, cudaStreamNonBlocking));
+    OverlapSetup su;
+    su.compute[0] = cs[0], su.compute[1] = cs[1], su.comm = comm;
+    std::vector<void*> owned;
+    const Grid gmax = make_grid(55, 55);
+    for (int s = 0; s < 2; s++)
+      for (int r = 0; r < 4; r++) {
+        void* w;
+        CUDA_CHECK(cudaMalloc(&w, rank_work_bytes(gmax.patches(), gmax.merged())));
+        su.work[s].push_back(w), owned.push_back(w);
+      }
+    std::vector<uint8_t*> px;
+    auto image = [&](const PairImg& im, int b0, int b1, bool named) {
+      OverlapImage oi;
+      px.push_back(dev(noise_image(im.nh, im.nw, im.seed)));
+      for (int r = 0; r < 4; r++) {
+        RankRunConfig c;
+        c.w = &S.dr[r], c.rank = r, c.grid = make_grid(im.nh, im.nw), c.b0 = b0, c.b1 = b1;
+        c.pixels = r == 0 ? px.back() : nullptr;
+        c.work = named ? su.work[1][r] : nullptr;
+        oi.runs.push_back(c);
+      }
+      return oi;
+    };
+    const std::vector<OverlapImage> seq{image(y, 0, -1, false), image(x, 0, k, false), image(z, 0, -1, false), image(x, k, -1, true)};
+    int gathers = 0;
+    const std::string m = dies([&] {
+      run_overlapped(seq, [&](int, int, const GatherPoint*, int, cudaStream_t) { gathers++; }, su);
+    });
+    expect(!m.empty() && gathers == 0,
+           "run_overlapped: an image past the first naming its work area ([Y, X[0," + std::to_string(k) + "), Z, X[" + std::to_string(k) +
+               ",end) in slot 1's area]) stops the run before anything is queued" + (m.empty() ? " (it did not)" : ""));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (uint8_t* p : px) cudaFree(p);
+    for (void* w : owned) cudaFree(w);
+    for (auto& s : cs) CUDA_CHECK(cudaStreamDestroy(s));
+    CUDA_CHECK(cudaStreamDestroy(comm));
+  }
+  // span_rows / span_rows_cols / write_span_rows_quarter: rows past the span's end stop the call; no rows write nothing
+  {
+    const Grid g = make_grid(39, 39);
+    const int rows = g.rows();
+    void* work;
+    CUDA_CHECK(cudaMalloc(&work, rank_work_bytes(g.patches(), g.merged())));
+    CUDA_CHECK(cudaMemset(work, 0, rank_work_bytes(g.patches(), g.merged())));
+    bf16* dst;
+    CUDA_CHECK(cudaMalloc(&dst, (size_t)(rows + 4) * kLm * 2));
+    const std::string past_q = dies([&] { write_span_rows_quarter(S.dr[1], work, g, 1, rows - 2, 3, dst, st); });
+    const std::string past_w = dies([&] { write_span_rows(S.dr[0], work, g, 1, rows, dst, st); });
+    const std::string none = dies([&] { write_span_rows_quarter(S.dr[1], work, g, 1, 5, 0, dst, st); });
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    const cudaError_t e = cudaGetLastError();
+    expect(!past_q.empty() && !past_w.empty(), "span rows past the span's end stop write_span_rows_quarter and write_span_rows");
+    expect(none.empty() && e == cudaSuccess, "no rows (count 0) write nothing and launch nothing");
+    cudaFree(dst), cudaFree(work);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool kernels = false, tower = false, repeat = false, lockstep = false;
+  bool kernels = false, tower = false, repeat = false, lockstep = false, pair = false, quarter = false, hooks = false;
   std::vector<Wrong> wrong;
   std::string model;
   int blocks = 4;
@@ -594,6 +1239,9 @@ int main(int argc, char** argv) {
     else if (a == "--tower") tower = true;
     else if (a == "--repeat") repeat = true;
     else if (a == "--lockstep") lockstep = true;
+    else if (a == "--pair") pair = true;
+    else if (a == "--quarter") quarter = true;
+    else if (a == "--hooks") hooks = true;
     else if (a == "--model") model = next();
     else if (a == "--blocks") blocks = std::atoi(next().c_str());
     else if (a == "--grid") {
@@ -609,17 +1257,21 @@ int main(int argc, char** argv) {
           if (v == name_of(w)) wrong.push_back(w), found = true;
         if (!found) die("unknown wrong build %s", v.c_str());
       }
-    } else die("usage: vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW]");
+    } else die("usage: vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW]");
   }
-  if (!kernels && !tower && !repeat && !lockstep && wrong.empty()) kernels = tower = repeat = lockstep = true, wrong = all_wrong();
+  if (!kernels && !tower && !repeat && !lockstep && !pair && !quarter && !hooks && wrong.empty())
+    kernels = tower = repeat = lockstep = pair = quarter = hooks = true, wrong = all_wrong();
   if (grids.empty()) grids = {{39, 39}, {49, 65}, {55, 55}, {3, 3063}};
   CUDA_CHECK(cudaSetDevice(0));
   if (kernels) test_gemm(), test_attention(), test_norm_pointwise(), test_rope(), test_copies();
-  if (tower || repeat || lockstep || !wrong.empty()) {
+  if (tower || repeat || lockstep || pair || quarter || hooks || !wrong.empty()) {
     Setup S(model, blocks);
     if (tower) test_tower(S, grids);
     if (repeat) test_repeat(S, 39, 39);
     if (lockstep) test_lockstep(S, grids);
+    if (pair) test_pair(S), test_guards(S);
+    if (quarter) test_quarter(S);
+    if (hooks) test_hooks(S);
     if (!wrong.empty()) test_wrong(S, wrong, 49, 65);
   }
   std::printf("%s\n", fails ? "FAILED" : "all ok");

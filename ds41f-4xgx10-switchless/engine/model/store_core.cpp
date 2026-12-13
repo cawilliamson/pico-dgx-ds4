@@ -732,7 +732,7 @@ bool StoreCore::evict_step(int h) {
 // The chunk numbers of sessions no line holds and `keep` does not name: what eviction can give back; the conversations of `lines`
 // (sessions) are counted as if no line held them. A whole number goes back when every list naming it is counted; a quarter number
 // when every used slot of it is named only by counted lists. The same on every rank (it reads only the store's records).
-size_t StoreCore::giveable_joint(const std::vector<int>& keep, const std::vector<int>& lines) const {
+size_t StoreCore::giveable_count(const std::vector<int>& keep, const std::vector<int>& lines, bool clean_only) const {
   if (!store_s) return 0;
   std::unordered_map<uint32_t, uint32_t> seen;  // a shared number goes back only when every list naming it does
   std::unordered_map<uint32_t, uint32_t> seen_slot;
@@ -748,7 +748,7 @@ size_t StoreCore::giveable_joint(const std::vector<int>& keep, const std::vector
   };
   for (const auto& [k, ss] : store_s->sess)
     if (k > 0 && (ss.line < 0 || in(lines, k)) && !in(keep, k)) {
-      if (g.imager) {  // only a piece whose image went out can be given back without a write: a plain one is not counted, so a number
+      if (g.imager && clean_only) {  // only a piece whose image went out can be given back without a write: a plain one is not counted, so a number
                        // two holders name is counted only when each of them is clean (the count falls short of its holders)
         for (int kk = 0; kk < kKvSlots; ++kk)
           for (size_t i = 0; i < ss.lists[kk].size(); ++i)
@@ -962,20 +962,50 @@ bool StoreCore::own_tail(int h, int pos) {
 // A bookmark is a restart point, not something a step needs: it takes only numbers that leave every line's reservation
 // covered (a reservation past what its lists hold may count on what evicting idle sessions gives back, serve.cpp mem_ok).
 // With none to spare the bookmark is not taken: a later restart starts at an earlier one.
-bool StoreCore::take_extra(int h, size_t n, Nums* out) {
+// `may_copy`: the cache at rest that has no SSD copy yet counts too, and the take copies what it evicts on the spot (evict_step's fallback,
+// image_now). Only for a take in a command between runs: the end bookmark's (a conversation put away without it re-reads its last reply on
+// its return; on a store full of uncopied cache the take was refused). A window bookmark taken inside a run never waits for a copy.
+bool StoreCore::take_extra(int h, size_t n, Nums* out, bool may_copy) {
   Store& s = store_of();
   const int64_t reserved = rules::unheld_sum(nslots, [&](int t) { return resv[t]; }, [&](int t) { return held(t); }, [&](int t) { return resv_img[t]; });
   const auto giveable = [&]() {  // what store_evict_step can still give back counts too
     std::vector<int> keep = s.pinned;
     keep.insert(keep.end(), s.live.begin(), s.live.end());
     keep.push_back(h);
-    return this->giveable(keep);
+    return this->giveable_count(keep, {}, !(may_copy && !rule(TestRule::kEndNoCopy)));
   };
-  if (!rule(TestRule::kTakeIgnoresResv) && !rules::covers((int64_t)calloc->free(), reserved, (int64_t)n, giveable)) return false;
+  bool fits = rule(TestRule::kTakeIgnoresResv) || rules::covers((int64_t)calloc->free(), reserved, (int64_t)n, giveable);
+  // nothing else can give (a store of running requests and lines only): the conversation's own window bookmarks leave memory for their
+  // images, oldest first, until the end bookmark has its numbers
+  if (!fits && may_copy) {  // what must become free: the bookmark's numbers and whatever the reservations already lack
+    const int64_t lack = rule(TestRule::kOwnOutCountsFree) ? (int64_t)n : (int64_t)n + reserved - (int64_t)calloc->free() - (int64_t)giveable();
+    if (lack > 0 && own_bookmarks_out(h, (size_t)lack) > 0) fits = rules::covers((int64_t)calloc->free(), reserved, (int64_t)n, giveable);
+  }
+  if (!fits) return false;
   s.pinned.push_back(h);
   const bool ok = take_nums(h, n, out);
   s.pinned.pop_back();
   return ok;
+}
+
+// The conversation's own window bookmarks, oldest first, leave memory for their SSD images until `n` more numbers are free (or none is left
+// to go): for the end bookmark of a conversation on a store that has nothing else to give. A window bookmark is no part of a line's rows, so
+// this is safe while the conversation is on its line; the image stays (made on the spot when the bookmark had none), and a restart at that
+// bookmark reads it back. The latest window bookmarks, the ones a restart is most likely to want, go last. Returns the numbers freed.
+size_t StoreCore::own_bookmarks_out(int h, size_t n) {
+  Store& s = store_of();
+  if (!s.has_disk || !g.imager || !g.end_own || rule(TestRule::kEndKeepsOwn)) return 0;
+  const auto it = s.sess.find(h);
+  if (it == s.sess.end()) return 0;
+  Store::Sess& x = it->second;
+  const size_t free0 = calloc->free();
+  for (auto& [pos, b] : x.snaps) {
+    if (calloc->free() - free0 >= n) break;
+    if (b.empty()) continue;
+    if (!x.dsnaps.count(pos) && !image_now(h, Store::kBkWindow, pos, &b)) continue;  // no image yet: made now, or the bookmark stays where it is
+    give_nums(b);
+  }
+  return calloc->free() - free0;
 }
 
 // Numbers for a piece session h reads back from the disk tier: taken only beyond what running requests are reserved, so
@@ -2208,6 +2238,66 @@ void StoreCore::image_all(int h) {
   settle_jobs(s.img_seq, {});
 }
 
+// at most `budget` units of h imaged and settled, waiting for the image stream once: image_all with a budget, in a command that runs while
+// other requests are in flight (paused between two runs). The command names them (Store::live, set by its pin): h is not imaged when it is one of
+// them, and the settle voids, as a ride's did, the image of a tail piece of a conversation a request runs on (its steps may have appended to the
+// piece since the image was queued; the store's records learn of it only at the run's save). The wait also ends whatever an earlier idle command
+// queued on the stream, so every job up to this command's is settled, on every rank alike.
+int StoreCore::image_some(int h, int budget) {
+  Store& s = store_of();
+  if (!g.imager || !s.has_disk || budget <= 0) return 0;
+  const std::vector<int> live = s.live;
+  const uint64_t before = s.img_seq;
+  const int queued = image_impl(h, budget, live, kQNow);
+  if (s.img_seq == before) return 0;
+  dev.image_wait();
+  // the jobs made true, and the conversations at rest marked as an idle settle marks them (never one on a line, live or pinned); the requests in
+  // flight are named, so an earlier job for the partial tail piece of a conversation a request now runs on is void (it may have been appended to)
+  settle(s.img_seq, rule(TestRule::kRestSettleNoLive) ? std::vector<int>{} : live);
+  return queued;
+}
+
+// The cache at rest that has no copy yet, copied now for a consumer that is short by `numbers`: the least recently used conversations no line
+// holds, no request runs on and the command does not name (the consumer's own) have their plain pieces and bookmarks imaged, the image stream
+// is waited for once, and the jobs are settled: the pieces are clean, and marked where the mode marks. What counts is the numbers the consumer
+// can then take by bookkeeping (the free ones and those eviction gives without a write), not the units imaged: a number two conversations
+// share is given only when both are copied, and a bookmark is one unit of several numbers. So a pass is followed by another while the gain
+// is short of `numbers` and the last pass imaged something. Every rank at the same place in the same command, no exchange (the counts read
+// the store's records only). Returns the jobs.
+int StoreCore::clean_some(int numbers) {
+  Store& s = store_of();
+  if (!g.imager || !s.has_disk || numbers <= 0) return 0;
+  const std::vector<int> live = s.live;
+  std::vector<int> keep = s.pinned;
+  keep.insert(keep.end(), live.begin(), live.end());
+  const auto takeable = [&] { return (int64_t)calloc->free() + (int64_t)giveable_count(keep, {}, true); };
+  const int64_t have0 = takeable();
+  int queued = 0;
+  while (true) {
+    const int64_t lack = rule(TestRule::kCleanCountsUnits) ? (int64_t)numbers - queued : (int64_t)numbers - (takeable() - have0);
+    if (lack <= 0) break;
+    const uint64_t before = s.img_seq;
+    int pass = 0;
+    std::vector<int> done;
+    while (pass < lack) {
+      int victim = -1;
+      uint64_t used = 0;
+      for (const auto& [k, ss] : s.sess) {
+        if (k <= 0 || ss.line >= 0 || (in(s.pinned, k) && !rule(TestRule::kCleanIgnoresPin)) || in(live, k) || in(done, k) || image_todo(k) <= 0) continue;
+        if (victim < 0 || ss.used < used) victim = k, used = ss.used;
+      }
+      if (victim < 0) break;
+      done.push_back(victim);
+      pass += image_impl(victim, (int)(lack - pass), live, kQNow);
+    }
+    if (s.img_seq == before) break;  // nothing left to copy (or no room in the tier)
+    dev.image_wait();
+    settle(s.img_seq, live);
+    queued += pass;
+  }
+  return queued;
+}
+
 // the ghost c (or another holder's block already revived) is entry (h, k, i)'s block again: no read, no exchange, no device call
 bool StoreCore::revive_piece(int h, int k, int i, size_t off) {
   Store& s = store_of();
@@ -2747,7 +2837,7 @@ const Nums* StoreCore::end_take_in(Store::Sess& ss, int h, int pos) {
   if (!ss.qend.empty()) qend_drop(ss);  // the split end bookmark it replaces
   if (ss.dend != Pool::kNone) img_drop(ss.dend, end_ibytes()), ss.dend = Pool::kNone;  // written again
   if (ss.end.empty()) {
-    if (!take_extra(h, bk_nums(end_bytes()), &ss.end)) {
+    if (!take_extra(h, bk_nums(end_bytes()), &ss.end, true)) {
       ss.end_pos = -1;
       return nullptr;
     }
@@ -2969,6 +3059,15 @@ void StoreCore::img_free(int key) {
   const auto give = [&](Nums& v) { give_nums(v); };
   if (key == 0) s.img.release_all(give);
   else s.img.release(key, give);
+}
+
+// The flight's leading numbers whose rows are all below row `below` back to the pool (a pulling read past them, img_rows.h trim). As at
+// img_free, reads of them are queued on the model's stream ahead of any later write.
+void StoreCore::img_trim(int key, size_t below) {
+  store_trace::Scope sc(store_trace::Kind::img_free, this);
+  sc.arg("key", key).arg_u("below", below);
+  if (!store_s) return;
+  store_s->img.trim(key, below, [&](Nums& v) { give_nums(v); });
 }
 
 const imgrows::Ledger::Rows* StoreCore::img_find(int key) const { return store_s ? store_s->img.find(key) : nullptr; }
@@ -3223,6 +3322,15 @@ bool StoreCore::make_room(size_t removed) {
   store_trace::Scope sc(store_trace::Kind::make_room, this);
   sc.arg_u("removed", removed);
   const int64_t unheld_n = unheld();
+  // The take may count cache at rest that has no SSD copy yet (the row set's policy does). What it lacks of free numbers and of cache that
+  // eviction gives without a write is copied first, in one pass with one wait of the image stream (clean_some), so the steps below evict by
+  // bookkeeping. Without it each plain piece is imaged and waited for by itself (evict_step's fallback): thousands of waits for a set of 23 groups.
+  if (g.imager && store_s && store_s->has_disk && !rule(TestRule::kTakeCopiesByPiece)) {
+    std::vector<int> keep = store_s->pinned;
+    keep.insert(keep.end(), store_s->live.begin(), store_s->live.end());
+    const int64_t lack = (int64_t)removed + unheld_n - (int64_t)calloc->free() - (int64_t)giveable_count(keep, {}, true);
+    if (lack > 0) clean_some((int)std::min<int64_t>(lack, 1 << 20));
+  }
   while (!rules::window_room((int64_t)calloc->free(), (int64_t)removed, unheld_n))
     if (!evict_step(0)) return sc.ret(false);
   return sc.ret(true);
@@ -3617,9 +3725,9 @@ void StoreCore::trace_open() {
   if (!w || w->is_open()) return;
   char g1[400];
   std::snprintf(g1, sizeof g1,
-                "rank=%d nslots=%d nunits=%d list_len=%d max_ctx=%lld image=%zu snap=%zu end=%zu spec=%d poison=%d host_ring=%d split=%d imager=%d mark=%d", rank,
+                "rank=%d nslots=%d nunits=%d list_len=%d max_ctx=%lld image=%zu snap=%zu end=%zu spec=%d poison=%d host_ring=%d split=%d imager=%d mark=%d end_own=%d", rank,
                 nslots, nunits, list_len, (long long)max_ctx, chunk_image(), snap_bytes(), end_bytes(), g.spec ? 1 : 0, g.poison ? 1 : 0,
-                g.has_ring ? 1 : 0, g.split ? 1 : 0, g.imager ? 1 : 0, g.mark ? 1 : 0);
+                g.has_ring ? 1 : 0, g.split ? 1 : 0, g.imager ? 1 : 0, g.mark ? 1 : 0, g.end_own ? 1 : 0);
   const std::string g2 = "unit_of=" + ints(unit_of, nslots) + " slot_ctx=" + ints(slot_ctx_, nslots);
   w->open(rank, g1, g2, calloc ? calloc->numbers() : 0, store_s && store_s->has_disk ? dev.disk_size() : 0);
 }

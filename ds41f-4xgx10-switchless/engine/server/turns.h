@@ -198,7 +198,7 @@ inline bool step_before_prompt(double oldest_age_ms, double prompt_ms, double fi
 // taken. step_before_prompt asked again after that step can still say yes: when the estimate of the prompt (the last prompt read whole)
 // and a run's start pass the bound on their own (a ~1M prompt read whole in an idle engine leaves ~29.5 s; --wait-bound-ms under the
 // estimate's start of 100 ms + 75 ms), or when the turns keep an older request waiting. A rule asked again after every step forces steps
-// for as long as anyone decodes, and the arrival is taken only when the last decoder ends (night 12-09 rows A4 and A6: requests 2 and 3
+// for as long as anyone decodes, and the arrival is taken only when the last decoder ends (measured: requests 2 and 3
 // began one after another, each after the one before it ended, every run a single step). PICO_BURST_STEP_V1: that old rule (the RED).
 struct BurstStep {
   bool stepped = false;  // the waiting arrival's step has run
@@ -214,7 +214,7 @@ struct BurstStep {
 
 // A reader's last token when it enters the turns (serve.cpp pf_end's callers): the token its read just sent (`t_sent`). A first read's is its
 // first token (t_first, the same token); a resume's first token is long past (the request's first-ever), and its read sends a new one.
-// PICO_RESUME_TTOK_V1 (its RED): t_first whenever set, so a resumed request is "without a token" since its first token (night 12-09 A6:
+// PICO_RESUME_TTOK_V1 (its RED): t_first whenever set, so a resumed request is "without a token" since its first token (measured:
 // "1135698 ms without a token" for a ~376 s silence).
 inline double reader_t_tok(bool resume, double t_first, double t_sent) {
 #ifndef PICO_RESUME_TTOK_V1

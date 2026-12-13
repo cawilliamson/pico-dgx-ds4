@@ -7,7 +7,7 @@ tokens (the prompt, then the rest of the segment unused).
 
   long_copy_prompts.py --tokens docs-real.npy --out copy-1k.npy --n 4 --len 1024 [--head 64]
 
-Proves: nothing by itself. Used by long_copy_gpu.sh (G3): the same file is sent with DSGB10_COPY_ROWS unset and 64, and bit_probe.py
+Proves: nothing by itself. Used by long_copy_gpu.sh (g3): the same file is sent with DSGB10_COPY_ROWS unset and 64, and bit_probe.py
 --compare must say every prompt BIT-EQUAL.
 """
 import argparse

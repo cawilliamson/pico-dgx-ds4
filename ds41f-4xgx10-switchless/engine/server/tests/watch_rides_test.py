@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""The memory watch rides the decoding run: rank 0 toggles kCtlWatch of its control word, every rank reads
-its memory after the step that shows the other value, and no run ends for it. GPU test, written and not run.
+"""The memory watch (server/mem_watch.h): each Spark's available memory is read between decoding runs, inside a prompt's chunk and
+while idle, never inside a run. The arms `count` and `sixty`, and any premise that a reading was taken inside a run, test the earlier
+rule (rank 0 toggled a bit of its control word and every rank read its memory after a step) and end at their premise on this engine;
+the `prompt` arm tests the engine as it is.
 
 Two arms (exit 0 pass, 1 a failure, 2 the run did not reach what it tests):
-  count   the correctness window (counts, no timing). Start the engine with the serving settings and the watch on (--pool-free-gib as
-          production), the front end stopped, the dashboard open. Note rank 0's log size, then run ONE decode run of the seeded workload:
+  count   the correctness window (counts, no timing). Start the engine with the served settings (--pool-free-gib as
+          served), the front end stopped, the dashboard open. Note rank 0's log size, then run ONE decode run of the seeded workload:
               a decoding run of 8 users on the seeded workload (--set none: no image set)
           Then `count --log rank0.log --from-offset N` reads the log lines written since. It passes when the first wave's batch lines equal the
           control's (rank 0's "serve: batch of 8" lines in order): steps 215 / 33 / 4 / 28 / 13 / 20 / 22 / 14 and tokens 3,113 / 463 / 34 /
@@ -19,7 +21,7 @@ Two arms (exit 0 pass, 1 a failure, 2 the run did not reach what it tests):
           this arm (a probe is an admission). The neutrality row (N1) with the watch off is the caller's too.
   prompt  "a prompt read alone". What it proves: while one cold prompt of --prompt-tokens
           (463,939) is read alone, the memory watch is read inside the chunks' commands and no command of its own stands between two
-          chunks. Settings: the serving start with the watch on (--pool-free-gib as production), DSGB10_STORE_CHECK=1 on every rank (the
+          chunks. Settings: the served start (--pool-free-gib as served), DSGB10_STORE_CHECK=1 on every rank (the
           watch then prints `serve: memory watch read in a prompt's chunk` or `... as a command between turns` on rank 0), the front end
           stopped, nothing else running. It passes when, inside the prompt (rank 0's log between the size before the submit and the size at
           DONE): STATS' four mem_avail_bytes changed at least 3 times, the log holds at least 3 "in a prompt's chunk" lines and none "as a

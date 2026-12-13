@@ -225,27 +225,27 @@ async fn an_end_the_engine_makes_is_named_the_engines() {
     assert!(end_line(1, 2, Ender::Engine, "its own end of the run", Some(DoneReason::Stop)).contains("stream ended by the engine (its own end of the run; the engine's reason: stop)"));
 }
 
-/// The front-end's governor is switched on by --front-mib and by nothing else: with the flag a process over its limit refuses image
-/// requests within a tick; with 0 (no flag) it never runs.
+/// The front-end's governor is switched on by --front-mib and by nothing else, and it never refuses an image request (one user's
+/// images never refuse another user's anything; images wait for room instead): with the flag and a process over
+/// its limit, an image request is still taken; with 0 (no flag) the governor never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_governor_runs_when_front_mib_is_set() {
+async fn the_governor_runs_when_front_mib_is_set_and_never_refuses_images() {
     let mut on = super::tests::cfg();
     on.front_mib = 1; // 1 MiB: this process is over it
     let (app, _addr, _fake, server) = rig_with("gov-on", None, on).await;
     app.spawn_front_governor(Duration::from_millis(50));
-    for _ in 0..100 {
-        if app.image_rows.refusing() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(app.image_rows.refusing(), "front-end over --front-mib: image requests are refused");
+    tokio::time::sleep(Duration::from_millis(500)).await; // ten readings over the limit
+    let mut img = super::tests::prepared(1);
+    hold_images(&app.image_mem, &mut img);
+    assert!(img.image_held.is_some(), "an image request over --front-mib is taken, never refused");
     server.abort();
     let (off, _addr, _fake, server) = rig_with("gov-off", None, super::tests::cfg()).await;
     assert_eq!(off.cfg.front_mib, 0, "the default is off");
     off.spawn_front_governor(Duration::from_millis(50));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!off.image_rows.refusing(), "without the flag the governor never runs");
+    let mut img = super::tests::prepared(1);
+    hold_images(&off.image_mem, &mut img);
+    assert!(img.image_held.is_some());
     server.abort();
 }
 

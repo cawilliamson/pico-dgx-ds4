@@ -134,23 +134,25 @@ bool Model::Impl::pool_grow_all(size_t more) {
 }
 
 // numbers one conversation of the longest window open needs (the base window's at least)
-size_t Model::Impl::lend_whole() const {
+size_t Model::Impl::lend_whole(int id) const {
   size_t whole = (size_t)numbers_for(0, std::min(65536 * 16, opt.max_ctx) - 1);
   for (const int f : {32, 64})
     if (lazy_win && scan_[level_of(f)].open) whole = std::max(whole, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
-  return whole;
+  // and one largest image request's rows (set_lend_keep); a non-image tenant also what the image set may still need of K
+  return whole + lend_keep_extra + (id < 0 ? 0 : lend::image_keep_numbers(id, tenants, lend_keep_groups));
 }
 
 // Numbers one conversation of the longest window the options allow needs, open or not: the pool keeps that room whatever its
 // tenants take, so a request past 1M never finds its window refused (kWindowNoRoom) because a tenant took the room first. The
 // groups of the windows still to open (`later`) are the driver's, agreed across the ranks (TenantEnv::later_groups).
-size_t Model::Impl::lend_room_whole() const {
+size_t Model::Impl::lend_room_whole(int id) const {
   size_t whole = (size_t)numbers_for(0, std::min(65536 * 16, opt.max_ctx) - 1);
   for (const int f : {32, 64}) {
     if (opt.max_ctx <= 65536 * (f / 2)) continue;  // no request can need factor f
     whole = std::max(whole, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
   }
-  return whole;
+  // and one largest image request's rows (set_lend_keep); a non-image tenant also what the image set may still need of K
+  return whole + lend_keep_extra + (id < 0 ? 0 : lend::image_keep_numbers(id, tenants, lend_keep_groups));
 }
 
 // `g` more groups out of the pool for factor f's window: the numbers above the new end are made free (pool_vacate), the
@@ -164,7 +166,9 @@ int Model::Impl::window_make_room(int f, int g) {
   LendOps ops{*this};
   lend::Lender<LendOps> L(ops, lent);
   lend_who = f == 32 ? "the window of factor 32" : f == 64 ? "the window of factor 64" : "a window";
-  const int st = L.take(g, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
+  // a window is a non-image tenant: it leaves what the image set may still need of K
+  const int st = L.take(g, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1) +
+                               lend::image_keep_numbers(lend::kTenantWindows, tenants, lend_keep_groups));
   if (st == lend::kNoRoom) return kWindowNoRoom;
   if (st == lend::kBusy) return win_busy_g[level_of(f)] = g, kWindowBusy;
   if (st != lend::kOk) return kWindowFailed;
@@ -184,6 +188,7 @@ bool Model::Impl::window_regrow(int groups) {
 // What is owed, asked for again: every rank has the memory for it (device memory free), then the numbers are made.
 int Model::Impl::lend_settle() {
   if (lent.owed < 1) return lend::kOk;
+  // no drain: the encoder beside decode writes only its own output slots, never the store's numbers
   const size_t back = (size_t)lent.owed * lend::kGroupNums * chunk_image();
   const bool ok = free_device() >= back + 4 * kMargin;
   LendOps ops{*this};
@@ -250,6 +255,7 @@ size_t Model::Impl::win_need(int f) const {
 // Opens factor f's window (a no-op for 16, an open window, and an engine whose windows are all made at the start).
 int Model::Impl::window_open(int f) {
   if (!lazy_win || f == 16) return kWindowOk;
+  // no drain: the encoder beside decode writes only its own output slots, never the store's numbers
   struct Running {  // a window command runs: no tenant change begins meanwhile (lend::StoreQueue)
     lend::StoreQueue& q;
     explicit Running(lend::StoreQueue& x) : q(x) { q.window = true; }
@@ -324,6 +330,7 @@ int Model::Impl::window_open(int f) {
 // freed and, when every rank has the memory, its groups are numbers of the pool again.
 int Model::Impl::window_close(int f) {
   if (!host_ring || (!lazy_win && f != 0)) return kWindowOk;  // f 0 settles what any borrower owes, windows or not
+  // no drain: the encoder beside decode writes only its own output slots, never the store's numbers
   struct Running {
     lend::StoreQueue& q;
     explicit Running(lend::StoreQueue& x) : q(x) { q.window = true; }

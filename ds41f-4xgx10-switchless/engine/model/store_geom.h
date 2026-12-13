@@ -42,6 +42,8 @@ struct StoreGeom {
   // kept index is K5. The engine sets it (state.cu make_store); a host test that tests the old rules leaves it false.
   bool imager = false;
   bool mark = false;                      // with the imager: a settle marks the idle conversations (--kv-split tiered | max); off images and marks nothing
+  bool end_own = false;                   // with the imager: the end bookmark's take may send the conversation's own window bookmarks to their images
+                                          // (a store with nothing else to give). A trace recorded before the setting replays without it
 };
 
 }  // namespace model::sgeom

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""G2's premise for the relocation tests: fill the engine's pool with stored conversations until fewer than --free-under numbers
+"""The premise of engram_lend_test.py's `landing` arm (the relocation tests): fill the engine's pool with stored conversations until fewer than --free-under numbers
 are free, so the Engram grow that follows must evict and move. Each conversation is a slice of the token file (a different start for
 each, so no two share a prefix), --len tokens, one new token, kept (F_KEEP). Prints the STATS pool_free after each and the end state.
-Exit 0: the pool is under --free-under; 2: --max conversations sent and it is not (the premise does not hold: G2 is void).
+Exit 0: the pool is under --free-under; 2: --max conversations sent and it is not (the premise does not hold: the arm is void).
 The fill ends only when STATS image_pending is 0 (no image job still queued: the free numbers left are the top ones); exit 2 when it is not.
 The last line names the conversation count (`landing --fillers N`).
 usage: fill_pool.py --socket S --tokens T.npy [--len 60000] [--free-under 100] [--max 60]

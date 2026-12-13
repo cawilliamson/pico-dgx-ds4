@@ -1,0 +1,330 @@
+"""Host tests of what the installer puts in place for images: the memory-limit helper on every Spark, the media worker on every
+Spark, and the settings and docs that name them agreeing with each other (nothing here touches systemd, docker or a Spark: a fake
+source tree, a temporary HOME and a stand-in systemctl).
+
+    python3 -m unittest test_deploy -v
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+
+
+def read(path):
+    with open(os.path.join(REPO, path)) as f:
+        return f.read()
+
+
+# The engine's served --memlimit-socket (engine/server/main.cpp's served list), a leading ~/ being the engine's $HOME.
+ENGINE_SOCKET = "dsgb10/run/pico-memlimit.sock"
+
+FAKES = {
+    # ssh [-n] [-o X]... HOST CMD: CMD run here, in HOST's own home under the fake root
+    "ssh": """#!/bin/bash
+while [[ $1 == -* ]]; do case $1 in -o) shift 2;; *) shift;; esac; done
+host=$1; shift
+export HOME="$FAKE_ROOT/$host"; mkdir -p "$HOME"; cd "$HOME" && exec bash -c "$*"
+""",
+    # scp [-q] [-o X]... SRC... HOST:DEST (DEST relative to that home)
+    "scp": """#!/bin/bash
+args=(); while (($#)); do case $1 in -q) shift;; -o) shift 2;; *) args+=("$1"); shift;; esac; done
+dest=${args[-1]}; unset 'args[-1]'; host=${dest%%:*}; path=${dest#*:}
+case $path in /*) t=$path;; *) t="$FAKE_ROOT/$host/$path";; esac
+exec cp "${args[@]}" "$t"
+""",
+    # systemctl: logged; is-active answers "running" only for a unit named in $FAKE_ROOT/active
+    "systemctl": "#!/bin/bash\necho \"$HOME $*\" >> \"$FAKE_ROOT/systemctl.log\"\n"
+                 "if [[ \" $* \" == *\" is-active \"* ]]; then for u in \"$@\"; do grep -qxF -e \"$u\" \"$FAKE_ROOT/active\" < /dev/null 2>/dev/null && exit 0; done; exit 3; fi\n",
+    # curl: /health answers at once (the first-answer checks after it then fail: no engine here)
+    "curl": "#!/bin/bash\nexit 0\n",
+    # the build's tools: their arguments logged, nothing built
+    "cmake": "#!/bin/bash\necho \"cmake $*\" >> \"$FAKE_ROOT/build.log\"\n",
+    "cargo": "#!/bin/bash\necho \"cargo $*\" >> \"$FAKE_ROOT/build.log\"\n",
+    "make": "#!/bin/bash\necho \"make $*\" >> \"$FAKE_ROOT/build.log\"\n",
+    "loginctl": "#!/bin/bash\n[[ $1 == show-user ]] && echo yes\nexit 0\n",
+    # docker: a build that succeeds, and every image the same layers on every Spark
+    "docker": "#!/bin/bash\n[[ $1 == image && $2 == inspect ]] && echo '[\"sha256:1\"]'\nexit 0\n",
+    # sudo -n CMD...: the command itself (a stand-in Spark's own files, under its home)
+    "sudo": "#!/bin/bash\n[[ $1 == -n ]] && shift\nexec \"$@\"\n",
+}
+
+
+class SetupTests(unittest.TestCase):
+    """deploy/setup.sh's settings, install, units and media steps run for real, every Spark a home under a fake root (ssh and scp
+    stand-ins run there), with stand-ins for systemctl, loginctl and docker."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        repo = os.path.join(self.root, "repo")
+        shutil.copytree(HERE, os.path.join(repo, "deploy"), ignore=shutil.ignore_patterns("__pycache__", "fabric-xfer"))
+        with open(os.path.join(repo, "deploy", "pico-ctl.sh"), "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")  # rank 0's own install is InstallTests'
+        ablit = os.path.join(repo, "ds41f-4xgx10-switchless", "tools", "ablit")
+        os.makedirs(ablit)
+        shutil.copy(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin"), ablit)
+        vision = os.path.join(repo, "ds41f-4xgx10-switchless", "tools", "vision")
+        os.makedirs(vision)
+        for name in ("Dockerfile.media-worker", "media_worker.py", "video_frames.py"):  # the worker image's files, as the repository has them
+            shutil.copy(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "vision", name), vision)
+        ckpt = self.ckpt = os.path.join(self.root, "ckpt")
+        os.makedirs(os.path.join(ckpt, "inference"))
+        open(os.path.join(ckpt, "inference", "config.json"), "w").write("{}")
+        with open(os.path.join(repo, "deploy", "setup.conf"), "w") as f:
+            f.write("CHECKPOINT=%s\n" % ckpt)
+            for r in range(4):
+                f.write('SPARK%d="spark%d %s 10.255.0.%d 10.255.1.%d"\n' % (r, r, "rank0" if r == 0 else "w%d" % r, 33 + r, 33 + r))
+            f.write("NETWORK=no\nGPU_CLOCK=2200\nEXTRA_LISTEN=\n")
+        fake = os.path.join(self.root, "fakebin")
+        os.makedirs(fake)
+        for name, text in FAKES.items():
+            with open(os.path.join(fake, name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(fake, name), 0o755)
+        self.home = {r: os.path.join(self.root, "rank0" if r == 0 else "w%d" % r) for r in range(4)}
+        for h in self.home.values():  # every Spark's ~/dsgb10, as the setup's earlier steps leave it
+            os.makedirs(os.path.join(h, "dsgb10", "bin"))
+        self.env = dict(os.environ, HOME=self.home[0], USER="tester", FAKE_ROOT=self.root, PATH=fake + ":" + os.environ["PATH"])
+        self.setup_sh = os.path.join(repo, "deploy", "setup.sh")
+
+    def run_steps(self, *steps):
+        p = subprocess.run(["bash", self.setup_sh, *steps], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def env_file(self, r, name):
+        with open(os.path.join(self.home[r], "dsgb10", name)) as f:
+            return dict(l.split("=", 1) for l in f.read().splitlines() if l and not l.startswith("#"))
+
+    def test_rank_0s_media_env_holds_only_what_differs_per_spark(self):
+        # pico.env holds the worker's image and the checkpoint on rank 0; a copy in media.env, read after it, would shadow an edit
+        self.run_steps("settings")
+        self.assertEqual(set(self.env_file(0, "media.env")), {"MEDIA_HOST", "MEDIA_ALLOW"})
+        w = self.env_file(1, "media.env")
+        self.assertEqual((w["MEDIA_HOST"], w["MEDIA_ALLOW"]), ("10.255.0.34", "10.255.0.33,10.255.1.33"))
+        self.assertEqual(w["MEDIA_IMAGE"], self.env_file(0, "pico.env")["MEDIA_IMAGE"])
+
+    def test_pico_env_offers_no_setting_that_media_env_overrides(self):
+        # MEDIA_HOST and MEDIA_ALLOW live in each Spark's media.env, read after pico.env: offered in pico.env, an edit there does nothing
+        self.run_steps("settings")
+        text = open(os.path.join(self.home[0], "dsgb10", "pico.env")).read()
+        for key in self.env_file(0, "media.env"):
+            self.assertNotRegex(text, r"(?m)^#?\s*%s=" % key, "pico.env offers %s, which media.env sets" % key)
+
+    def image_files(self, worker_text):
+        vision = os.path.join(os.path.dirname(os.path.dirname(self.setup_sh)), "ds41f-4xgx10-switchless", "tools", "vision")
+        for name, text in (("Dockerfile.media-worker", "FROM x\n"), ("media_worker.py", worker_text), ("video_frames.py", "v\n")):
+            open(os.path.join(vision, name), "w").write(text)
+
+    def test_the_worker_image_tag_follows_its_files(self):
+        # the image's tag is made from its files: a machine that ran another release keeps that release's image under its own tag,
+        # never re-pointed, and the same files give the same tag
+        self.image_files("one\n")
+        self.run_steps("settings")
+        first = self.env_file(0, "pico.env")["MEDIA_IMAGE"]
+        self.assertRegex(first, r"^pico-media:[0-9a-f]{12}$")
+        self.run_steps("settings")
+        self.assertEqual(self.env_file(0, "pico.env")["MEDIA_IMAGE"], first, "the same files: the same tag")
+        self.image_files("two\n")
+        self.run_steps("settings")
+        self.assertNotEqual(self.env_file(0, "pico.env")["MEDIA_IMAGE"], first, "a changed worker: another tag")
+        self.assertEqual(self.env_file(1, "media.env")["MEDIA_IMAGE"], self.env_file(0, "pico.env")["MEDIA_IMAGE"])
+
+    def test_a_changed_image_in_pico_env_reaches_every_worker_with_the_media_step(self):
+        self.run_steps("settings")
+        env = os.path.join(self.home[0], "dsgb10", "pico.env")
+        text = open(env).read()
+        open(env, "w").write(re.sub(r"^MEDIA_IMAGE=.*$", "MEDIA_IMAGE=pico-media:next", text, flags=re.M))
+        self.run_steps("media")
+        for r in (1, 2, 3):
+            self.assertEqual(self.env_file(r, "media.env")["MEDIA_IMAGE"], "pico-media:next", "Spark %d" % r)
+
+    def test_install_gives_every_worker_the_helper_at_the_engines_socket(self):
+        self.run_steps("install")
+        for r in (1, 2, 3):
+            h = self.home[r]
+            for f in ("dsgb10/bin/pico_memlimit.py", ".config/systemd/user/pico-memlimit.service", ".config/systemd/user/pico-media.service",
+                      "dsgb10/media-model/inference/config.json"):
+                self.assertTrue(os.path.exists(os.path.join(h, f)), "Spark %d has no %s" % (r, f))
+            c = json.load(open(os.path.join(h, "dsgb10", "pico-memlimit.json")))
+            self.assertEqual(c["socket"], os.path.join(h, ENGINE_SOCKET), "Spark %d's helper is not where its engine looks" % r)
+            self.assertIsNone(c["front"])
+
+    def test_a_checkpoint_downloaded_into_dsgb10_model_stays_the_model(self):
+        # setup.md's download puts the checkpoint in ~/dsgb10/model itself (hf download --local-dir ~/dsgb10/model): with CHECKPOINT
+        # naming that folder, the install leaves it the model, with no link made inside it
+        model = os.path.join(self.home[0], "dsgb10", "model")
+        shutil.copytree(self.ckpt, model)
+        conf = os.path.join(os.path.dirname(self.setup_sh), "setup.conf")
+        text = open(conf).read()
+        open(conf, "w").write(re.sub(r"(?m)^CHECKPOINT=.*$", "CHECKPOINT=" + model, text))
+        self.run_steps("install")
+        self.assertTrue(os.path.isdir(model) and not os.path.islink(model), "~/dsgb10/model is no longer the folder")
+        self.assertEqual(sorted(os.listdir(model)), sorted(os.listdir(self.ckpt)), "a link was made inside the checkpoint's folder")
+
+    def test_a_model_folder_that_is_not_the_checkpoint_stops_the_install(self):
+        # a real ~/dsgb10/model that is another folder than setup.conf's CHECKPOINT: the install says so and changes nothing there
+        model = os.path.join(self.home[0], "dsgb10", "model")
+        os.makedirs(model)
+        p = subprocess.run(["bash", self.setup_sh, "install"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("dsgb10/model", p.stdout + p.stderr)
+        self.assertEqual(os.listdir(model), [], "a link was made inside the other folder")
+
+    def test_a_network_equal_but_for_its_comments_is_in_place(self):
+        # each Spark's netplan file and flow-control unit as the repository makes them, their comment lines changed (a release that
+        # reworded them): the setup takes the network as in place and installs nothing (before this, every Spark read "missing")
+        shutil.copytree(os.path.join(REPO, "network"), os.path.join(self.root, "repo", "network"))
+        unit = open(os.path.join(REPO, "network", "roce-pfc.service")).read()
+        template = open(os.path.join(REPO, "network", "51-cx7-roce-static.yaml")).read()
+        for r in range(4):
+            etc = os.path.join(self.home[r], "etc")
+            os.makedirs(os.path.join(etc, "netplan"))
+            os.makedirs(os.path.join(etc, "systemd", "system"))
+            plan = template.replace("10.255.0.N/", "10.255.0.%d/" % (33 + r)).replace("10.255.1.N/", "10.255.1.%d/" % (33 + r))
+            open(os.path.join(etc, "netplan", "51-cx7-roce-static.yaml"), "w").write("# an older comment\n" + plan)
+            open(os.path.join(etc, "systemd", "system", "roce-pfc.service"), "w").write(
+                "# the release before reworded this\n# and this\n" + "\n".join(l for l in unit.splitlines() if not l.lstrip().startswith("#")) + "\n")
+        env = dict(self.env, SETUP_ETC="$HOME/etc")
+        p = subprocess.run(["bash", self.setup_sh, "network"], env=env, capture_output=True, text=True, timeout=120)
+        out = p.stdout + p.stderr
+        self.assertNotIn("is missing", out, out)
+        self.assertIn("the rails' setup is in place on all four Sparks", out, out)
+
+    def build_jobs(self, conf_line=None, engine_active=False):
+        """setup.sh build on the stand-in rank 0 (cmake, cargo and make stand-ins log their arguments): the -j of each build."""
+        os.makedirs(os.path.join(self.root, "repo", "ds41f-4xgx10-switchless", "frontend"), exist_ok=True)
+        xfer = os.path.join(self.root, "repo", "deploy", "fabric-xfer")
+        os.makedirs(xfer, exist_ok=True)
+        with open(os.path.join(xfer, "fabric-xfer"), "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        os.chmod(os.path.join(xfer, "fabric-xfer"), 0o755)
+        if conf_line:
+            open(os.path.join(os.path.dirname(self.setup_sh), "setup.conf"), "a").write(conf_line + "\n")
+        open(os.path.join(self.root, "active"), "w").write("pico-engine\n" if engine_active else "")
+        if os.path.exists(os.path.join(self.root, "build.log")):
+            os.remove(os.path.join(self.root, "build.log"))
+        self.run_steps("build")
+        log = open(os.path.join(self.root, "build.log")).read()
+        return re.findall(r"^cmake --build \S+ -j(\d+)", log, re.M), re.findall(r"^cargo build --release -j(\d+)", log, re.M)
+
+    def test_the_build_takes_every_core_with_the_engine_stopped(self):
+        n = str(os.cpu_count())
+        self.assertEqual(self.build_jobs(), ([n], [n]), "the engine's and the front-end's builds with every core (nproc %s)" % n)
+
+    def test_setup_refuses_while_the_engine_or_the_front_end_runs_and_changes_nothing(self):
+        # setup replaces the binaries and starts the services: beside a running engine it would end with the old one serving
+        for unit in ("pico-engine", "pico-front"):
+            open(os.path.join(self.root, "active"), "w").write(unit + "\n")
+            for f in ("build.log", "systemctl.log"):
+                if os.path.exists(os.path.join(self.root, f)):
+                    os.remove(os.path.join(self.root, f))
+            p = subprocess.run(["bash", self.setup_sh, "build", "install", "units", "start"], env=self.env,
+                               capture_output=True, text=True, timeout=120)
+            out = p.stdout + p.stderr
+            self.assertNotEqual(p.returncode, 0, unit + " running: setup ran on\n" + out)
+            self.assertIn("systemctl --user stop pico-front pico-engine", out, unit)
+            self.assertIn(unit, out)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "build.log")), unit + ": a build ran")
+            calls = open(os.path.join(self.root, "systemctl.log")).read().splitlines()
+            self.assertTrue(all(" is-active " in c for c in calls), unit + ": systemctl did more than ask\n" + "\n".join(calls))
+
+    def test_start_restarts_a_running_worker_and_helper_on_every_spark_before_the_engine(self):
+        # an upgrade over a running install: setup has refused a running engine, so restarting the workers ends no request,
+        # and a running old worker must not survive setup (systemctl start leaves a running unit as it is)
+        open(os.path.join(self.root, "active"), "w").write("pico-media\npico-memlimit\n")
+        subprocess.run(["bash", self.setup_sh, "start"], env=self.env, capture_output=True, text=True, timeout=120)
+        calls = open(os.path.join(self.root, "systemctl.log")).read().splitlines()
+        engine = [i for i, c in enumerate(calls) if c.endswith("start pico-engine")]
+        self.assertTrue(engine, "the engine was not started\n" + "\n".join(calls))
+        for r in range(4):
+            want = "%s --user restart pico-media pico-memlimit" % self.home[r]
+            self.assertIn(want, calls, "Spark %d's worker and helper not restarted\n" % r + "\n".join(calls))
+            self.assertLess(calls.index(want), engine[0], "Spark %d restarted after the engine's start" % r)
+
+    def test_build_jobs_in_setup_conf_is_taken(self):
+        self.assertEqual(self.build_jobs(conf_line="BUILD_JOBS=7"), (["7"], ["7"]))
+
+    def test_units_enable_the_worker_and_the_helper_on_every_spark(self):
+        self.run_steps("units")
+        log = open(os.path.join(self.root, "systemctl.log")).read().splitlines()
+        for r in range(4):
+            self.assertIn("%s --user enable pico-media pico-memlimit" % self.home[r], log, "Spark %d" % r)
+        self.assertIn("%s --user enable pico-engine pico-front" % self.home[0], log)
+
+
+class InstallTests(unittest.TestCase):
+    def install(self):
+        """pico-ctl.sh install run against a fake source tree, in a temporary HOME, with a systemctl that does nothing."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        src = os.path.join(home, "src")
+        for p in ("engine/build/server/dsgb10_rank", "frontend/target/release/dsfront", "engine/server/fleet.sh",
+                  "engine/server/tools/evict_cache.py", "tools/stack4/cfmlp_cml.bin", "tools/gpu-clock", "tools/wait-addr"):
+            os.makedirs(os.path.dirname(os.path.join(src, p)), exist_ok=True)
+            open(os.path.join(src, p), "w").write("x")
+        os.makedirs(os.path.join(home, "dsgb10", "bin"))
+        open(os.path.join(home, "dsgb10", "bin", "fleet.conf"), "w").write("x")
+        fake = os.path.join(home, "fakebin")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "systemctl"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(fake, "systemctl"), 0o755)
+        # USER's home is not /home/USER here: the engine finds the helper at ~/dsgb10/run/pico-memlimit.sock, ~ being $HOME
+        env = dict(os.environ, HOME=home, USER="tester", PATH=fake + ":" + os.environ["PATH"])
+        p = subprocess.run(["bash", os.path.join(HERE, "pico-ctl.sh"), "install", src], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return home
+
+    def test_install_puts_the_helper_and_its_unit_in_place(self):
+        home = self.install()
+        unit = os.path.join(home, ".config/systemd/user/pico-memlimit.service")
+        self.assertTrue(os.path.exists(unit), "no pico-memlimit.service installed")
+        script = re.search(r"^ExecStart=\S+ (\S+) (\S+)", open(unit).read(), re.M)
+        self.assertIsNotNone(script, "the unit names no script and config")
+        path = script.group(1).replace("%h", home)
+        self.assertTrue(os.path.exists(path), "the unit's script %s is not installed" % path)
+        cfg = script.group(2).replace("%h", home)
+        self.assertTrue(os.path.exists(cfg), "the unit's config %s is not installed" % cfg)
+        c = json.load(open(cfg))
+        self.assertNotIn("<user>", json.dumps(c), "a placeholder left in the config")
+        self.assertIsNotNone(c.get("front"), "rank 0's config names dsfront's unit")
+        self.assertEqual(c["socket"], os.path.join(home, ENGINE_SOCKET), "the helper listens where the engine's served default looks")
+
+    def test_install_puts_the_media_worker_unit_in_place(self):
+        home = self.install()
+        self.assertTrue(os.path.exists(os.path.join(home, ".config/systemd/user/pico-media.service")))
+
+
+class AgreeTests(unittest.TestCase):
+    def test_the_example_lists_a_media_worker_on_every_spark(self):
+        front = next(l for l in read("deploy/pico.env.example").splitlines() if l.startswith("FRONT_ARGS="))
+        addrs = re.search(r"--media-addr (\S+)", front).group(1).split(",")
+        self.assertEqual(len(addrs), 4, "FRONT_ARGS' --media-addr names %d workers, not one a Spark: %s" % (len(addrs), addrs))
+
+    def test_no_document_promises_a_429_the_front_end_never_sends(self):
+        # over --front-mib the front-end drops idle sessions; it refuses no request for it (no 429 in frontend/src)
+        for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md"):
+            text = read(doc)
+            self.assertFalse(re.search(r"429[^.\n|]*(Retry-After|--front-mib)|(--front-mib|memory line)[^.|]*429", text),
+                             "%s promises a 429 for the front-end's memory" % doc)
+
+    def test_no_page_describes_the_old_work_area(self):
+        for doc in ("docs/vision.md", "docs/media.md", "docs/store.md"):
+            text = read(doc)
+            for old in ("One image at a time", "two groups (356 MiB)", "taken once at start", "never while the engine runs",
+                        "two groups of the store, 356 MiB", "128 chunks (356 MiB), from the start on"):
+                self.assertNotIn(old, text, "%s still says: %s" % (doc, old))
+
+    def test_no_document_names_a_flag_the_front_end_no_longer_has(self):
+        for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
+            self.assertFalse("--front-image-mib" in read(doc), "%s names --front-image-mib" % doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

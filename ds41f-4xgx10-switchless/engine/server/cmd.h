@@ -2,6 +2,9 @@
 // tell the followers, and the parts every rank runs alike (the decode loop, prefill chunks, the
 // sessions' state operations).
 #pragma once
+#include <pthread.h>
+#include <signal.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -26,6 +29,12 @@ void pin_self(int cpu);
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
+  // the image encoder beside decode: its job's start (0: idle), the threads whose stacks are asked for past the
+  // deadline (the main thread, the worker) and the vision ring's state; set once at the start
+  const std::atomic<double>* unit_started = nullptr;
+  std::vector<pthread_t> unit_threads;
+  comm::Ring* unit_ring = nullptr;
+  static constexpr int kUnitDeadlineS = 60;  // a unit is ~0.2-0.6 s; one 60 s long is stuck
   std::thread th;
   Watchdog(int timeout_s, comm::Ring& ring);
   ~Watchdog();
@@ -58,8 +67,8 @@ enum : int32_t {
   kStFactor,       // set_slot_factor(a, b): slot a rotates with YaRN factor b (16, 32, 64) from its next step; the store's
                    // session h (when > 0) is tagged with b (state_set_factor)
   kStUnreserve,    // slot_unreserve(a): slot a's reservation to 0 (its request has finished: no reservation held for anyone)
-  kStImgTake,      // image_take(h, a, b): flight h's image rows (a rows) get their numbers; slot b's reservation for them is spent (h is
-                   // the flight's key, not a session: nothing is pinned for it)
+  kStImgTake,      // image_take(h, a, b): flight h's image rows reach a rows (the first take, or a pulling read's growth image by image:
+                   // img_rows.h); slot b's reservation for them is spent (h is the flight's key, not a session: nothing is pinned for it)
   kStImgFree,      // image_free(h): flight h's image numbers back to the pool (h = 0: every flight's)
   kStSplit,        // state_split(h, a): at most a of h's whole pieces become quarter slots (never evicts); names no session to pin: the
                    // command is its own, issued by the server between requests (a command's own sessions are pinned, and a pinned one is not split)
@@ -75,6 +84,16 @@ enum : int32_t {
                    // commands, requests in flight or not (the dashboard's switch); names no session
   kStPark,         // state_park(h, a, b): slot a's line holds session h at position b: its end bookmark is taken there, the line released, h spilled
                    // (names session h: pinned; acts on slot a, which the command's slot names too)
+  kStImgTrim,      // image_trim(h, a): flight h's leading image numbers whose rows are all below row a back to the pool (a pulling read past
+                   // them: img_rows.h); names no session
+  kStImage,        // state_image(h, a): at most a units of session h that have no image get one now (its plain pieces, its window bookmarks, its
+                   // end bookmark), and this rank's image stream is waited for before the next operation: the copy of a conversation that came to
+                   // rest, made in the command of its request's end (Server::rest_copy). No exchange between the ranks: each waits for its own stream
+                   // at the same place in the same command, and the jobs are settled there
+  kStClean,        // state_clean(a): about a numbers' worth of the cache at rest that has no image (the least recently used conversations no line
+                   // holds and no request runs on) imaged now, the image stream waited for, the jobs settled: a consumer was short and only
+                   // uncopied cache was left (Server::give_back). Names no session itself; the command's kStPin operations name the consumer's own
+                   // conversation and its fork base, which are not copied for it
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -131,6 +150,17 @@ enum : int32_t {
   // span's first row among the flight's rows is vit_row0); rank 0 reads the image's pixels from the request's frame (run_vit's
   // argument). Every rank runs run_vit and gets the same status (Model::VitStatus). Nothing follows as a payload.
   kCmdVit = 24,
+  // two or more whole images of flight vit_key in one command, two in flight (Model::vision_unit): `n` images whose
+  // Model::VitUnitImage records follow as the payload (bcast_payload, 16 bytes each); rank 0 passes their pixels. Every rank runs
+  // run_vit_unit and gets the same status (and the same first image whose vote failed).
+  kCmdVitUnit = 25,
+  // the borrowers' limits (memlimit_client.h, --leases): every rank's side thread is given tenant 2's bytes pos0 MiB as its target (rank 0
+  // adds its slice S), and the four ranks' read-back coverage is all-gathered (run_limits): rank 0 grants only what every rank's limit
+  // covers, and a shrink goes no lower than what any rank's limit still holds
+  kCmdLimits = 26,
+  // the encoder beside decode's job whose first image is image vit_span of flight vit_key is done (rank 0 saw it): every rank copies its
+  // rows from the encoder's output slot into the flight's numbers on the engine's stream (Model::vision_copy)
+  kCmdVitCopy = 27,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).
@@ -181,6 +211,9 @@ struct Cmd {
   int32_t tenant = 1;
   // kCmdVit: the image (see kCmdVit); kCmdImages: vit_reg 1 = the flight's n spans are pixel images, their rows still to be written
   int32_t vit_key = 0, vit_span = 0, vit_row0 = 0, vit_nh = 0, vit_nw = 0, vit_b0 = 0, vit_b1 = 0, vit_reg = 0;
+  // kCmdVit, kCmdVitUnit: 1 = the whole image (the unit) is queued beside decode (Model::vision_run_beside: every rank goes on at once; rank 0 reads its state
+  // with vision_span_state), 0 = run in place (vision_run)
+  int32_t vit_beside = 0, vit_pad = 0;
   // kCmdSpecBatch: the run is a turn of this many steps, the same for every entry (0: no turn, the run goes on to its ends). Every
   // rank stops launching at that many steps, with no step in flight, and ends the entries still decoding with kEndTurn: the count is
   // in the command, so no clock is read on any rank and every rank stops at the same step.
@@ -238,6 +271,8 @@ int run_window(model::Model& m, const Cmd& c);
 int run_lend(model::Model& m, const Cmd& c);
 // kCmdVit on this rank: Model::vision_run's status (the same on every rank). Rank 0 passes the image's pixels, the others null.
 int run_vit(model::Model& m, const Cmd& c, const uint8_t* pixels);
+// kCmdVitUnit on this rank (the payload already received): Model::vision_unit's status; *bad the first image whose vote failed.
+int run_vit_unit(model::Model& m, const Cmd& c, const model::Model::VitUnitImage* im, const uint8_t* const* pixels, int* bad);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
@@ -314,7 +349,7 @@ struct SpecRate {
 // before a step ends, with its tokens left to the device, and a session that ends keeps its row in the
 // step already queued, which only adds the KV of its last sampled token.
 // Rank 0's control word (64 bits, ctl_word.h): bit 32 + k ends entry k (its place in this run, below kMaxSess = 32, never its slot: slots
-// go to 64) after the step that reads it (a cancel); the low half keeps the controls: bit 29 is kCtlSplit, bit 30 is kCtlWatch and bit 31 is kCtlPause;
+// go to 64) after the step that reads it (a cancel); the low half keeps the controls: bit 31 is kCtlPause (bits 29 and 30, once the rides' toggles, are free);
 // kCtlPause ends every session there that its stop ids and max_new do not end (kEndPause), and with
 // kBatchSolo the last session decoding pauses too (for the speculative loop). A paused session's row in
 // the queued step is sampled too, within max_new: its tok_sampled, not fed yet, is the next to feed, at
@@ -333,14 +368,6 @@ struct BatchEntry {
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
 };
 constexpr uint32_t kCtlPause = 1u << 31;
-// kCtlWatch (mem_watch.h kCtlBit) is a toggle, not a stop: rank 0 starts every run with it clear and flips it when the memory watch is
-// due; every rank's decode loop runs the reading (mem_watch_run) after the step whose output shows the other value than the one it saw
-// last, and goes on. No session ends for it, and a single session's response does not take it for a cancel.
-constexpr uint32_t kCtlWatch = memwatch::kCtlBit;
-// kCtlSplit (mem_watch.h kCtlSplitBit, bit 29) is the imager's ride: a toggle like the watch's. Rank 0 flips it when a ride is due (the request in
-// split_ride_set: the conversation, the budget, the sessions a request is in flight on); every rank runs split_ride after the step that shows the
-// other value, and the run goes on. No session ends for it.
-constexpr uint32_t kCtlSplit = memwatch::kCtlSplitBit;
 // The ride (every rank, at the same point of the command stream): one host all-gather of each rank's reading of its image stream (the
 // highest command whose work has ended: no wait) and of the pieces its staging takes now; then, on every rank alike, settle up to the
 // smallest reading and queue the images rank 0 asked for, at most as many pieces as the smallest staging room. `live`: from rank 0.
@@ -408,5 +435,16 @@ extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
 
 // Ranks 1-3: run rank 0's commands until kCmdStop.
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);
+// This rank's side thread for the borrowers' limits (main makes it with --leases; null: none)
+}  // namespace srv
+namespace memlimit {
+class Limiter;
+struct Fe;
+}
+namespace srv {
+extern memlimit::Limiter* g_limiter;
+// kCmdLimits on this rank: the target given to the side thread (fe: rank 0's leases' F + E for rank 0's slice S, zeros elsewhere), and
+// every rank's tenant-2 bytes its limit covers now (out[4]: ~0 where a rank has no helper)
+void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, uint64_t out[4]);
 
 }  // namespace srv

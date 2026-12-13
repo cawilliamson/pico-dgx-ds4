@@ -73,7 +73,7 @@ struct TimelineE {
   int units = 0;
   bool whole = false;
 };
-// `edge_extra_ms`: the head's run edge beyond one step: a paused run's last step emits no token and the next run's first token comes one step
+// `edge_extra_ms`: a run's edge beyond one step: a paused run's last step emits no token and the next run's first token comes one step
 // after its start, so the decoders are silent for the unit's time, this extra and one step. The server's budget for a unit is the gap less
 // il::Edge (measured from those silences); the old rules count one step.
 static TimelineE timeline_enc(const il::Settings& st, const il::Cost& c, const vitsched::EncCost& ec, double step_ms, int n, int patches, int rows_each,
@@ -176,7 +176,7 @@ static TwoE timeline_two(const il::Settings& st, const il::Cost& c, const vitsch
   return t;
 }
 
-// The night 12-09 A6 sequence, in the loop's own order with the scheduler's pure rules (serve.cpp loop, run, pause_wanted, il_pass): a
+// A measured sequence, in the loop's own order with the scheduler's pure rules (serve.cpp loop, run, pause_wanted, il_pass): a
 // request crosses its window while one other decodes. The run that follows has no window (the loop's run of rot_, serve.cpp:810, or
 // il_pass's Decode at window 0 because the front waits for the pool); run()'s pass queues the crossing's resume in pfq_ ("resumes in
 // pieces", PauseIn::queued_here for that run) and takes the other live, alone; each step asks pause_for_others with burst_over =
@@ -249,6 +249,16 @@ int main() {
   eq(il::piece_rows(st, c, 25.77, true), 4096, "exact mode's 4096 buffers cap it");
   eq(il::piece_rows(st, c, 25.77, false), 4096, "and nobody decoding takes them whole");
   st.prefill_rows = 8192;
+  {  // every piece beside decoders is sized with the run's edge, a long prompt's too: the decoders are silent for the piece and the edge
+     // (their last step before it and the one-row step after it), so a piece sized with one step breaks the gap whenever the edge is longer
+    const double step = 100, edge = 250;  // a slow step and its measured edge of 2.5 steps
+    const int long_piece = il::piece_rows(st, c, il::sizing_step_ms(false, step, edge), true);
+    const int brief_piece = il::piece_rows(st, c, il::sizing_step_ms(true, step, edge), true);
+    check(c.piece_ms(long_piece) + edge <= st.gap_ms, "red: a long prompt's piece and the run's edge fit the gap (step 100 ms, edge 250 ms)");
+    check(c.piece_ms(brief_piece) + edge <= st.gap_ms, "a brief reader's piece and the run's edge fit the gap");
+    check(long_piece == brief_piece, "red: a long prompt's piece is sized as a brief reader's");
+  }
+  st.prefill_rows = 8192;
   // decode windows: share of the time (default 40: unit x 40/60), capped
   near(il::window_ms(st, 547.0), 547.0 * 40 / 60, "share 40, a 5120 piece (547 ms)");
   st.share = 10;
@@ -312,6 +322,44 @@ int main() {
   check(il::next(s) == il::Next::BeginReader, "a reader, a push-sized prompt queued: it begins beside (setup only)");
   s.push_fits = false;
   check(il::next(s) == il::Next::Decode, "no push-sized prompt: decode as owed");
+  // a reader whose next unit waits for pixels the front-end has not sent reads nothing, so it is owed nothing and
+  // holds nobody: the decoders decode, arrivals are admitted every pass, and with neither the loop sleeps on the socket and the slots
+  s = {};
+  s.reader = true, s.pending = true;
+  check(il::next(s) == il::Next::Idle, "the only reader's pixels pending, nobody decoding, no arrival: idle (not a piece that would wait)");
+  s.decoders = true;
+  check(il::next(s) == il::Next::Decode, "decoders beside a reader whose pixels are pending: they decode (no piece)");
+  s.arrivals = true, s.admitted_last = true;
+  check(il::next(s) == il::Next::Admit, "an arrival while the reader's pixels are pending: admitted, even right after an admission");
+  s.arrivals = false, s.push_fits = true;
+  check(il::next(s) == il::Next::BeginReader, "a push-sized prompt begins beside a reader whose pixels are pending");
+  s.push_fits = false, s.pending = false;
+  check(il::next(s) == il::Next::Piece, "its pixels came: the next piece");
+  // a queued long prompt the pool cannot give a line is not begun: it waits for the pool, holding nothing, and its client hears so
+  // (else a queued request can wait 70 to 90 s with no kWait)
+  check(il::queued_waits(false, false, false), "a queued prompt the pool gives no line hears that it waits for the pool");
+  check(!il::queued_waits(false, false, true), "one that can have its line now is begun, not told it waits");
+  check(!il::queued_waits(true, false, false) && !il::queued_waits(false, true, false),
+        "one being read, or joining its conversation back, is not a queued wait");
+  // a begun reader waiting for pixels or room computes nothing: it is not "reading" for the standstill, so decoders that
+  // wait for an extension beside it can be parked and make room (else the two wait for each other)
+  check(!il::reads(true, false, true), "a begun reader whose next unit waits for pixels or room is not reading");
+  check(il::reads(true, false, false) && il::reads(false, true, false), "a begun reader that computes, or a join whose unit reads, is reading");
+  // while the front reader waits, the first queued prompt that can begin is begun as the front in its place
+  check(il::front_yields(true, true, false, false, false, true, true),
+        "the front waits for pixels or room, no second reader: a queued prompt that fits begins as the front");
+  check(!il::front_yields(true, false, false, false, false, true, true), "the front reads: the queued prompt waits its turn");
+  check(!il::front_yields(true, true, true, false, false, true, true), "a second reader is taken: the waiting front cannot become it");
+  check(!il::front_yields(true, true, false, false, false, false, true), "never two image requests beside each other");
+  check(!il::front_yields(true, true, false, false, false, true, false) && !il::front_yields(true, true, false, false, true, true, true),
+        "a candidate that does not fit now, or joins its conversation back, does not begin");
+  // the yield swaps only a prompt whose begin answered Began; one that waits stays queued behind the waiting front
+  check(!il::yield_swaps(false), "a queued prompt whose begin waits (or ended) is not moved in front of the waiting reader");
+  check(il::yield_swaps(true), "one that began is the front, the waiting reader the second");
+  // a front whose pixels came since its last unit does not wait for them, though Reader::pending still names the image
+  check(!il::front_waits(true, false, false), "a front whose pixels have come does not yield");
+  check(il::front_waits(true, false, true) && il::front_waits(true, true, false), "one whose pixels are not here, or that waits for room, waits");
+  check(!il::front_waits(false, false, true), "a front with no pending unit does not wait");
   // an image request beside decoders: the longest silence (default settings, one decoder at 25.77 ms a step)
   {
     il::Settings k;
@@ -379,13 +427,13 @@ int main() {
     k.gap_ms = 300;
     const TimelineE tight = timeline_enc(k, cost, ec, step, 32, 3025, 382);
     check(tight.silence_ms <= 300, "encode: a gap of 300: smaller encode pieces, still within it (red on the old rules)");
-    // the head's run edge: 1.4 steps beyond the one the budget counts (WF3B's clip arm: units of 389 ms in a 462.9 ms budget, silences of 0.64 to 0.70 s)
+    // a measured run edge: 1.4 steps beyond the one the budget counts (units of 389 ms in a 462.9 ms budget, silences of 0.64 to 0.70 s)
     k.gap_ms = 600;
     {
       const double s130 = 130.0;
       const TimelineE edged = timeline_enc(k, cost, ec, s130, 32, 3025, 382, true, 1.4 * s130);
       check(edged.encode_silence_ms <= k.gap_ms,
-            "encode: beside 8 decoders at the head's run edge (1.4 steps beyond one) the silence across an encode unit is at most the gap (red on the old rules: gap and a half step over)");
+            "encode: beside 8 decoders at the measured run edge (1.4 steps beyond one) the silence across an encode unit is at most the gap (red on the old rules: gap and a half step over)");
     }
     k.gap_ms = 200;
     const TwoE two = timeline_two(k, cost, ec, step);
@@ -504,7 +552,7 @@ int main() {
     check(!il::read_whole(st, fit + 1, il::whole_read_ms(c0, fit + 1, true, false), e4), "red: one row more is a long prompt");
     eq(il::piece_rows(st, c0, il::sizing_step_ms(true, step4, edge4), true), 3072, "red: a brief reader's pieces are sized with the edge: 3,072 rows");
     check(il::piece_rows(st, c0, il::sizing_step_ms(true, step4, edge4), true) < fit + 1, "and its first piece is smaller than the line: at least two pieces");
-    eq(il::piece_rows(st, c0, il::sizing_step_ms(false, step4, edge4), true), 4096, "a long prompt's pieces as before (one step): 4,096 rows");
+    eq(il::piece_rows(st, c0, il::sizing_step_ms(false, step4, edge4), true), 3072, "red: a long prompt's pieces are sized with the edge too: 3,072 rows");
     // the brief reader: a text prompt of at most whole_rows rows read in pieces; after each piece the edge, or the share when shorter
     check(il::brief_reader(st, 26688, false), "red: 26,688 text rows are a brief reader");
     check(!il::brief_reader(st, 40000, false) && !il::brief_reader(st, 2000, true), "a prompt over whole_rows, and any image request, is not");
@@ -566,9 +614,12 @@ int main() {
     // The cases marked "red (guard)" fail when built with -DPICO_BURST_UNGUARDED (the burst rule without its guards)
     check(!il::burst_for(true, 3, 2, false), "red (guard): a resume is never read whole by a burst (it is already in the batch)");
     check(il::burst_for(false, 3, 0, false), "red (burst): an arrival with others waiting is still part of a burst");
-    check(!il::counts_in_burst(true, false, false, true, false), "red (guard): a resume reading again is not a burst's brief reader");
-    check(!il::counts_in_burst(true, false, false, false, true), "red (guard): a brief reader stuck waiting for the pool does not make every lone arrival a burst");
-    check(il::counts_in_burst(true, false, false, false, false), "a brief reader waiting unbegun counts");
+    check(!il::counts_in_burst(true, false, false, true, false, false), "red (guard): a resume reading again is not a burst's brief reader");
+    check(!il::counts_in_burst(true, false, false, false, true, false), "red (guard): a brief reader stuck waiting for the pool does not make every lone arrival a burst");
+    check(il::counts_in_burst(true, false, false, false, false, false), "a brief reader waiting unbegun counts");
+    // a pulling request queued to encode its images ahead is read whole only once they are encoded (its own read): a burst that read it
+    // whole would meet an image whose pixels are not here and end the request in an error
+    check(!il::counts_in_burst(true, false, false, false, false, true), "a pulling request queued to encode its images ahead is not a burst's brief reader");
     check(!il::brief_whole_pass(true, true, 0.0, 0), "red (guard): no whole read of a queued brief reader during a join (nothing is admitted meanwhile)");
     check(!il::brief_whole_pass(false, true, 120.0, 0), "red (guard): not while the decoders are owed time");
     check(il::brief_whole_pass(false, false, 120.0, 0), "nobody decoding: nothing is owed to anyone");
@@ -637,7 +688,7 @@ int main() {
     check(brief.end_ms < share.end_ms, "sooner than a long prompt's handling (4,877 ms)");
     check(brief.end_ms < 1.9 * c0.piece_ms(26688), "and under 1.9 times its read in one run (2,531 ms)");
   }
-  {  // night 12-09 A6: a crossing's resume queued by run()'s own pass beside one decoder, in a run with no window
+  {  // a crossing's resume queued by run()'s own pass beside one decoder, in a run with no window
     const CrossSeq a = cross_seq(false, false);
     eq(a.run_steps, 1, "red (PICO_WINDOW_V1 + PICO_QUEUED_V1, 8aa2c0d's rules: 7300, the decoder's reservation): the run with no window ends after one step for the queued resume");
     check(a.next1 == il::Next::BeginReader, "red: and the next pass begins the resume's reader");
@@ -653,6 +704,28 @@ int main() {
     eq(c.run2_steps, 7300, "no thrash: a later run with no window that queued nothing is not ended by the waiting resume (can_begin_ask's path)");
     const CrossSeq d = cross_seq(true, true);
     eq(d.run_steps, 1, "control (PICO_OLD_RULES: 7300): beside a front that waits, an arrival is looked at, as before");
+  }
+  // ---- an image request's read beside decoders behaves as a text read of its size (the decoders' gaps beside it are a text read's):
+  // its pieces cost what text pieces cost, and with the encoder beside decode it is a brief reader as text is
+  {
+    il::Settings st;
+    il::Cost c;
+    c.img_row_ms = 0.01;
+    const double step = 60;
+    const int rt = il::piece_rows(st, c, step, true);
+    const int ri = il::piece_rows_img(st, c, step, true, [](int R) { return R; });  // a piece of image rows only
+    check(c.piece_ms(ri, ri) <= c.piece_ms(rt) + 1e-9 && ri < rt,
+          "an image piece's predicted time is at most a text piece's: smaller where its rows are image rows");
+    check(il::piece_rows_img(st, c, step, true, [](int) { return 0; }) == rt, "with no image rows in reach it is the text size");
+    il::Cost o;
+    o.img_row_ms = 0.0;
+    const double k0 = o.k;
+    il::observe_piece(o, 4096, 2048, o.piece_ms(4096) + 20.0);  // 20 ms beyond its text cost over 2,048 image rows
+    check(o.img_row_ms > 0.0 && o.k == k0, "a piece with image rows teaches the image row's cost, not k");
+    il::observe_piece(o, 4096, 0, 1.1 * o.piece_ms(4096));
+    check(o.k > k0, "a text piece teaches k");
+    check(il::brief_reader(st, 2000, true, true) && !il::brief_reader(st, 2000, true, false) && !il::brief_reader(st, 40000, true, true),
+          "with the encoder beside decode an image request of whole_rows or less is a brief reader (its pieces sized with the run's edge, as text's)");
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;

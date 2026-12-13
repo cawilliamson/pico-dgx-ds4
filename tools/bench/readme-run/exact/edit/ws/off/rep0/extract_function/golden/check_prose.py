@@ -11,8 +11,9 @@ import sys
 
 import numpy as np
 
+
 def load_tokenizer():
-    """Return the tokenizer, or None when it can't be loaded."""
+    """Return the HF tokenizer from /models, or None if it can't be loaded."""
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained("/models")

@@ -82,6 +82,62 @@ Encoder on rank 0's box: 0.95 GiB of GPU memory (bf16 weights + activations), ~0
 device memory at ready 11.15 -> 10.31 GiB; the session store reservation (12 GiB on every rank, the smallest offer
 across ranks) and the slot layout are unchanged. Workers are untouched.
 
+### Two images in flight (the encoder's two work areas)
+
+The encoder is split over the four ranks: each rank computes a quarter of every large matrix, and the ranks all-gather the
+finished tensors after each phase (130 gathers an image). The gathers are bandwidth-bound, so the engine runs two images at
+once: while one image's gathers are on the ring, the other image computes.
+
+- **Units.** A unit of two or more whole images is one command (`kCmdVitUnit`, `Model::vision_unit`, `vision/vit_overlap.h`).
+  - Each image computes on its own stream in its own work area, and every gather is on one ring stream.
+  - The turn order is computed from the images alone, so it is the same on every rank: lead 2, 8 gather blocks of 1,024 threads,
+    both measured best.
+  - Every image's rows are byte-equal to the image encoded alone.
+  - A unit is sized at `kov` (0.80 at the start, then measured) of its images' times one after the other. It holds at most 64
+    images and runs at most 600 ms, so a cancel, taken between commands, waits at most that long.
+  - A range of blocks of one large image (beside decoders, when the image alone exceeds the room) is still its own command.
+- **Measured (four GB10s, real weights):** two images take 21-27 % less time than one after the other (27.2 % at 5,625 patches
+  a pair, 24.3 % at 8,649, 21.9 % at 9,189), 8.8 % for a large + small pair.
+- **Memory.** The work area (the store's tenant 3, borrowed from the KV store's groups at the start and held) holds two areas
+  of the largest image, 195.8 MiB each, and the unit's vote sums: three groups of about 178 MiB on each rank (two before). The
+  start floor counts them.
+- **The vote.** The four ranks vote once per unit on every image's merger-1 output (the last tensor every rank holds whole).
+
+### Pulled images in the store (protocol version 8)
+
+A request whose pixels are pulled (`kFlagPixelsPull`) asks the front-end for each image when its read is about to encode
+it. It asks ahead as many images as fit in two of the largest image's pixel bytes (10.8 MB a read: two of the largest
+images, twelve of 39 x 39 patches, and never more than 16 images), so one encode unit beside decoders can take as many small images as its time budget
+allows, and the decoders pay one switch for them, not one every two images. Each rank stores its own quarter (1,280 of the 5,120 columns) of every image row, 819 rows to a store number, and a
+prompt piece that reads image rows exchanges the quarters it needs. The rows are taken image by image as they are encoded,
+not all at the request's begin, and the numbers wholly behind the read go back as it moves on.
+
+- **A read in pieces** reserves, with its line, an allowance for its rows: the rows one piece can reach (the piece's cap
+  and the image across each of its two edges) plus one number. Takes come out of that reservation first, and numbers given
+  back behind the read refill it. So a read that waits for the store's room always has rows to read, or finds the next
+  image's room in its own reservation. It never waits for room against decoders that wait to grow, with or without a disk
+  tier and with any number of decoders.
+- **A read whose images are encoded ahead and then read whole** (interleaving off, `--exact`, or a short prompt the gap
+  rule wants whole while its images are not all here) reads nothing before every image is written. So it reserves every
+  row with its line at its begin, and waits unbegun until that fits. The start floor holds one largest such request alone
+  (one `--max-ctx` line plus numbers_for(`--max-image-rows`)). Under steady load that wait has no bound, as for a long text
+  prompt's line.
+- **The start check** counts what images need before a request comes: one conversation of `--max-ctx`, one largest image
+  request's rows (`--max-image-rows`, a rank's quarters), the encoder's work areas (whole groups of 64 numbers, from
+  `Model::vision_area_mib()`), the Engram cache's groups and the largest window. A pool short of it is refused at start with
+  each term named, never started with no encoder. The work areas are handed over before the Engram cache, and every tenant
+  of the pool leaves one largest image request's rows beside one conversation, so neither the cache nor a later tenant can
+  take what the floor promised. A test start that sends no image passes a small `--max-image-rows`.
+- **The known limit**: the store is full and requests that decode wait for room to grow while a reader waits for its next
+  image's pixels. The room they need is the reader's line reservation for the prompt positions it has not read yet. A text
+  prompt of the same length holds the same reservation, but only for its compute time.
+  - With a disk tier and two or more requests waiting to grow, the standstill parks one on the SSD after 2 s and the others
+    go on.
+  - With one request waiting, or with no disk tier, nothing moves until the pixels come or `--pull-timeout-s` ends the
+    image request: the stall is bounded by the pixel wait. Parking a single waiter would free room nobody needs.
+  - In the same store with no disk tier, a text prompt ends in the long-standing standstill of decoders that wait for each
+    other, so this is no worse in the end.
+
 ## Running it
 
 Each chat-completions request accepts up to **100 images across all messages**, including prior

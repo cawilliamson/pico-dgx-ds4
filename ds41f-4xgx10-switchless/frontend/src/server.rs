@@ -63,18 +63,27 @@ pub struct ServerConfig {
     pub hold: Duration,
     /// vision: the encoder container's address (host:port, --vision-addr), used with `VisionKind::Container`
     pub vision_addr: Option<String>,
-    /// vision: where images are encoded (--vision): `Container` asks `vision_addr` for rows; `Engine` asks the media worker at
-    /// `media_addr` for padded pixels and sends them in the SUBMIT
+    /// vision: where images are encoded (--vision): `Container` asks `vision_addr` for rows; `Engine` asks the media workers at
+    /// `media_addr` for padded pixels: an engine of protocol version 8 pulls them image by image, an older one gets them in the SUBMIT
     pub vision: crate::vision::VisionKind,
-    /// vision: the media worker's address (--media-addr), used with `VisionKind::Engine`
+    /// vision: the media workers' addresses (--media-addr, comma separated: one on each Spark), used with `VisionKind::Engine`; the
+    /// first takes the calls that are not spread (a whole request's pixels for an engine of version 7, video)
     pub media_addr: Option<String>,
-    /// vision: the most rows (image tokens) the images of one request may take together
-    /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
+    /// vision: the most rows (image tokens) the images of one request sent whole may take together (--max-image-rows: an engine of
+    /// protocol version 7, or the encoder container); an engine of version 8 says its own cap (CAPS) and the front-end keeps none. Not
+    /// the engine's --max-image-rows, which is what a pulled request may take there (614,400 by default)
     pub max_image_rows: usize,
-    /// The largest request body taken, in bytes (--max-body-mb); a larger one is answered 413.
+    /// The largest request body taken, in bytes (--max-body-mb, DeepSeek's 48 MiB by default); a larger one is answered 413.
     pub max_body_bytes: usize,
-    /// vision: the most rows the image requests being answered may take together
-    /// (--max-image-rows-in-flight); a request that does not fit is answered 429 with Retry-After
+    /// With image leases (protocol 9), how long any request body may send nothing (--body-idle-s): past it the request ends 408
+    /// and its lease, if any, closes.
+    pub body_idle: Duration,
+    /// With image leases, the least any body must send a second, measured over each `body_idle` from its start and again after
+    /// every wait for a lease's grant (bytes; 0: no minimum).
+    pub body_min_rate: u64,
+    /// vision: the most rows the image requests in flight on the whole-frame paths may hold together (--max-image-rows-in-flight;
+    /// an engine of version 7, the encoder container); a request that does not fit waits for room, first come first served. A pulled
+    /// request is never counted (its images are not held whole)
     pub max_image_rows_in_flight: usize,
     /// The fan tool (`--fan-tool`, src/fans.rs): None, and the dashboard has no COOLING AND CLOCK box
     pub fan_tool: Option<std::path::PathBuf>,
@@ -84,9 +93,6 @@ pub struct ServerConfig {
     /// The most memory the process may hold, in MiB, as the kernel counts it (--front-mib; 0, the default: not watched): over it, idle
     /// sessions are dropped and no image request is taken.
     pub front_mib: usize,
-    /// The most memory the image rows in flight count for against `front_table_mib` (--front-image-mib). With `VisionKind::Engine`
-    /// it is also what one request's pixels may take, counted as the media worker's frames arrive: past it the request is refused (413).
-    pub front_image_mib: usize,
 }
 
 impl ServerConfig {
@@ -94,42 +100,48 @@ impl ServerConfig {
     pub fn image_addr(&self) -> Option<&str> {
         match self.vision {
             crate::vision::VisionKind::Container => self.vision_addr.as_deref(),
-            crate::vision::VisionKind::Engine => self.media_addr.as_deref(),
+            crate::vision::VisionKind::Engine => self.media_addr.as_deref().and_then(|l| l.split(',').map(str::trim).find(|a| !a.is_empty())),
         }
     }
 }
 
 pub const DEFAULT_FRONT_TABLE_MIB: usize = 0;
 pub const DEFAULT_FRONT_MIB: usize = 0;
-pub const DEFAULT_FRONT_IMAGE_MIB: usize = 400;
 /// What the process holds besides its session table and its image rows, in MiB (tokenizer, request bodies, allocator); the memory
 /// cap adds a margin of 10 % over the sum of the three.
 pub const FRONT_BASE_MIB: usize = 107;
 
-/// The session table's bound that follows from the one memory cap `--front-mib`: the cap is (base + table) x 1.1, and the
-/// table's bound holds the image rows in flight too (counted up to `--front-image-mib`, `SessionTable::set_image_bytes`), so the
-/// table is the cap over 1.1 less the base: with every image byte in flight the sessions keep the bound less `image_mib`. 0 (no
-/// cap): 0 (no bound). Never less than 16 MiB more than the image rows, so that a small cap bounds the table instead of switching
-/// its bound off.
-pub fn table_mib_from_front(front_mib: usize, image_mib: usize) -> usize {
+/// The session table's bound that follows from the one memory cap `--front-mib`: the cap is (base + table) x 1.1. The images are not in
+/// it: on an engine of protocol 9 their memory is lent per request (the memory lend), and the governor reads the process apart from
+/// them. 0 (no cap): 0 (no bound). Never less than 16 MiB, so that a small cap bounds the table instead of switching its bound off.
+pub fn table_mib_from_front(front_mib: usize) -> usize {
     if front_mib == 0 {
         return 0;
     }
-    (front_mib * 10 / 11).saturating_sub(FRONT_BASE_MIB).max(image_mib + 16)
+    (front_mib * 10 / 11).saturating_sub(FRONT_BASE_MIB).max(16)
 }
 /// How often the process's memory is read against `front_mib`.
 pub const FRONT_WATCH_EVERY: Duration = Duration::from_secs(10);
 
-/// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
-/// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
-pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
+/// The default body limit: DeepSeek's 48 MiB (api-docs.deepseek.com/guides/vision, "Request body size"), which holds a 1M-token
+/// prompt several times over; a larger body is answered 413 (DeepSeek's "Request Too Large"). --max-body-mb raises it; see
+/// docs/vision.md for what a large body costs in memory.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 48 << 20;
+/// How long a body read under a lease may send nothing (--body-idle-s): DeepSeek answers a too slow upload 408.
+pub const BODY_IDLE_S: u64 = 30;
+/// `--body-min-kib-s`'s default: 16 KiB/s (128 kbit/s; a 48 MiB body takes at most 51 minutes at it).
+pub const BODY_MIN_KIB_S: u64 = 16;
 
 pub struct App {
     pub cfg: ServerConfig,
     pub tok: Arc<Tokenizer>,
     pub engine: EngineClient,
     pub gate: Arc<Gate>,
-    /// vision: the rows held by the image requests in flight (text requests never touch it)
+    /// vision: what the image requests in flight hold, and whether image requests are taken (text requests never touch it)
+    pub image_mem: Arc<crate::vision::ImageMemory>,
+    /// vision: the media workers (--media-addr), which a pulled request's PLAN and PIXELS calls are spread over
+    pub workers: Arc<crate::vision::Workers>,
+    /// vision: the rows held by the image requests in flight on the whole-frame paths (--max-image-rows-in-flight)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
     /// The Sparks' fan profile, through the fan tool (none without `--fan-tool`)
     pub fans: crate::fans::Fans,
@@ -184,17 +196,20 @@ impl App {
         let dsml_id = tok.token_id(crate::encoding::DSML);
         let repair = crate::repair::LoopRepair::new(cfg.loop_repair, cfg.loop_repair_file.clone());
         let gate = Gate::new(cfg.hold);
+        let image_mem = crate::vision::ImageMemory::new();
+        let workers = Arc::new(crate::vision::Workers::new(if cfg.vision == crate::vision::VisionKind::Engine { cfg.media_addr.as_deref() } else { None }));
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        image_rows.set_pixels(cfg.vision == crate::vision::VisionKind::Engine);
         let fans = crate::fans::Fans::new(cfg.fan_tool.clone());
         let mut table = SessionTable::new(256, 16 << 20);
-        table.set_byte_limits(cfg.front_table_mib << 20, cfg.front_image_mib << 20);
+        table.set_byte_limits(cfg.front_table_mib << 20, usize::MAX);
         table.defer_limits();
         let app = Arc::new(App {
             cfg,
             tok,
             engine,
             gate,
+            image_mem,
+            workers,
             image_rows,
             fans,
             sessions: Mutex::new(table),
@@ -205,7 +220,31 @@ impl App {
             repair,
             ends: Default::default(),
         });
+        {
+            // version 9: at every connect the engine says the sessions it holds; the table forgets the others before any request
+            // is planned (an engine that started without its kept sessions would read a session it lost cold)
+            let weak = Arc::downgrade(&app);
+            app.engine.on_held(Arc::new(move |held: &[u64]| {
+                if let Some(app) = weak.upgrade() {
+                    app.engine_holds(held);
+                }
+            }));
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            // protocol 9: every LEASES_EVERY each media worker gets the leases this front-end holds open,
+            // and drops a record the list left out twice running (a lease whose end call was lost)
+            let weak = Arc::downgrade(&app);
+            rt.spawn(async move {
+                let mut every = tokio::time::interval_at(tokio::time::Instant::now() + crate::vision::LEASES_EVERY, crate::vision::LEASES_EVERY);
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    every.tick().await;
+                    let Some(app) = weak.upgrade() else { return };
+                    if app.engine.speaks_lease() && !app.workers.is_empty() {
+                        crate::vision::send_open_leases(&app.workers, &app.engine.open_lease_ids());
+                    }
+                }
+            });
             let (weak, mut rx) = (Arc::downgrade(&app), app.engine.watch_info());
             rt.spawn(async move {
                 loop {
@@ -241,10 +280,22 @@ impl App {
         self.cfg.ablit_alias.then(|| format!("{}-ablit", self.cfg.model_name))
     }
 
+    /// The table forgets every session the engine does not hold (`held`: the sessions it said it holds at its connect).
+    pub fn engine_holds(&self, held: &[u64]) {
+        let gone = self.sessions.lock().unwrap().engine_holds(held);
+        if gone > 0 {
+            eprintln!("session table: {gone} sessions the engine does not hold forgotten (it holds {})", held.len());
+        }
+    }
+
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
-    /// conversations: what happened, for the log.
+    /// conversations: what happened, for the log. Of an engine already connected that said the sessions it holds, only those stay.
     pub fn load_sessions(&self, path: &std::path::Path, max_age_s: u64) -> String {
-        match self.sessions.lock().unwrap().load(path, max_age_s) {
+        let loaded = self.sessions.lock().unwrap().load(path, max_age_s);
+        if let (Ok(_), Some(held)) = (&loaded, self.engine.held()) {
+            self.engine_holds(&held);
+        }
+        match loaded {
             Ok(n) => format!("session table: {n} sessions from {}", path.display()),
             Err(e) if e.is_empty() => format!("session table: none saved at {}", path.display()),
             Err(e) => format!("session table: none taken ({e})"),
@@ -351,13 +402,13 @@ impl App {
         });
     }
 
-    /// The process holds `rss` bytes: over `--front-mib`, idle sessions are dropped (and released on the engine; see
-    /// `session::Governor` for when it stops), the allocator gives back what it can, and image requests are refused until a
-    /// later reading is under the limit.
+    /// The process holds `rss` bytes: over the sessions' share of `--front-mib` (read without the images in flight, which have their
+    /// own budget: `sessions_reading`), idle sessions are dropped (and released on the engine; see `session::Governor` for when it
+    /// stops) and the allocator gives back what it can. Image requests are never refused here: they wait for room in their own
+    /// budget.
     pub(crate) fn govern(&self, rss: usize) {
-        let limit = self.cfg.front_mib << 20;
+        let (rss, limit) = sessions_reading(rss, self.image_mem.image_bytes(), self.cfg.front_mib << 20, 0);
         let g = self.governor.lock().unwrap().step(&mut self.sessions.lock().unwrap(), rss, limit);
-        self.image_rows.set_refusing(g.over);
         for s in &g.released {
             self.engine.release(*s);
         }
@@ -440,48 +491,68 @@ fn refused(r: Refused) -> ApiError {
     ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg)
 }
 
-/// What a request refused for the image rows in flight is told to wait before it tries again: image
-/// requests take seconds (about half a second per full-size image to encode, then the prefill).
-const IMAGE_RETRY_AFTER_S: u64 = 5;
+/// The CAPS of the engine when a request with images goes the pulled way now (`--vision engine`, media workers, an engine of protocol
+/// version 8 that said its CAPS); None: it goes whole (an engine of version 7, the encoder container).
 
-/// The limit on image work in flight (--max-image-rows-in-flight). The cap on one request's rows
-/// (--max-image-rows) bounds one request; several at once multiply it, on a box where running out of
-/// memory hangs rank 0. So a request with images takes its share of a budget of rows before anything
-/// is done for it (before the encoder, the read of the rows and the engine), and gives it back when
-/// it ends: answered, failed or abandoned by its client. What it will take is not known until the
-/// encoder has answered, so it first holds the most its images can take (1100 rows each, at most the
-/// request cap), and from the encoder's answer on what they do take. A clip's frames are image parts
-/// by the time a request gets here (video.rs), so they are counted like any other image; the decoding
-/// before that is one clip at a time in the encoder.
-///
-/// A request that does not fit is refused at once: 429 with Retry-After. It is not queued, because a
-/// waiting request is its body held in memory (megabytes of inline images each) for as long as the
-/// ones ahead of it take, and that queue would need a bound and a time limit of its own; the clients'
-/// SDKs retry a 429 after Retry-After by themselves. A text request has no images and is never
-/// counted, delayed or refused here. The refusal is its message: the route answers it as a 429
-/// `rate_limit_error` in its own protocol's error shape, with Retry-After (recipe_routes.rs `serve`).
-pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), String> {
-    if p.images.is_empty() {
-        return Ok(());
+pub(crate) fn pull_caps(app: &App, info: &crate::protocol::HelloEngine) -> Option<crate::protocol::Caps> {
+    if !configured_to_pull(app) || info.version < crate::protocol::VERSION_PULL {
+        return None;
     }
-    if budget.refusing() {
-        eprintln!("front-end memory is over its limit (--front-mib): a request with {} images and video frames is answered 429", p.images.len());
-        return Err("the front-end is over its memory limit (--front-mib) and takes no image requests until it is under; try again in a few seconds".into());
+    app.engine.caps()
+}
+
+/// Whether the configuration sends images the pulled way (`--vision engine` with media workers), whatever engine is connected now.
+pub(crate) fn configured_to_pull(app: &App) -> bool {
+    app.cfg.vision == crate::vision::VisionKind::Engine && !app.workers.is_empty()
+}
+
+/// The images and video frames a request may carry on the way it would go now: the engine's CAPS up to DeepSeek's 600 when it pulls,
+/// the whole frame's 100 when it goes whole. While no engine is connected (a restart, a reconnect) the configuration's way: 600 when
+/// it is set to pull; `start_images` checks again with the engine's own version once the request has passed the gate.
+pub(crate) fn image_limit(app: &App) -> usize {
+    match app.engine.info() {
+        Some(i) => crate::vision::image_limit(pull_caps(app, &i)),
+        None if configured_to_pull(app) => crate::vision::MAX_IMAGES,
+        None => crate::vision::MAX_FRAME_IMAGES,
     }
-    let rows = crate::vision::rows_estimate(p.images.len(), cfg.max_image_rows);
-    match budget.reserve(rows) {
-        Ok(held) => {
-            p.rows_held = Some(held);
-            Ok(())
-        }
-        Err(in_flight) => {
-            eprintln!("image rows in flight: {in_flight} of {}; a request with {} images and video frames (up to {rows} rows) is answered 429", budget.max(), p.images.len());
-            Err(format!(
-                "too much image work in flight: the image requests being answered hold {in_flight} of {} image tokens (--max-image-rows-in-flight) and this request's {} images and video frames may take up to {rows}; try again in a few seconds",
-                budget.max(),
-                p.images.len()
-            ))
-        }
+}
+
+/// The refusal of a request with `n` images and video frames over `image_limit`, naming why the limit is what it is.
+pub(crate) fn too_many_images(app: &App, n: usize) -> Option<String> {
+    let limit = image_limit(app);
+    if n <= limit {
+        return None;
+    }
+    let info = app.engine.info();
+    Some(if limit >= crate::vision::MAX_IMAGES {
+        format!("at most {limit} images per request")
+    } else if info.as_ref().is_some_and(|i| pull_caps(app, i).is_some()) {
+        format!("at most {limit} images and video frames per request (the engine's limit)")
+    } else {
+        format!(
+            "at most {} images and video frames per request with this engine (protocol version {}; {} take an engine of version {})",
+            limit,
+            info.map_or(0, |i| i.version),
+            crate::vision::MAX_IMAGES,
+            crate::protocol::VERSION_PULL
+        )
+    })
+}
+
+/// What the --front-mib governor reads: the process's memory without the images in flight (`image_bytes`), against the line less
+/// the images' own budget (`image_budget`): the sessions and the rest of the process have their share, the images theirs, so one
+/// user's images never make the governor drop another user's conversation.
+pub(crate) fn sessions_reading(rss: usize, image_bytes: usize, front: usize, image_budget: usize) -> (usize, usize) {
+    (rss.saturating_sub(image_bytes), front.saturating_sub(image_budget))
+}
+
+/// A request with images takes its share of the image memory (`ImageMemory`) before anything is done for it, and gives it back when it
+/// ends: answered, failed or abandoned by its client. Nothing is refused here: DeepSeek's limits bound each request (600 images, 32
+/// MiB an image, 64 MiB a request), the request waits at its start for room in the images' own budget (`start_images`,
+/// `ImageHeld::admit`), and the engine's admission decides what runs and when. Text requests are never counted or delayed here.
+pub(crate) fn hold_images(mem: &Arc<crate::vision::ImageMemory>, p: &mut Prepared) {
+    if !p.images.is_empty() {
+        p.image_held = Some(mem.hold());
     }
 }
 
@@ -644,11 +715,14 @@ pub struct Prepared {
     /// besides EOS, unless ignore_eos
     pub stop_ids: Vec<u32>,
     pub ignore_eos: bool,
-    /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
-    pub images: Vec<Value>,
-    /// vision: this request's share of the image rows in flight (`hold_image_rows`), given back when
-    /// the request ends, however it ends; None for text
-    pub rows_held: Option<crate::vision::RowsHeld>,
+    /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text. Shared: a pulled request's
+    /// images (vision::PulledImages) read them for the request's life.
+    pub images: Arc<Vec<Value>>,
+    /// vision: this request's share of the image memory (`hold_images`), given back when the request ends, however it ends; None for text
+    pub image_held: Option<crate::vision::ImageHeld>,
+    /// protocol 9: the request's memory lease (staged after its body's scan found image parts, or before its read for a body over
+    /// T_read); None for text, and on an engine that lends nothing
+    pub lease: Option<Arc<crate::lease::Lease>>,
     /// The served name the request asked for, which the response's `model` echoes.
     pub model: String,
     /// What the dashboard calls the request's key: the request's `user` field, else `api`.
@@ -809,6 +883,8 @@ struct Gen {
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
+    /// a whole image request's share of the rows in flight on the whole paths, given back when it ends (None: text, pulled)
+    _rows: Option<crate::vision::RowsHeld>,
     req_id: u64,
     session_id: u64,
     /// The prompt as it went (a request with images: its placeholders expanded, one per row), for the session table and for
@@ -869,7 +945,9 @@ struct Gen {
     completion_before: usize,
     cached_before: Option<u32>,
     held: Vec<u32>,
-    repair_images: Option<Vec<u8>>,
+    repair_images: Option<RepairImages>,
+    /// protocol 9: the lease's final F, E and W, for a Loop Repair follow-up's own lease (it pulls the same images again)
+    lease_final: Option<(u64, u64, u64)>,
     /// For the log line: how long this request held the session table's lock, its plan's turns and its finish.
     lock_held: Duration,
     /// Who cut the reply short, when the front did (a stop string, the loop guard, a follow-up that could not go), and why; None: the
@@ -1021,6 +1099,36 @@ struct Retry {
     max_tokens: u32,
 }
 
+/// What Loop Repair's follow-up of a request with images sends of them (it carries its whole prompt, so its images go again). A pulled
+/// request: its small image part (spans and grids) and the same images for the engine's PULLs, which pull only what the follow-up's
+/// read lacks. A request sent whole (an engine of protocol version 7, or the encoder container): its images read again from their
+/// records, which must give the same rows and hashes; no copy of the pixels or rows is held for it.
+enum RepairImages {
+    Pulled { part: Vec<u8>, source: Arc<crate::vision::PulledImages> },
+    Whole { records: Arc<Vec<Value>>, starts: Vec<u32>, rows: Vec<u32>, hashes: Vec<u64> },
+}
+
+/// How long one PLAN call may take (a URL's download is the worker's, at most DeepSeek's 60 s, then its check) and one PIXELS call (one
+/// image's decode). The worker is told each call's time and drops a call past it.
+const PLAN_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+const PIXELS_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The image part of a request sent whole, read again from its records for its follow-up: the same images must give the same rows and
+/// hashes (an http(s) image fetched again may have changed: then the follow-up does not go).
+async fn whole_part_again(app: &Arc<App>, records: &[Value], starts: &[u32], rows: &[u32], hashes: &[u64]) -> Result<Vec<u8>, String> {
+    let addr = app.cfg.image_addr().ok_or("no image encoder")?.to_string();
+    let timeout = Duration::from_secs(90 + 20 * records.len().saturating_sub(1) as u64);
+    let enc = if app.cfg.vision == crate::vision::VisionKind::Engine {
+        crate::vision::encode_pixels(&addr, records, timeout, app.cfg.max_image_rows).await?
+    } else {
+        crate::vision::encode(&addr, records, timeout, app.cfg.max_image_rows).await?
+    };
+    if enc.rows != rows || enc.hashes != hashes {
+        return Err("the request's images read again are not the ones that went".into());
+    }
+    Ok(crate::vision::payload(starts, enc))
+}
+
 /// A generation that ended in failure: the HTTP status it is answered with, the error type and the text.
 #[derive(Debug, PartialEq)]
 pub(crate) struct GenError {
@@ -1158,7 +1266,7 @@ impl Gen {
                     }
                     // the images go with a follow-up only while the reasoning can still loop
                     if self.repair_images.is_some() && !self.repairing && (self.stopped.is_some() || !self.in_reasoning()) {
-                        self.repair_images = None;
+                        drop(self.repair_images.take()); // the request's own source keeps them to its end
                     }
                     if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.ids.is_empty() || r.tail.is_some()) {
                         return None;
@@ -1573,6 +1681,8 @@ impl Gen {
             return Err(NO_BUDGET.into()); // the request's max_tokens is used up: no follow-up, the reply ends at its length
         }
         let with_images = !self.images.is_empty();
+        let mut pulls: Option<Arc<dyn crate::engine::PixelSource>> = None;
+        let mut follow_lease: Option<Arc<crate::lease::Lease>> = None; // protocol 9: the follow-up's lease, admitted once its SUBMIT is sent
         let n_prompt = self.n_prompt;
         let continues = tail.filter(|t| !with_images && t.epoch != 0 && t.n_hist as usize >= n_prompt);
         let mut whole_prompt = None;
@@ -1596,7 +1706,29 @@ impl Gen {
                     w
                 };
                 if with_images {
-                    submit.images = Some(self.repair_images.take().ok_or("the request's images are no longer held")?);
+                    match self.repair_images.take().ok_or("the request's images are no longer held")? {
+                        RepairImages::Pulled { part, source } => {
+                            // the engine must still pull: one of version 7 would close the connection at the flag
+                            if self.app.engine.caps().is_none() {
+                                return Err("the engine no longer pulls images; the follow-up does not go".into());
+                            }
+                            submit.images = Some(part);
+                            // protocol 9: the follow-up is a request of its own and runs under its own lease, of the first's final size: the
+                            // one that has held the kept images since the first read's end, else a new one; its pixel calls
+                            // name it, and its own read's end lets the images go
+                            if let (true, Some((f, e, w))) = (self.app.engine.speaks_lease(), self.lease_final) {
+                                let l = crate::lease::Lease::open(&self.app.engine, f).await?;
+                                l.finalize(f, e, w).await?;
+                                submit.req_id = l.req_id;
+                                follow_lease = Some(l.clone());
+                                source.follow_up_runs_under(l);
+                            }
+                            pulls = Some(source as Arc<dyn crate::engine::PixelSource>);
+                        }
+                        RepairImages::Whole { records, starts, rows, hashes } => {
+                            submit.images = Some(whole_part_again(&self.app, &records, &starts, &rows, &hashes).await?);
+                        }
+                    }
                 }
                 submit.prefix = None;
                 submit.prefix_hint = (prompt.len() + self.held.len() - 1) as u32;
@@ -1614,7 +1746,10 @@ impl Gen {
             submit.seed = submit.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         }
         let meta = ReqMeta { prompt_tokens: n_total as u32, ..meta };
-        let (req_id, rx) = self.app.engine.submit(submit, meta)?;
+        let (req_id, rx) = self.app.engine.submit_with(submit, meta, pulls)?;
+        if let Some(l) = &follow_lease {
+            l.admitted();
+        }
         if let Some(w) = whole_prompt {
             // the session's cuts come from the whole prompt that went
             self.from = Cut::START;
@@ -1732,7 +1867,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
-        t.set_image_bytes(app.image_rows.image_bytes());
+        t.set_image_bytes(app.image_mem.image_bytes());
     }
     let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit, Vec::new()).await?;
     let lock_held = plan.lock_held;
@@ -1791,6 +1926,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
+        _rows: None,
         req_id,
         session_id,
         prompt: p.prompt.clone(),
@@ -1816,6 +1952,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         cached_before: None,
         held: Vec::new(),
         repair_images: None,
+        lease_final: None,
         lock_held,
         ender: None,
         hold_end: false,
@@ -1859,40 +1996,98 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
     let pixels = app.cfg.vision == crate::vision::VisionKind::Engine;
-    let enc = if pixels {
-        crate::vision::encode_pixels_counted(&addr, &p.images, image_timeout, app.cfg.max_image_rows, if app.cfg.front_image_mib == 0 { usize::MAX } else { app.cfg.front_image_mib << 20 }, p.rows_held.as_ref()).await
-    } else {
-        crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await
+    // an engine of protocol version 8 that said its CAPS pulls the images, up to its CAPS and DeepSeek's 600; any other gets them
+    // whole, under the whole frame's limits (100 images, --max-image-rows, the frame stage). The route checked the same before the
+    // request's stream opened; checked again here, as the engine may have changed since.
+    let caps = pull_caps(app, &info);
+    if let Some(e) = too_many_images(app, p.images.len()) {
+        return Err(bad(e));
     }
-    .map_err(|e| {
-        if pixels && crate::vision::is_too_large(&e) {
+    // the request's inline records counted (no budget in the front-end: the memory lend; on protocol 9 the lease holds them); the
+    // first while it is full; its URL images reserve nothing here: each URL call takes its room just before it is sent
+    // (vision::plan_images); text never waits here, and nothing is refused
+    if let Some(h) = &p.image_held {
+        h.admit(crate::vision::admission_bytes(&p.images)).await;
+    }
+    // a whole request holds its share of the rows in flight on those paths (--max-image-rows-in-flight) from here to its end: the most
+    // its images can take until the worker has said what they do take. Over the bound it waits for room, first come first served,
+    // never refused; a client that leaves drops this wait with its request (server_cancel_test, recipe_routes.rs `stream`).
+    let rows_held = if caps.is_none() {
+        let rows = crate::vision::rows_estimate(p.images.len(), app.cfg.max_image_rows);
+        Some(match app.image_rows.try_reserve(rows) {
+            Some(h) => h,
+            None => {
+                eprintln!("a whole image request ({} images and video frames, up to {rows} rows) waits for room: {} of {} rows in flight (--max-image-rows-in-flight)", p.images.len(), app.image_rows.in_flight(), app.image_rows.max());
+                app.image_rows.reserve(rows).await
+            }
+        })
+    } else {
+        None
+    };
+    let answer = |e: String| {
+        if crate::vision::is_too_large(&e) {
             ApiError(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error".into(), e)
         } else if crate::vision::is_request_error(&e) {
             bad(e)
         } else {
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)
         }
-    })?;
+    };
+    let mut source: Option<Arc<crate::vision::PulledImages>> = None;
+    // protocol 9: the request's memory lease (staged when its body's scan found image parts; opened here otherwise, from its records)
+    let lease = match (&caps, app.engine.speaks_lease() && pixels) {
+        (Some(_), true) => match &p.lease {
+            Some(l) => Some(l.clone()),
+            None => Some(crate::lease::Lease::open(&app.engine, p.images.iter().map(crate::vision::record_bytes).sum::<usize>() as u64).await.map_err(answer)?),
+        },
+        _ => None,
+    };
+    let enc = if let Some(caps) = caps {
+        // PLAN of every image over the workers (the files checked, DeepSeek's limits, the engine's rows); the pixels come as it pulls them
+        let t0 = Instant::now();
+        let planned = crate::vision::plan_images_under(&app.workers, &p.images, PLAN_CALL_TIMEOUT, caps.max_image_rows, p.image_held.as_ref(), lease.as_ref())
+            .await
+            .map_err(answer)?;
+        let mut enc = crate::vision::pull_part(&planned);
+        enc.ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut src = crate::vision::PulledImages::new(app.workers.clone(), p.images.clone(), planned, PIXELS_CALL_TIMEOUT).with_memory(app.image_mem.clone());
+        if let Some(l) = &lease {
+            src = src.with_lease(l.clone());
+        }
+        source = Some(Arc::new(src));
+        enc
+    } else if pixels {
+        crate::vision::encode_pixels_counted(&addr, &p.images, image_timeout, app.cfg.max_image_rows, usize::MAX, p.image_held.as_ref())
+            .await
+            .map_err(answer)?
+    } else {
+        crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(answer)?
+    };
     let (text, ats) = crate::vision::expand_text(&p.prompt, &enc.rows).map_err(bad)?;
     let keys: Vec<ImageKey> = (0..ats.len()).map(|i| ImageKey { at: ats[i], rows: enc.rows[i], hash: enc.hashes[i] }).collect();
     let ablit = p.ablit.unwrap_or(false);
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
-        t.set_image_bytes(app.image_rows.image_bytes());
+        t.set_image_bytes(app.image_mem.image_bytes());
     }
     let (plan, planned) = plan_owned(app, text.clone(), ablit, keys.clone()).await?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
-    // the encoder has said what the images really take: hold that, not the estimate
-    if let Some(held) = &p.rows_held {
-        held.shrink_to(n_rows as usize);
-        if enc.pixels {
-            held.set_pixel_bytes(enc.data.len());
+    // a whole request holds the rows its images do take from here, no longer the most they could
+    if let Some(r) = &rows_held {
+        r.shrink_to(n_rows as usize);
+    }
+    // what the request holds from here: the container's rows, or the pixel part (a pulled request's images are counted by their plan)
+    if let Some(held) = &p.image_held {
+        if !enc.pixels {
+            held.set_bytes(n_rows as usize * crate::vision::IMAGE_ROW_BYTES);
+        } else if !enc.pull {
+            held.set_bytes(enc.data.len());
         }
     }
     {
         // the table's cap sees the pixels now held
-        app.sessions.lock().unwrap().set_image_bytes(app.image_rows.image_bytes());
+        app.sessions.lock().unwrap().set_image_bytes(app.image_mem.image_bytes());
     }
     let ctx = info.max_context as usize;
     let describe = plan.describe(text.text.len());
@@ -1920,6 +2115,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | if enc.pixels { crate::protocol::FLAG_PIXELS } else { crate::protocol::FLAG_IMAGES }
+            | if enc.pull { crate::protocol::FLAG_PIXELS_PULL } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
             | if ablit { FLAG_ABLIT } else { 0 },
@@ -1932,22 +2128,45 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     };
     let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: ids.len() as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
-    let payload = crate::vision::payload(&starts, enc); // the encoder's buffer itself, not a copy
     let start = parser_start(p.reasoning_first);
-    // Loop Repair: a reply that starts in its reasoning keeps its images until the reasoning ends, for a follow-up (which carries them)
-    let repair_images = (app.repair.on() && start == ThinkingMode::Thinking).then(|| payload.clone());
-    let submit = Submit { prompt: ids.clone(), images: Some(payload), ..template };
-    let (req_id, rx) = match app.engine.submit(submit, meta) {
+    // Loop Repair: a reply that starts in its reasoning keeps what its follow-up (which carries its images) needs, until the reasoning
+    // ends: a pulled request's small part and its images, or a whole request's records (read again if a follow-up goes)
+    let keep = app.repair.on() && start == ThinkingMode::Thinking;
+    let whole = (keep && source.is_none())
+        .then(|| RepairImages::Whole { records: p.images.clone(), starts: starts.clone(), rows: enc.rows.clone(), hashes: enc.hashes.clone() });
+    let payload = crate::vision::payload(&starts, enc); // the encoder's buffer itself, not a copy
+    let repair_images = match &source {
+        Some(src) if keep => Some(RepairImages::Pulled { part: payload.clone(), source: src.clone() }),
+        _ => whole,
+    };
+    let mut submit = Submit { prompt: ids.clone(), images: Some(payload), ..template };
+    let mut lease_final = None;
+    if let (Some(l), Some(src)) = (&lease, &source) {
+        // the final size right before the SUBMIT, which carries the lease's id: F its records, its URL images'
+        // bytes and two pixel answers on their way; E the engine's pull window; W the largest pixel call (one a request on each worker)
+        let planned = src.planned_sizes();
+        let f = p.images.iter().map(crate::vision::record_bytes).sum::<usize>() as u64 + planned.0 + 2 * crate::charge::OUT;
+        let e = caps.map_or(0, |c| c.pull_window_bytes);
+        l.finalize(f, e, planned.1).await.map_err(answer)?;
+        lease_final = Some((f, e, planned.1));
+        submit.req_id = l.req_id;
+    }
+    let pulls = source.map(|s| s as Arc<dyn crate::engine::PixelSource>);
+    let (req_id, rx) = match app.engine.submit_with(submit, meta, pulls) {
         Ok(x) => {
             planned.sent();
+            if let Some(l) = &lease {
+                l.admitted(); // from here the engine ends the lease at the request's end
+            }
             x
         }
         Err(e) => return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)), // `planned` gives the session up
     };
-    eprintln!("req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; plan: {describe}");
+    eprintln!("req {req_id} images: {n_images} ({n_rows} rows), {} {encoder_ms:.0} ms; plan: {describe}", if caps.is_some() { "pulled; planned in" } else { "encoder" });
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
+        _rows: rows_held,
         req_id,
         session_id,
         prompt: text,
@@ -1973,6 +2192,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         cached_before: None,
         held: Vec::new(),
         repair_images,
+        lease_final,
         lock_held: plan_lock,
         ender: None,
         hold_end: false,
@@ -2068,11 +2288,12 @@ pub(crate) mod tests {
             media_addr: None,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            body_idle: Duration::from_secs(BODY_IDLE_S),
+            body_min_rate: BODY_MIN_KIB_S << 10,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
             fan_tool: None,
             front_table_mib: DEFAULT_FRONT_TABLE_MIB,
             front_mib: DEFAULT_FRONT_MIB,
-            front_image_mib: DEFAULT_FRONT_IMAGE_MIB,
         }
     }
 
@@ -2138,22 +2359,20 @@ pub(crate) mod tests {
 
     #[test]
     fn the_table_bound_follows_the_one_memory_cap() {
-        // the bound holds the image rows in flight (set_image_bytes counts them against it): with all 400 MiB of them in flight the
-        // sessions keep 256, the formula's example (30M tokens at 8.8 B a token); taking the rows out here as well counted them twice
-        assert_eq!(table_mib_from_front(840, 400), 656, "840 MiB: 256 for the sessions with every image byte in flight");
-        assert_eq!(table_mib_from_front(0, 400), 0, "no cap, no derived bound");
-        assert_eq!(table_mib_from_front(300, 400), 416, "a cap under the base and the image rows still leaves the sessions 16 MiB");
-        assert_eq!(table_mib_from_front(1100, 400), 893);
+        // the memory lend: the images are no budget of the front-end (lent per request on protocol 9): the table is the cap over 1.1
+        // less the base (840: the sessions' 656)
+        assert_eq!(table_mib_from_front(840), 656);
+        assert_eq!(table_mib_from_front(0), 0, "no cap, no derived bound");
+        assert_eq!(table_mib_from_front(100), 16, "a cap under the base still leaves the sessions 16 MiB");
     }
 
+    /// The --front-mib governor reads the process without the images it holds (counted: lent per request): one user's images in
+    /// flight never make it drop another user's sessions.
     #[test]
-    fn images_in_flight_do_not_push_out_sessions_the_cap_leaves_room_for() {
-        // the live flags (--front-mib 840, the default 400 MiB of image rows): 250 MiB of sessions and 250 MiB of images in
-        // flight fit (107 + 500) x 1.1 = 668 MiB < 840, so nothing may be evicted
-        let mut t = crate::session::SessionTable::new(1 << 20, 1 << 40);
-        t.set_byte_limits(table_mib_from_front(840, 400) << 20, 400 << 20);
-        t.set_image_bytes(250 << 20);
-        assert!(t.bytes() + (250 << 20) <= table_mib_from_front(840, 400) << 20, "room for 250 MiB of sessions beside the images");
+    fn the_governor_reads_the_sessions_without_the_images() {
+        let mib = 1 << 20;
+        assert_eq!(sessions_reading(1010 * mib, 450 * mib, 840 * mib, 0), (560 * mib, 840 * mib), "560 of 840: under");
+        assert_eq!(sessions_reading(900 * mib, 0, 840 * mib, 0), (900 * mib, 840 * mib), "no images: the sessions alone over 840");
     }
 
     /// A request's Prepared as the image limits read it: `images` image records (a text request: none).
@@ -2173,8 +2392,9 @@ pub(crate) mod tests {
             stops: Vec::new(),
             stop_ids: Vec::new(),
             ignore_eos: false,
-            images: vec![json!({"type": "image", "url": "data:image/png;base64,AAAA"}); images],
-            rows_held: None,
+            images: Arc::new(vec![json!({"type": "image", "url": "data:image/png;base64,AAAA"}); images]),
+            image_held: None,
+            lease: None,
             model: "m".into(),
             key_label: "api".into(),
             ablit: None,
@@ -2188,78 +2408,24 @@ pub(crate) mod tests {
         recipe_routes::tests::answer(cfg, req).map(|a| a.images)
     }
 
+    /// The image memory counts what each request holds now and gets every count back at its end (any number of requests: no cap of
+    /// requests or rows of its own here; the whole paths' rows in flight wait in `start_images`, tested end to end in
+    /// server_pixels_test `whole_requests_wait_for_room_in_the_rows_in_flight` and `a_pulled_request_is_never_refused_for_rows_in_flight`).
     #[test]
-    fn image_requests_are_refused_while_the_process_is_over_its_memory_limit() {
-        use crate::vision::{RowsInFlight, DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT};
-        let mut cfg = cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
-        let budget = RowsInFlight::new(DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT);
-        budget.set_refusing(true);
-        let mut img = prepared(1);
-        let refusal = hold_image_rows(&cfg, &budget, &mut img).unwrap_err();
-        assert!(refusal.starts_with("the front-end is over its memory limit (--front-mib)"), "{refusal}");
-        assert_eq!(budget.in_flight(), 0, "it holds nothing");
-        let mut text = prepared(0);
-        assert!(hold_image_rows(&cfg, &budget, &mut text).is_ok(), "text is never refused here");
-        budget.set_refusing(false);
-        assert!(hold_image_rows(&cfg, &budget, &mut img).is_ok());
-    }
-
-    #[test]
-    fn image_rows_in_flight_are_limited() {
-        use crate::vision::{RowsInFlight, DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT, MAX_IMAGE_ROWS};
-        let mut cfg = cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
-        assert_eq!(cfg.max_image_rows_in_flight, 80_000, "the default: two requests at the default request cap");
-        let budget = RowsInFlight::new(DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT);
-        // a request with images holds the most they can take: 1100 rows each, at most the request cap
-        let mut one = prepared(1);
-        hold_image_rows(&cfg, &budget, &mut one).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), MAX_IMAGE_ROWS);
-        let mut a = prepared(100);
-        hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), MAX_IMAGE_ROWS + 40_000);
-        drop(one);
-        // two full requests fit; the third is refused at once (the route's 429 with Retry-After), and it holds nothing
-        let mut b = prepared(40);
-        hold_image_rows(&cfg, &budget, &mut b).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), 80_000);
-        for n in [1, 40, 100] {
-            let mut c = prepared(n);
-            let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
-            assert!(refusal.starts_with("too much image work in flight"), "{refusal}");
-            assert!(c.rows_held.is_none());
+    fn the_image_memory_counts_each_request_and_gives_it_back() {
+        let mem = crate::vision::ImageMemory::new();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let mut p = prepared(600);
+            hold_images(&mem, &mut p);
+            p.image_held.as_ref().unwrap().set_bytes(64 << 20);
+            held.push(p);
         }
-        assert_eq!(budget.in_flight(), 80_000);
-        // a text request is never counted or refused, however full the budget is
-        let mut text = prepared(0);
-        assert!(hold_image_rows(&cfg, &budget, &mut text).is_ok() && text.rows_held.is_none());
-        assert_eq!(budget.in_flight(), 80_000);
-        // once the encoder has answered, a request holds what its images take, and others fit again
-        a.rows_held.as_ref().unwrap().shrink_to(38_300);
-        assert_eq!(budget.in_flight(), 78_300);
-        let mut d = prepared(1);
-        hold_image_rows(&cfg, &budget, &mut d).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), 79_400);
-        // a request that ends (answered, failed, or its client gone: the request is dropped) gives its rows back
-        drop(a);
-        drop(b);
-        drop(d);
-        assert_eq!(budget.in_flight(), 0);
-    }
-
-    /// The refusal names what holds the rows and what this request may take; its 429 shape per route is server_recipe_test's
-    /// `an_image_request_refused_for_rows_in_flight_answers_in_its_routes_error_shape`.
-    #[test]
-    fn the_refusal_for_rows_in_flight_names_what_holds_them() {
-        let mut cfg = cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
-        let budget = crate::vision::RowsInFlight::new(40_000);
-        let mut a = prepared(40);
-        hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
-        let mut b = prepared(3);
-        let msg = hold_image_rows(&cfg, &budget, &mut b).unwrap_err();
-        assert!(msg.contains("hold 40000 of 40000 image tokens (--max-image-rows-in-flight)") && msg.contains("3 images and video frames may take up to 3300"), "{msg}");
+        assert_eq!(mem.image_bytes(), 5 * (64 << 20), "each counted for what it holds");
+        held[0].image_held.as_ref().unwrap().set_bytes(1 << 20);
+        assert_eq!(mem.image_bytes(), 4 * (64 << 20) + (1 << 20), "a request holds what it holds now");
+        drop(held);
+        assert_eq!(mem.image_bytes(), 0, "every end gives its count back");
     }
 
     /// POST a body of `len` bytes to a route that takes its body the way the chat route does, behind
@@ -2285,7 +2451,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn body_over_the_limit_is_413() {
-        assert_eq!(DEFAULT_MAX_BODY_BYTES, 64 << 20, "the default stays at 64 MiB; --max-body-mb raises it");
+        assert_eq!(DEFAULT_MAX_BODY_BYTES, 48 << 20, "DeepSeek's 48 MiB (api-docs.deepseek.com/guides/vision); --max-body-mb raises it");
         assert_eq!(cfg().max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         // a small limit, so the test moves kilobytes: at the limit passes, one byte over is refused
         assert_eq!(post_status(4096, 4096).await, 200);

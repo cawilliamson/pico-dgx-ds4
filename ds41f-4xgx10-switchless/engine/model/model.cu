@@ -2069,18 +2069,33 @@ void Model::set_images(int n, const int32_t* lo, const int32_t* hi, int key) {
     I.img_span.emplace_back(lo[i], hi[i]), I.img_row0.push_back(total), total += hi[i] - lo[i];
   }
   if (!n) return;
+  // a flight registered for the encoder grows its rows image by image (a pulling read): its view may name spans whose
+  // rows are not taken yet; a span is read only once written (prefill.cu), and its rows are taken before it is encoded
   const imgrows::Ledger::Rows* r = I.core->img_find(key);
-  if (!r) die("model: the images of flight %d are not in the store", key);
-  if (r->rows != total) die("model: flight %d holds %zu image rows, its spans name %zu", key, r->rows, total);
+  bool grows;
+  {
+    std::lock_guard<std::mutex> l(I.vit.mu);
+    grows = I.vit.written.count(key) > 0;
+  }
+  if (!r && !grows) die("model: the images of flight %d are not in the store", key);
+  if (r && (grows ? r->rows > total : r->rows != total)) die("model: flight %d holds %zu image rows, its spans name %zu", key, r->rows, total);
   I.img_key = key;
 }
 bool Model::image_take(int key, size_t rows, int slot) { return d_->img_take(key, rows, slot); }
 void Model::image_fill(int key, size_t row0, size_t n, const uint16_t* src) { d_->img_fill(key, row0, n, src); }
 void Model::image_free(int key) { d_->img_free(key); }
+void Model::image_trim(int key, size_t below) { d_->img_trim(key, below); }
 size_t Model::image_numbers() const { return d_->img_numbers(); }
 void Model::set_pos_stride(int stride, int group) {
   d_->pos_stride = std::max(1, stride);
   d_->pos_group = std::max(1, group);
+}
+
+void Model::Impl::graphs_drop() {
+  if (graphs.empty()) return;
+  CUDA_CHECK(cudaDeviceSynchronize());
+  for (auto& g : graphs) CUDA_CHECK(cudaGraphExecDestroy(g.second));
+  graphs.clear();
 }
 
 void Model::set_route_shift(int shift, int group) {

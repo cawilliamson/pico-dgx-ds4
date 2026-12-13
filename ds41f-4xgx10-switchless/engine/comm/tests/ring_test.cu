@@ -284,7 +284,9 @@ int test_correct(Ring& ring, cudaStream_t st) {
       cudaFree(ri);
       cudaFree(ro);
     }
-  // multi-segment all-gathers, separate and in place: out_g[k][j] = pattern(k, g, j)
+  // multi-segment all-gathers, separate and in place: out_g[k][j] = pattern(k, g, j); allgather_multi, then
+  // allgather_multi_quiet (its relaxed, sleeping waits) at 0 and 500 ns
+  for (int quiet : {-1, 0, 500})
   for (int inplace = 0; inplace < 2; inplace++)
     for (int shape = 0; shape < 3; shape++) {
       const size_t sz[3][3] = {{16, 48, 1024}, {cap / 3 & ~15ull, 160, cap + 4096}, {5 * cap + 16, 3 * cap / 4 & ~15ull, 48}};
@@ -313,7 +315,8 @@ int test_correct(Ring& ring, cudaStream_t st) {
       } else {
         CUDA_CHECK(cudaMemcpyAsync(mi, hin.data(), tot_in, cudaMemcpyHostToDevice, st));
       }
-      comm::allgather_multi(ch, segs, 3, st);
+      if (quiet < 0) comm::allgather_multi(ch, segs, 3, st);
+      else comm::allgather_multi_quiet(ch, segs, 3, st, 16, (uint32_t)quiet);
       CUDA_CHECK(cudaMemcpyAsync(hout.data(), mo, tot_out, cudaMemcpyDeviceToHost, st));
       sync_or_die(ring, st, 30, "allgather_multi");
       size_t bad = 0;
@@ -328,11 +331,11 @@ int test_correct(Ring& ring, cudaStream_t st) {
       const bool same = same_on_all_ranks(ring, fnv(hout.data(), tot_out));
       if (bad || !same) {
         failures++;
-        std::printf("rank %d FAIL allgather_multi %zu+%zu+%zu B%s: %zu wrong words, identical: %s\n", r, sz[shape][0],
-                    sz[shape][1], sz[shape][2], inplace ? " in place" : "", bad, same ? "yes" : "NO");
+        std::printf("rank %d FAIL allgather_multi%s %zu+%zu+%zu B%s: %zu wrong words, identical: %s\n", r, quiet < 0 ? "" : " (quiet)",
+                    sz[shape][0], sz[shape][1], sz[shape][2], inplace ? " in place" : "", bad, same ? "yes" : "NO");
       } else if (r == 0) {
-        std::printf("  ok allgather multi %zu+%zu+%zu B%s\n", sz[shape][0], sz[shape][1], sz[shape][2],
-                    inplace ? " (in place)" : "");
+        std::printf("  ok allgather multi %zu+%zu+%zu B%s%s\n", sz[shape][0], sz[shape][1], sz[shape][2],
+                    inplace ? " (in place)" : "", quiet < 0 ? "" : quiet ? " (quiet, 500 ns sleeps)" : " (quiet, no sleep)");
       }
       cudaFree(mi);
       cudaFree(mo);
@@ -1074,10 +1077,12 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
       CUDA_CHECK(cudaMemcpyAsync(din[g], hin[g].data(), words * 4, cudaMemcpyHostToDevice, st));
       segs[g] = {din[g], dout[g], words * 4};
     }
+    for (int quiet : {-1, 500})
     for (int stall = 0; stall < 2; ++stall) {
       comm::test_stall(stall ? stall_us * 1000 : 0, 1, -1, st);
       for (int g = 0; g < nseg; ++g) CUDA_CHECK(cudaMemsetAsync(dout[g], 0, hout[g].size() * 4, st));
-      comm::allgather_multi(ch, segs, nseg, st);
+      if (quiet < 0) comm::allgather_multi(ch, segs, nseg, st);
+      else comm::allgather_multi_quiet(ch, segs, nseg, st, 16, (uint32_t)quiet);
       for (int g = 0; g < nseg; ++g)
         CUDA_CHECK(cudaMemcpyAsync(hout[g].data(), dout[g], hout[g].size() * 4, cudaMemcpyDeviceToHost, st));
       sync_or_die(ring, st, 30, "race: all-gather");
@@ -1089,8 +1094,8 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
             if (hout[g][k * words + w] != mix(((uint64_t)salt << 40) ^ ((uint64_t)k << 32) ^ ((uint64_t)g << 28) ^ w)) ++bad;
       }
       char w[160];
-      std::snprintf(w, sizeof w, "allgather multi %zu rows of %zu + %zu B (4 chunks, the last %zu B), %s", rows, rbs[0],
-                    rbs[1], rows * rb - 3 * chunk, stall_name(stall, 4).c_str());
+      std::snprintf(w, sizeof w, "allgather multi%s %zu rows of %zu + %zu B (4 chunks, the last %zu B), %s", quiet < 0 ? "" : " (quiet)",
+                    rows, rbs[0], rbs[1], rows * rb - 3 * chunk, stall_name(stall, 4).c_str());
       failures += report(w, bad, total);
     }
     comm::test_stall(0, 1, -1, st);

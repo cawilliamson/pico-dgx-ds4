@@ -280,7 +280,7 @@ def submit(e, *a, **k):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--log', required=True, help="rank 0's log (the factor lines)")
     ap.add_argument('--only', default='0,a,b,c,d')
     ap.add_argument('--long', type=int, default=1100000, help="(a)'s prompt, past 1M")

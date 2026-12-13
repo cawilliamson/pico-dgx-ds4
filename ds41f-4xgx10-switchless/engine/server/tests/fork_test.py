@@ -56,7 +56,7 @@ def scenario(e, T, a, run, rollback):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=60000, help="base A's first prompt")
     ap.add_argument('--q-aligned', type=int, default=49152, help='fork B: a multiple of 16,384 (a chunk edge of every source)')
     ap.add_argument('--q-unaligned', type=int, default=41000, help='fork C: inside a chunk')

@@ -16,6 +16,14 @@ constexpr uint32_t kVersionWait = kVersionPrefix + 1;
 // The version of a front-end that reads DONE kRefused, kTooLong and kUnavailable. It gets everything kVersionWait gets; an older connection
 // reads kError for each of them, with the same text (server/frames.h done_reason).
 constexpr uint32_t kVersionRefuse = kVersionWait + 1;
+// The version of a front-end that pulls a pixel request's images one at a time: it may send kFlagPixelsPull and kPixels, and it reads
+// kPull and kCaps (the engine sends kCaps right after its second HELLO, on this version only). It gets everything kVersionRefuse gets; an
+// older connection is sent neither frame, and the flag or a kPixels frame from it is malformed (the connection closes).
+constexpr uint32_t kVersionPull = kVersionRefuse + 1;
+// The version of a front-end that holds image memory per request by a lease: it sends kStage and reads kStaged, kWait kWaitLease, the
+// longer Caps and kPixelsGone. It gets everything kVersionPull gets. An engine of this version refuses every image request of an older
+// connection (DONE kRefused) and still serves its text requests.
+constexpr uint32_t kVersionLease = kVersionPull + 1;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -26,6 +34,10 @@ enum MsgType : uint16_t {
   kRelease = 0x04,  // Release
   kStatsReq = 0x05, // StatsReq: ask for one Stats frame (the dashboard is being watched)
   kConfig = 0x06,   // Config: interleaved prefill's settings, applied at once (the dashboard's live settings)
+  kPixels = 0x07,   // PixelsHeader, u8 pixels[588 * n_h * n_w]: image `image` of a kFlagPixelsPull request, the answer to a kPull
+                    // (connections of kVersionPull); with kPixelsGone no bytes follow (kVersionLease)
+  kStage = 0x08,    // Stage: a lease's whole size (connections of kVersionLease)
+  kReconcile = 0x09,  // ReconcileHead, u64 req_id[n]: the front-end's open leases on this connection, every 5 s (kVersionLease)
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
@@ -33,6 +45,17 @@ enum MsgType : uint16_t {
   kProgress = 0x84,     // Progress: after each prefill chunk of a request
   kStats = 0x85,        // StatsFrame: the answer to a StatsReq
   kWait = 0x86,         // Wait, char text[text_len]: a request waits for memory, or no longer does (connections of kVersionWait only)
+  kPull = 0x87,         // Pull: send image `image` of a kFlagPixelsPull request in a kPixels frame (connections of kVersionPull only)
+  kCaps = 0x88,         // Caps: what this engine takes, sent once right after the second HELLO (connections of kVersionPull only)
+  kStaged = 0x89,       // Staged: a lease granted, closed or refused (connections of kVersionLease only)
+  kReconciled = 0x8A,   // ReconcileHead, u64 req_id[n]: the engine's open leases on this connection, the answer to kReconcile
+  kHeld = 0x8B,         // ReconcileHead, u64 session_id[n]: every session the engine holds, once at the connect (connections of kVersionLease only)
+};
+
+// kReconcile / kReconciled (kVersionLease): the open leases' req_ids on the connection (a lost frame never keeps a lease)
+struct ReconcileHead {
+  uint32_t n;
+  uint32_t reserved;  // 0
 };
 
 struct FrameHeader {
@@ -64,6 +87,11 @@ enum SubmitFlags : uint32_t {
   // history: ids [0, n_prefix) of the entry named by the epoch, then the suffix. A request the engine cannot build answers DONE
   // kPrefixGone and the front-end sends the whole prompt.
   kFlagPrefix = 64,
+  // vision, pixels pulled (server/pull.h): with kFlagPixels, the image part is n, the spans and the grids only, no bytes; the engine asks
+  // for each image with a kPull when it is about to encode it, and the front-end answers each with a kPixels frame. Only on a connection
+  // of kVersionPull (older: malformed), never without kFlagPixels (malformed). Up to kMaxImages images; a whole pixel or rows frame
+  // carries at most kMaxFrameImages.
+  kFlagPixelsPull = 128,
 };
 
 // With kFlagPrefix, directly after the SubmitHeader: the history entry's epoch (the DONE that taught it) and how many of its ids
@@ -83,8 +111,15 @@ struct ImageSpan {
   uint64_t hash;  // of the image's bytes: a session's rows of an image are reused only for the same hash at the same place
 };
 constexpr int kImageDim = 5120;
-constexpr uint32_t kMaxImages = 100;
+// DeepSeek's API limit (api-docs.deepseek.com/guides/vision): the images one request may carry (a kFlagPixelsPull request)
+constexpr uint32_t kMaxImages = 600;
+// The images a whole frame carries (kFlagImages rows, or kFlagPixels with its bytes): the bound of the frame's size (kMaxFrame); the
+// rows path keeps it with kMaxImageRows a span
+constexpr uint32_t kMaxFrameImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
+// The image rows one request may take at most: kMaxImages images of the encoder's largest span (pixels::kMaxRows, static_assert there).
+// An engine whose store is smaller serves less (--max-image-rows, said in kCaps)
+constexpr uint32_t kMaxTotalImageRows = 614400;
 constexpr uint32_t kImageTokenId = 129264;
 
 struct SubmitHeader {
@@ -111,6 +146,57 @@ struct Cancel {
 struct Release {
   uint64_t session_id;
 };
+
+// kPull (engine -> front-end) and the head of kPixels (front-end -> engine): image `image` (its index in the request's spans) of the
+// kFlagPixelsPull request `req_id`. A kPixels frame's payload is this head and then exactly 588 x n_h x n_w bytes of the image's grid (the
+// media worker's padded image, no padding after it): a frame of any other length ends that request with DONE kError, and the
+// connection lives. A kPixels frame for a request that ended, an image not asked for, or one already received is read and dropped.
+struct Pull {
+  uint64_t req_id;
+  uint32_t image;
+  uint32_t reserved;  // 0
+};
+using PixelsHeader = Pull;
+// PixelsHeader::reserved on a connection of kVersionLease: kPixelsGone, the front-end has no bytes for the image (they were let go): no
+// bytes follow, and the engine ends the request at once with DONE kError "its images were let go" (it never waits out --pull-timeout-s)
+enum PixelsFlags : uint32_t { kPixelsGone = 1 };
+
+// kStage (front-end -> engine, kVersionLease): a lease's WHOLE size, never a delta. F: dsfront's bytes on rank 0's machine; E: rank 0's
+// frame bytes; W: the worker calls' bytes on each Spark. All three 0 closes it. kStageFinal: the size at the SUBMIT, sent right before
+// it; the lease never grows after it.
+enum StageFlags : uint32_t { kStageFinal = 1 };
+struct Stage {
+  uint64_t req_id;  // the lease's id: the req_id of its SUBMIT (which may come after)
+  uint64_t f_bytes, e_bytes, w_bytes;
+  uint32_t flags;     // StageFlags
+  uint32_t reserved;  // 0
+};
+// kStaged (engine -> front-end, kVersionLease): one for each kStage that grows (granted or refused), and the close. A lease is held to its
+// request's DONE; this engine never sends state 2 (kStagedReadEnded, with kMayReadAgain) and a front-end ignores it (older engines only).
+enum StagedState : uint32_t { kStagedGranted = 1, kStagedReadEnded = 2, kStagedClosed = 3, kStagedRefused = 4 };
+enum StagedFlags : uint32_t { kMayReadAgain = 1 };  // with kStagedReadEnded (older engines only)
+struct Staged {
+  uint64_t req_id;
+  uint64_t f_bytes, e_bytes, w_bytes;  // granted (never less than asked)
+  uint32_t state;  // StagedState
+  uint32_t flags;  // StagedFlags
+};
+
+// kCaps (engine -> front-end, connections of kVersionPull, once, right after the second HELLO): what this engine takes. A front-end reads
+// the fields its size holds; a later engine may add fields at the end.
+struct Caps {
+  uint32_t max_images;      // images a request may carry (kMaxImages)
+  uint32_t reserved;        // 0
+  uint64_t max_image_rows;  // image rows a request may take (--max-image-rows; at most kMaxTotalImageRows): over it DONE kRefused
+  // kVersionLease (a kVersionPull front-end reads only the fields above)
+  uint64_t lease_max_bytes;       // the largest F + E + W one lease may hold: over it kStagedRefused
+  uint64_t lease_unit_bytes;      // the bytes of one store number (leases are counted in whole numbers; a group is 64)
+  uint64_t pull_window_bytes;     // E of a pulling request: the read window's bytes (pull.h kWindowBytes)
+  uint64_t text_frame_max_bytes;  // the largest frame with no lease the reader takes: a larger one is refused with DONE
+  uint32_t linger_ms;             // how long lent groups no lease uses stay before they go back
+  uint32_t flags;                 // kCapsHeldFollows
+};
+constexpr uint32_t kCapsHeldFollows = 1;  // Caps.flags: a kHeld frame follows this CAPS (once the engine's kept sessions are loaded)
 
 struct HelloEngine {
   uint32_t version;
@@ -200,6 +286,7 @@ enum WaitKind : uint32_t {
   kWaitPool = 2,    // the chunk pool has no numbers for its start, its reservation's growth or its return
   kWaitSlot = 3,    // no line to be had
   kWaitParked = 4,  // a request parked on the SSD so that others can finish (a standstill)
+  kWaitLease = 5,   // a lease's ask waits for the store to lend its groups (req_id = the lease; kVersionLease)
 };
 struct Wait {
   uint64_t req_id;
@@ -242,7 +329,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 116;
+constexpr uint32_t kStatsFields = 133;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -367,6 +454,27 @@ struct StatsFrame {
   uint64_t park_return_total;    // parked requests that went on from the SSD
   uint64_t ids_held_bytes;       // the server's token ids' buffers in memory, bytes (their capacity: the figure the ids cap holds;
                                  // ids_host_bytes stays the positions held x 4, comparable with earlier builds)
+  // the image encoder on rank 0 since the start: its commands' own time (each block range's run, never a wait for pixels) and the
+  // images it finished
+  uint64_t encode_us_total;
+  uint64_t encode_images_total;
+  // the most encoder time (its commands' own, as encode_us_total) that ran between two steps of a decoding run since the start: the
+  // longest the decoders were held up by the encoder alone in one slot, what a silence beside decoders may grant it (pull_serve_test
+  // beside). With no decoding run it grows over every image until the next step
+  uint64_t encode_gap_max_us;
+  // the worker's time (ms of its own, on its green context's SMs) for the images encoded beside decode since the start: apart from
+  // encode_us_total, which stays the encoder's time holding the decoders (in place); encode_images_total counts both
+  uint64_t encode_beside_us_total;
+  // the in-place time of the images encoded beside decode, by the encoder's cost model (vitsched::EncCost, learned from the in-place
+  // encodes): what the acceptance rule grants for them (the decoders' rate x the encoder's own time)
+  uint64_t encode_equiv_us_total;
+  // image memory lent per request (protocol 9): the open leases, their bytes (F + E + W granted), the asks that wait, tenant 2's groups
+  uint64_t leases_open, lease_bytes, lease_asks_waiting, lease_groups;
+  // the SSD copies made in pauses that existed (server/split_pace.h, reclaim.h copy_need): at requests' ends and arrivals (rest_*) and for a
+  // consumer that was short and found only cache with no copy (take_*): the pauses that wrote something, the units they wrote, the time they
+  // added in all, and the longest one, microseconds. Nothing is written during a decoding run.
+  uint64_t rest_copies_total, rest_copy_units_total, rest_copy_us_total, rest_copy_max_us;
+  uint64_t take_copies_total, take_copy_units_total, take_copy_us_total, take_copy_max_us;
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -385,6 +493,11 @@ static_assert(sizeof(DoneTail) == 16);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 static_assert(sizeof(Progress) == 16);
 static_assert(sizeof(Wait) == 24);
+static_assert(sizeof(Pull) == 16);
+static_assert(sizeof(Caps) == 56);
+static_assert(offsetof(Caps, lease_max_bytes) == 16);  // the v8 fields first: a kVersionPull front-end reads 16 bytes
+static_assert(sizeof(Stage) == 40);
+static_assert(sizeof(Staged) == 40);
 static_assert(sizeof(StatsReq) == 8);
 static_assert(sizeof(StatsFrame) == 8 + 8 * kStatsFields);
 static_assert(offsetof(StatsFrame, pool_numbers) == 8);
@@ -410,7 +523,15 @@ static_assert(offsetof(StatsFrame, change_wait_ms) == 8 + 8 * 102);
 static_assert(offsetof(StatsFrame, held_running) == 8 + 8 * 105);  // the held numbers by kind are fields 106 to 113
 static_assert(offsetof(StatsFrame, park_total) == 8 + 8 * 113);
 static_assert(offsetof(StatsFrame, ids_held_bytes) == 8 + 8 * 115);
-static_assert(offsetof(StatsFrame, ids_held_bytes) + sizeof(StatsFrame::ids_held_bytes) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, encode_us_total) == 8 + 8 * 116);
+static_assert(offsetof(StatsFrame, encode_images_total) == 8 + 8 * 117);
+static_assert(offsetof(StatsFrame, encode_gap_max_us) == 8 + 8 * 118);
+static_assert(offsetof(StatsFrame, encode_beside_us_total) == 8 + 8 * 119);
+static_assert(offsetof(StatsFrame, encode_equiv_us_total) == 8 + 8 * 120);
+static_assert(offsetof(StatsFrame, leases_open) == 8 + 8 * 121);
+static_assert(offsetof(StatsFrame, lease_groups) == 8 + 8 * 124);
+static_assert(offsetof(StatsFrame, rest_copies_total) == 8 + 8 * 125);
+static_assert(offsetof(StatsFrame, take_copy_max_us) + sizeof(StatsFrame::take_copy_max_us) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

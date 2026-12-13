@@ -357,11 +357,15 @@ struct Ledger {
 
 // The cap of the image process outside the engine (line kEncoder): with the encoder in the engine (--vision-weights) the media worker
 // (tools/vision/media_worker.py), whose container's memory cap is `media_mib`; otherwise the encoder container (`encoder_mib`).
-inline uint64_t image_process_cap(bool engine_encodes, uint64_t encoder_mib, uint64_t media_mib) {
+// `lent_idle_mib`: with leases and the helper that sets the worker's limit, the worker's idle line (its requests' share is lent from the
+// store with their leases); 0 otherwise.
+inline uint64_t image_process_cap(bool engine_encodes, uint64_t encoder_mib, uint64_t media_mib, uint64_t lent_idle_mib = 0) {
 #ifdef PICO_OLD_RULES
+  (void)lent_idle_mib;
   return engine_encodes ? 0 : encoder_mib << 20;  // without the rule: the media worker is no line
 #else
-  return (engine_encodes ? media_mib : encoder_mib) << 20;
+  if (!engine_encodes) return encoder_mib << 20;
+  return (lent_idle_mib > 0 ? lent_idle_mib : media_mib) << 20;
 #endif
 }
 
@@ -460,10 +464,73 @@ inline uint64_t left_free(uint64_t dfree, uint64_t avail, uint64_t counted, uint
   return room > used ? room - used : 0;
 }
 
-// The numbers the store must hold to start: one conversation, the Engram cache's groups, one largest image request's rows
-// and the largest window a request may open (each in numbers; the groups of 64).
-inline uint64_t need_min_numbers(uint64_t conversation, uint64_t engram_groups, uint64_t image_numbers, uint64_t window_groups) {
-  return conversation + (engram_groups + window_groups) * kGroupNums + image_numbers;
+// The numbers the store must hold to start: one conversation, the Engram cache's groups, one largest image request's rows,
+// the largest window a request may open and the image encoder's work areas (each in numbers; the groups of 64). The work areas are
+// taken from the pool after this check (main.cpp), so without them here an engine with vision weights could start with no encoder
+// (its take refused: every image request 'unavailable') or with a store under this very floor once they are out.
+inline uint64_t need_min_numbers(uint64_t conversation, uint64_t engram_groups, uint64_t image_numbers, uint64_t window_groups,
+                                 uint64_t work_groups = 0) {
+  return conversation + (engram_groups + window_groups + work_groups) * kGroupNums + image_numbers;
+}
+// The least store on which the pool can lend `groups` required groups (the work areas, the windows still to open) beside
+// `room_whole`, the numbers every tenant leaves (Model::lend_room_numbers: one conversation of the longest window and, with vision
+// weights, one largest image request's rows), as lend::max_total_groups counts them: the store's whole groups only, less a guard of
+// 2 numbers. need_min_numbers alone misses both (a store of 224 numbers, 3.5 groups, passes its floor of 215, yet the lend
+// reads 192 - 87 - 2 = one group for a two-group work area: status 4, no image encoder).
+inline uint64_t tenant_floor_numbers(uint64_t room_whole, uint64_t groups) {
+  if (groups == 0) return 0;
+  const uint64_t least = room_whole + 2 + groups * kGroupNums;            // lend::max_total_groups's base must reach this
+  return (least + kGroupNums - 1) / kGroupNums * kGroupNums;              // and the base is the store's whole groups
+}
+// The groups of the pool `bytes` of work area take (whole groups of kGroupNums numbers of `number_bytes`).
+inline uint64_t work_groups(uint64_t bytes, uint64_t number_bytes) {
+  const uint64_t g = kGroupNums * number_bytes;
+  return g ? (bytes + g - 1) / g : 0;
+}
+// The image set's maxima K, groups: the encoder's work areas and one largest lease, each in whole
+// groups. Every non-image tenant leaves it (lend::image_keep_numbers) and the start's floor counts it; it stays in the store, serving
+// kept conversations, until an image request needs it.
+inline uint64_t image_keep_groups(uint64_t work_bytes, uint64_t lease_max_bytes, uint64_t number_bytes) {
+  return work_groups(work_bytes, number_bytes) + work_groups(lease_max_bytes, number_bytes);
+}
+// The Engram cache's groups at the start: its setting's groups, cut to the room the pool can lend beside what every tenant leaves
+// (`room_groups`, lend::max_total_groups) less the image set's maxima K.
+inline uint64_t engram_start_groups(uint64_t setting_groups, uint64_t room_groups, uint64_t k_groups) {
+  return std::min(setting_groups, room_groups > k_groups ? room_groups - k_groups : 0);
+}
+// The terms of the start's floor, for its refusal (main.cpp)
+struct FloorTerms {
+  uint64_t store = 0, need = 0;     // the store's numbers and the floor
+  int max_ctx = 0;
+  uint64_t conversation = 0;        // one conversation of --max-ctx, numbers
+  uint64_t engram_groups = 0, image_numbers = 0, window_groups = 0;
+  uint64_t work_groups = 0, lease_groups = 0;  // K's two parts
+  uint64_t room_whole = 0;          // what every tenant leaves
+};
+// The store refusal's text: every term of the floor named, the image set's maxima K with its two parts.
+inline std::string floor_refusal(const FloorTerms& t) {
+  char b[1100];
+  std::snprintf(b, sizeof b,
+                "the start is refused: the store of %llu numbers cannot hold one conversation of --max-ctx %d (%llu), the Engram cache (%llu groups), one "
+                "largest image request (%llu), the largest window (%llu groups) and the image set's maxima (%llu groups: the encoder's work areas %llu "
+                "and one largest lease %llu) (%llu numbers, the groups whole beside the %llu every tenant leaves; table above; lower --front-mib, "
+                "--encoder-mib, --max-image-rows, --lease-max-mib, --ids-host-mib or --pool-slack-gib, or --pool-free-gib)",
+                (unsigned long long)t.store, t.max_ctx, (unsigned long long)t.conversation, (unsigned long long)t.engram_groups,
+                (unsigned long long)t.image_numbers, (unsigned long long)t.window_groups, (unsigned long long)(t.work_groups + t.lease_groups),
+                (unsigned long long)t.work_groups, (unsigned long long)t.lease_groups, (unsigned long long)t.need, (unsigned long long)t.room_whole);
+  return b;
+}
+// The numbers every tenant of the pool (the Engram cache, the prefill's second row set, ...) leaves for the requests: one conversation
+// of the longest window (`whole`) and, with vision weights, one largest image request's rows (the floor's image term). Without the
+// image term the Engram cache could take every group beyond one conversation (a KV store of 64 numbers against a floor of 177).
+inline uint64_t lend_keep(uint64_t whole, uint64_t image_numbers, bool vision) {
+  return whole + (vision ? image_numbers : 0);
+}
+// The Engram cache's bytes in ordinary memory at the start's sizing: its size less what the display reservation holds, never below 0
+// (--engram-cache-mib 0 with a display reservation must not wrap the unsigned difference round).
+inline uint64_t engram_ordinary_bytes(uint64_t cache_mib, uint64_t display_bytes) {
+  const uint64_t b = cache_mib << 20;
+  return b > display_bytes ? b - display_bytes : 0;
 }
 
 // The table printed once after sizing (GiB by rank 0-3), the lines marked, the citizens, then any refusal's reason.

@@ -1,4 +1,4 @@
-spark1
+node1
 enp1s0f0np0 rx_out_of_buffer: 0
 enp1s0f0np0 rx_pause_ctrl_phy: 0
 enp1s0f0np0 tx_pause_ctrl_phy: 0

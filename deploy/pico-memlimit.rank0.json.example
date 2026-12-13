@@ -1,0 +1,7 @@
+{
+ "socket": "<home>/dsgb10/run/pico-memlimit.sock",
+ "docker_socket": "/var/run/docker.sock",
+ "timeout_s": 2.0,
+ "worker": {"container": "pico-media", "min": 134217728, "max": 8589934592},
+ "front": {"unit": "pico-front.service", "min": 880803840, "max": 3888119808}
+}

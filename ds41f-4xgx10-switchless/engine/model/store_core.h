@@ -360,6 +360,8 @@ class StoreCore {
     kMarkIgnoresLine,     // a conversation on a line is marked
     kEvictPlain,          // eviction ignores the imager: a piece is written whole, as with no imager
     kSettleUnchecked,     // a job whose block was cut is settled as if valid
+    kEndNoCopy,           // the end bookmark's take counts only cache that has its SSD copy (a store full of uncopied cache refuses it)
+    kEndKeepsOwn,         // the end bookmark's take never sends the conversation's own window bookmarks to their images (a store of lines only refuses it)
     kUnspillNoOpReturn,   // a fork site calls unspill though nothing at or below its point is out (three returns for a fork)
     kUnspillReturnsAlone, // a rank whose session is not out returns before the read-back's collective
     kNoMove,              // vacate does not move: a holder on a line, a pinned or a running one, or an image flight's rows, answers busy
@@ -369,6 +371,11 @@ class StoreCore {
     kMoveSkipsLedger,     // a move leaves the flights' image rows at their old numbers
     kMoveTrustsRefs,      // a move does not count the names of the numbers in the cut against their refs
     kMoveRunningFromLive, // a move counts a request in flight by the command's live list, not by its line's reservation
+    kCleanCountsUnits,    // the copy for a short consumer stops at the units imaged, whatever numbers they free (shared numbers, bookmarks)
+    kOwnOutCountsFree,    // the conversation's own bookmarks leave for the end bookmark's own count only, the reservations above the free numbers aside
+    kRestSettleNoLive,    // the copy at a request's end settles its jobs with no request in flight named: a running conversation's tail piece is adopted
+    kTakeCopiesByPiece,   // a tenant's take evicts uncopied cache piece by piece, an image and a wait each, with no pass of copies first
+    kCleanIgnoresPin,     // the copy for a short consumer images a conversation the command names (the consumer's own)
     kHeldByLive,          // held_kinds counts a line as running by the command's live list, not by its reservation
     kHeldUnwrittenOnLine, // held_kinds counts a number mapped ahead with its line, not apart
     kHeldSharedByFirst,   // held_kinds counts a shared number by its first name's kind
@@ -568,6 +575,12 @@ class StoreCore {
   int settle(uint64_t upto, const std::vector<int>& live);
   // image everything of h and settle at once (a planned stop, a spill): the wait is the caller's own
   void image_all(int h);
+  // at most `budget` units of h imaged now and settled, the image stream waited for (the copy of a conversation that came to rest: every rank at
+  // the same place in the same command, each waiting for its own stream). Returns the jobs queued.
+  int image_some(int h, int budget);
+  // the least recently used conversations at rest have about `numbers` numbers' worth of their uncopied pieces imaged and settled now
+  // (a consumer is short and only uncopied cache is left: Server::give_back)
+  int clean_some(int numbers);
   bool imager() const { return g.imager; }
   uint64_t image_seq() const { return store_s ? store_s->img_seq : 0; }
   struct ImageView {
@@ -583,6 +596,7 @@ class StoreCore {
   void checkpoint(uint64_t gen);
   bool img_take(int key, size_t rows, int slot);
   void img_free(int key);
+  void img_trim(int key, size_t below);
   bool evict_step(int h);
   bool evict_piece(int v, int h, bool allow_plain = false);  // allow_plain: a plain piece is imaged and waited for first (a broken count's fallback, a planned stop)
   // Makes the numbers at or above `from` free by moving what holds them to free numbers below it (see the .cpp). 0: done; 1: nothing
@@ -634,7 +648,11 @@ class StoreCore {
   size_t giveable(const std::vector<int>& keep) const { return giveable_joint(keep, {}); }
   // giveable() with the conversations of `lines` counted as if no line held them: the whole numbers only the counted
   // conversations name, and the quarter numbers all of whose used slots only they name (one count, whoever asks)
-  size_t giveable_joint(const std::vector<int>& keep, const std::vector<int>& lines) const;
+  size_t giveable_joint(const std::vector<int>& keep, const std::vector<int>& lines) const { return giveable_count(keep, lines, true); }
+  // the same count with the pieces that have no image yet counted too: what the conversations at rest hold in all, copied or not. The
+  // difference to giveable_joint is what a consumer's command must copy first (clean_some) before it can take it.
+  size_t giveable_all_joint(const std::vector<int>& keep, const std::vector<int>& lines) const { return giveable_count(keep, lines, false); }
+  size_t giveable_count(const std::vector<int>& keep, const std::vector<int>& lines, bool clean_only) const;
   size_t restore_chunks(int h) const;
   // the numbers h's lists that hold positions below `upto` hold in the pool, and those lists that are only on the disk tier (0 for
   // both: no such session)
@@ -691,7 +709,8 @@ class StoreCore {
   void entry_dirty(int h, Ref c, size_t* dl);  // dirty(c), then the entry's own image dropped
   void share_nums(const Refs& from, size_t n, Refs* out);
   void share_nums(const Nums& from, size_t n, Nums* out);  // a bookmark's numbers
-  bool take_extra(int h, size_t n, Nums* out);
+  bool take_extra(int h, size_t n, Nums* out, bool may_copy = false);
+  size_t own_bookmarks_out(int h, size_t n);  // h's own window bookmarks, oldest first, out to their images until n numbers are free
   bool take_restore(int h, size_t n, Nums* out);
   // a take of a join (a ghost taken back, an exchanged piece's number, a bookmark's numbers): a take into a conversation on a line is paid
   // first by that line's own reservation (its held rises as the free numbers fall); any take must leave every other reservation covered

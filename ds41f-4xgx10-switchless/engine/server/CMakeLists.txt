@@ -38,6 +38,39 @@ add_executable(resv_test tests/resv_test.cpp)
 add_executable(admit_test tests/admit_test.cpp)
 target_include_directories(admit_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# the encoder beside decode loads every kernel it launches before anything decodes: the load lists against the sources (host only)
+add_executable(preload_test tests/preload_test.cpp)
+target_compile_definitions(preload_test PRIVATE ENGINE_SRC="${CMAKE_SOURCE_DIR}")
+target_include_directories(preload_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# server/memlimit.h: the helper's lines and the borrowers' limits (host only)
+add_executable(memlimit_test tests/memlimit_test.cpp)
+
+# server/memlimit_client.h's Limiter against a stand-in helper: limits raised for what is lent, and set back to the idle lines when
+# the engine stops (host only)
+add_executable(limiter_test tests/limiter_test.cpp)
+
+# server/held.h: the held sessions' list for kHeld at the connect (the reader's wait, no HELD on a stop, a rebuild only on a change) and
+# CAPS's HELD-follows flag (host only)
+add_executable(held_test tests/held_test.cpp)
+target_include_directories(held_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(limiter_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# server/lease.h and frames.h's protocol 9: image memory lent per request (host only)
+add_executable(lease_test tests/lease_test.cpp)
+
+# server/lease_table.h: the leases as one state machine, a randomized run over every event asserting the table's invariants after each
+# (a lease ends exactly once, the tables agree, a grant never takes past what tenant 2 lends; host only)
+add_executable(lease_table_test tests/lease_table_test.cpp)
+
+# model/vit_slots.h: the encoder's output slots beside decode, a job queued only into a free slot; a randomized run of the engine and the
+# worker (host only)
+add_executable(vit_slots_test tests/vit_slots_test.cpp)
+
+# common/die.h refuse_start: a refused start exits normally with its message, never abort (host only)
+add_executable(start_refusal_test tests/start_refusal_test.cpp)
+target_include_directories(start_refusal_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # model/pool_rules.h: the chunk pool's rules (host only)
 add_executable(pool_rules_test tests/pool_rules_test.cpp)
 
@@ -99,6 +132,14 @@ add_executable(pixels_test tests/pixels_test.cpp)
 
 # vit_sched.h: what an image costs on the four ranks, the next unit of a pixel request (encode piece or rows), the one-image mark (host only)
 add_executable(vit_sched_test tests/vit_sched_test.cpp)
+
+# pull.h: a pixel request whose images are pulled: the slot table, the window, the arrived prefix, the bounded wait (host only)
+add_executable(pull_test tests/pull_test.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(pull_test PRIVATE Threads::Threads)
+target_link_libraries(limiter_test PRIVATE Threads::Threads)
+target_link_libraries(held_test PRIVATE Threads::Threads)
+target_include_directories(pull_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # ride_wire.h: the imager's ride on the wire: one decision on four ranks, readings that must be equal (host only)
 add_executable(ride_wire_test tests/ride_wire_test.cpp)

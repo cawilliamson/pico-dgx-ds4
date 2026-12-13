@@ -23,7 +23,7 @@ S0 = 0x736f616b00000000  # 'soak'
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--pool-positions', type=int, required=True, help="positions the pool holds (its start line)")
     ap.add_argument('--passes', type=float, default=3)
     ap.add_argument('--min-len', type=int, default=4000)

@@ -1,5 +1,5 @@
-// Rank 0's control word, 64 bits. The low half is the word of before: bit 0 stops a single run, bit 29 is the imager's ride (kCtlSplit),
-// bit 30 the memory watch (kCtlWatch), bit 31 the pause (kCtlPause), every other low bit free. The high half is the entries': bit 32 + k
+// Rank 0's control word, 64 bits. The low half is the word of before: bit 0 stops a single run, bit 31 is the pause (kCtlPause),
+// every other low bit free (29 and 30 were once the imager's and the memory watch's rides). The high half is the entries': bit 32 + k
 // ends entry k of a batch run (its place in the run, never its slot), so a run of up to 32 entries has a cancel bit each and nothing of
 // the low half moves. The word is read when a step's sample kernel runs, goes to every rank in the sampler's exchange (two words of its
 // 16-byte header, the posted bytes do not grow) and comes back in every rank's SampleOut::ctl (low half) and ::ctl_hi (high half), so

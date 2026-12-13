@@ -16,7 +16,6 @@ struct ServeOptions {
   std::string socket;              // the front-end's socket (mode 0600)
   int max_ctx = 65536;             // prompt + output positions per request
   int prefill_rows = 4096;         // rows per prefill chunk
-  int loan_low_groups = 2, loan_high_extra = 8;  // the lent set goes back under this many free groups, is asked for at its own groups plus this many (rows_loan.h)
   int prefill_rows_max = 0;        // > prefill_rows: chunks of this many rows on the set lent by the pool, while it is whole (0: off)
   int engram_mib = 0;              // the Engram row cache's size (MiB of slots) the server keeps asking the model for (0: no cache hand-over)
   int engram_min_mib = 0;          // the smallest it is made to give way to a request (the set size: it never gives way)
@@ -41,8 +40,6 @@ struct ServeOptions {
   int kv_split_pass_ms = 50;       // the longest a pass of split commands runs with requests in flight, at the highest pressure
   int kv_split_budget = 16;        // pieces one image command queues when nothing is in flight
   bool imager = false;             // the disk tier is written in the background as each Spark's own quarter (every mode)
-  int kv_split_ride_ms = 250;      // a ride of the image commands inside a decoding run at most this often
-  int kv_split_ride_pieces = 4;    // pieces a ride queues
   int kv_join_pieces = 64;         // the pieces one join command brings back (a unit's give_back asks for this many numbers at most)
   int kv_join_whole_ms = 250;      // a return estimated at most this long (or with nobody decoding) goes back to back; above it, units
   int grow_ahead = 131072;         // growth (the chunk pool): a response's reservation reaches this many positions past
@@ -81,6 +78,12 @@ struct ServeOptions {
   // ids_dir, least recently used idle conversation first, and come back with the conversation (empty ids_dir: they stay in memory);
   // the store's size, for STATS.
   uint64_t frame_stage_bytes = 0;
+  uint64_t max_image_rows = 614400;  // the image rows one request may take (--max-image-rows): over it DONE kRefused; said in kCaps
+  // image memory lent per request (protocol 9, --leases): pixel requests run on a lease the front-end stages (kStage), tenant 2 lends
+  // the store's groups for the open leases; a front-end below protocol 9 gets its images refused. Off (the default): no leases
+  bool leases = false;
+  uint64_t lease_max_bytes = 1434ull << 20;  // the largest lease (--lease-max-mib), said in Caps
+  double pull_timeout_s = 120;       // a pulling request whose asked image has not come for this long ends in an error (--pull-timeout-s)
   std::string ids_dir;
   std::string ids_tag;  // this start's disk tag as it is in file names ("" or "." + the tag): ids_dir is idsfile::dir_for(disk_dir, ids_tag)
   uint64_t ids_host_bytes = 0;

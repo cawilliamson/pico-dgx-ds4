@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Gumbel sampler's gates on the four Sparks (DSGB10_GSAMPLE, DSGB10_GCOUPLE): the client side of G0 .. G3 and G5,
+# The Gumbel sampler's gates on the four Sparks (DSGB10_GSAMPLE, DSGB10_GCOUPLE): the client side of its subcommands g0 to g3 and g5 (G0 to G5 below),
 # run by hand (not by the build). Every gate is run on a clean boot of all four Sparks (clock 2,200 MHz), the dashboard open and signed in, a drain
 # before each timed run; the engine is started with the settings the gate names (the engine's arguments: --setenv NAME=VALUE), and
 # nothing else of the engine changes between two arms.

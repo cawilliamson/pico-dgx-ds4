@@ -111,7 +111,7 @@ def compare(ref, test):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--phase', choices=['before', 'after'])
     ap.add_argument('--state', default='')
     ap.add_argument('--out', default='')

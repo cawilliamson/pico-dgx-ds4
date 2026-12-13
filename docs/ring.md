@@ -18,7 +18,7 @@ The served settings ([`deploy/pico.env.example`](../deploy/pico.env.example)) ru
   post; with 1 each neighbour's quarter goes in two halves, one per domain (1.5 quarters each); with 2 next's quarter goes on
   domain 0 and prev's on domain 1 (1.5 each, whole messages). Only the queue pair a byte travels on changes: the buffers, the
   flags and every sum are the same. Measured with it alone added to the settings served before it: equal at 16 users, and a long
-  cold prompt 2.3 % shorter (engine clock, not a clean boot) (README, [Kernels](../README.md#kernels)).
+  cold prompt 2.3 % shorter (engine clock, not a clean boot) (README, [Weights and kernels](../README.md#weights-and-kernels)).
 
 pico-dgx-ds4's ring statistics are an option of the same table: `DSGB10_COMM_STATS=S` (the ring's `stats_s`, default 0) prints the
 proxy-side statistics per collective class (all-exchange or reduce-scatter, by size) to stderr every S seconds while there is

@@ -1,11 +1,11 @@
 #!/bin/bash
-# The sessions build's GPU tests . NOT RUN when written: they need the four Sparks, the engine stopped for
+# Every session in the step: the GPU tests. They need the four Sparks, the engine stopped for
 # the front-end (dsfront stopped), no user on it, and one start per arm. Run on rank 0's machine; ARMS below
 # say which start each block needs. Every figure it prints is MEASURED on the engine it ran against; none is quoted before the null
-# control (the head's own answers, DSGB10_SESS_MAX=16) has run the same block.
+# control (the engine's answers with DSGB10_SESS_MAX=16) has run the same block.
 #
 #   sessions_gpu.sh exact  SOCKET TOKENS TESTS_DIR OUTDIR   texts alone and together at 24 and 32 (and 16 with the limit), three repeats
-#   sessions_gpu.sh seeded RUN_TEXTS                        the serve path: the seeded bench's replies against the head's, by sha256
+#   sessions_gpu.sh seeded RUN_TEXTS                        the serve path: the seeded bench's replies against a reference build's, by sha256
 #   sessions_gpu.sh gaps   SOCKET JOURNAL                   the longest gap at 24 and 32 users, no turns, no BUG line
 #   sessions_gpu.sh graph  JOURNAL [BEFORE_JOURNAL]         the step graphs' memory report of the start, and its difference from the 16-entry start
 set -u

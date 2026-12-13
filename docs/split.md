@@ -4,7 +4,7 @@ An idle conversation's cache is written to the SSDs as each Spark's own quarter,
 marked free without being copied or cleared. A conversation that comes back before anyone took its memory takes it back with
 no read; otherwise the four Sparks read their quarters from their own SSDs and exchange them. This page describes the pieces,
 the three modes, the options, what the engine logs and what it measures. The user's view is in the
-[README](../README.md#the-ssd-tier-the-split-cache-and-crash-checkpoints); the tier's file, staging and writer are pico-dgx-ds4's
+[README](../README.md#the-ssd-tier-and-crash-checkpoints); the tier's file, staging and writer are pico-dgx-ds4's
 (pico-dgx-ds4's [engine.md](../ds41f-4xgx10-switchless/docs/engine.md#kept-sessions)); [engine.md](engine.md#the-disk-tier-piece-by-piece) says what this engine writes to it.
 
 ## Why quarters
@@ -42,34 +42,37 @@ bookmark, 1,572,864 B for the end bookmark.
 ## Modes
 
 `--kv-split off|tiered|max` (default `off`; `cache` is a name for `max`). Every mode writes the quarter images whenever there
-is an SSD tier (`--disk-gib` above 0); the modes differ in marking and in when images are made.
+is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in marking.
 
-| | images | marks | rides inside a decoding run |
-|---|---|---|---|
-| `off` | written | nothing: a conversation keeps its chunks until a take evicts them, clean | only while the chunks that can be given back without a write are under `--kv-split-high` |
-| `tiered` | written | conversations on no line with nothing in flight | the same |
-| `max` | written | the same | whenever images are pending |
-
-In every mode a request that waits for clean chunks makes the imager ride: at an engine with nothing else running it is not
-refused while images are still to be made, and its rides carry 64 pieces each.
+| | images | marks |
+|---|---|---|
+| `off` | written | nothing: a conversation keeps its chunks until a take evicts them, clean |
+| `tiered` | written | conversations on no line with nothing in flight |
+| `max` | written | the same |
 
 ## How the imager runs
 
+- **At a request's end.** The conversation has come to rest: the pause that end makes carries one more command that images what the
+  conversation has no copy of, at most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's two), and
+  every Spark waits for its own image stream before the command ends. What the conversation did not need of the 32 goes to the
+  conversation that has waited longest. An arrival's admission does the same for what earlier ends left.
 - **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` pieces
-  (16), after the conversation has been idle `--kv-split-after-s` (0: at once).
-- **In a run:** a **ride**. Rank 0 flips one bit of the step's control word; every rank sees it at the end of the same step, one
-  host all-gather agrees the budget, and the store's bookkeeping happens between two steps, at most every
-  `--kv-split-ride-ms` (250) and `--kv-split-ride-pieces` (4) pieces, 64 when the chunks that can be given back are under
-  `--kv-split-low` (default: half of `--kv-split-high`).
-- **Never:** between a prompt's chunks, at an admission, at a request's end or when a line is let go. A request that waits for
-  unwritten quarters while a prompt is processed alone waits for its end (`split_reader_waits_total`, with one log line
-  each).
+  (16), back to back.
+- **For a consumer that is short.** A request, a tenant or a window that lacks chunks after the free ones, the clean ones and the
+  idle lines has what it lacks imaged, from the conversations at rest that waited longest, in its own pause; then it takes
+  the chunks. The copy counts the chunks it makes takeable, not the pieces it images (a chunk a fork shares with its base is given only
+  when both have their copy), and is repeated while the consumer is short and something was copied. The consumer's own conversation and
+  its fork base are never copied for it. A tenant's take (the prefill's second row set) does the same in one pass at the start of its
+  command. The room a decoding run asks for its bookmarks is copied in batches of 32 chunks, so that this pause does not come before
+  every run.
+- **Never during a decoding run.** No command, no exchange between the Sparks and no image kernel runs between two decode steps.
 - **The streams.** Images are made on a second stream and never waited for by a decode step, a prefill chunk or an admission.
   An image command's first call makes the second stream wait for the first stream's queued
   steps, one way.
 - **The budget is agreed.** It is counted in units of 786,432 B (the end bookmark's image is two units) and every Spark queues
-  exactly the same images. Each rank settles up to the smallest reading of the four image streams, so nothing is marked early
-  anywhere. A ride inside a run marks no piece that several conversations share; an idle command does.
+  exactly the same images. An idle command settles up to the smallest reading of the four image streams, so nothing is marked
+  early anywhere; a command at a request's end or for a short consumer waits for its own stream on every Spark and settles there.
+  With requests in flight a piece that several conversations share is left clean and unmarked; an idle command marks it.
 
 ## Eviction and admission
 
@@ -83,8 +86,8 @@ for it, counts it (`image_waits_total`, expected 0) and takes.
 A return estimated above `--kv-join-whole-ms` while sessions decode is read as units: commands of at most `--kv-join-pieces` pieces
 (the SSD's lists first, then the slots), each followed by the decoders' window. A unit takes only numbers the pool gives without a
 running request's line. When the pool gives too few (a unit finds no number, or the SSD's lists do not fit), the return waits for the
-pool as a prompt that cannot begin does: the decoders run, the imager's rides make room, and the run is ended for the return only when
-its next unit has its numbers. The log says `the return of session ... waits for the pool` when it starts to wait and
+pool as a prompt that cannot begin does: the decoders run, and the run is ended for the return only when
+its next unit has its numbers (cache at rest that has no copy yet is copied in the unit's own pause). The log says `the return of session ... waits for the pool` when it starts to wait and
 `goes on after N ms of waiting for the pool` when it moves again. With nobody decoding, a return the pool does not give is read at
 the request's begin, back to back.
 
@@ -93,12 +96,10 @@ the request's begin, back to back.
 | Option | Default | |
 |---|---|---|
 | `--kv-split off\|tiered\|max` | off | the mode |
-| `--kv-split-after-s S` | 0 | idle age before a conversation is imaged |
-| `--kv-split-high N` | the larger of 256 MiB and 1/16 of the store, in chunks (printed on the start line) | above it `tiered` and `off` do not ride |
-| `--kv-split-low N` | half of high | under it a ride queues 64 pieces |
+| `--kv-split-after-s S` | 0 | idle age before the idle engine images a conversation |
+| `--kv-split-high N` | the larger of 256 MiB and 1/16 of the store, in chunks | without the SSD tier: the spare chunks at and above which `tiered` splits nothing; with the tier it sets nothing |
+| `--kv-split-low N` | half of high | without the SSD tier: the spare chunks under which split conversations are given back first; with the tier it sets nothing |
 | `--kv-split-budget N` | 16 | pieces an idle image command queues |
-| `--kv-split-ride-ms N` | 250 | at most one ride this often |
-| `--kv-split-ride-pieces N` | 4 | pieces a ride queues |
 | `--kv-split-pass-ms N` | 50 | the longest one pass of split commands runs with requests in flight at full pressure (down to a fifth of it as the pressure falls; 250 ms with none in flight) |
 | `--kv-join-pieces N` | 64 | pieces one return command brings back |
 | `--kv-join-whole-ms N` | 250 | a return estimated at most this long (or with nobody decoding) goes back to back; above it, in units |
@@ -108,12 +109,15 @@ the request's begin, back to back.
 
 ## What it logs and reports
 
-- At the start: `serve: kv split MODE: ...` with the idle command's size, the ride's pieces and spacing, the high mark, and
-  whether pieces are marked free where they lie or evicted clean; the split's buffers are one of the lines outside the store.
-- Per run: `serve: split rides in the run: R rides, I imaged, M marked, longest X ms`.
+- At the start: `serve: kv split MODE: ...` with the units a request's end images, the idle command's size, and whether pieces
+  are marked free where they lie or evicted clean; the split's buffers are one of the lines outside the store.
+- Once a minute when any was made: `serve: SSD copies in pauses: N at requests' ends (U units, mean X ms, longest Y ms); M for
+  consumers that were short (...)`. A consumer's copy also prints its own line.
 - STATS (and so the dashboard's tooltips): `ghost_numbers`, `split_pieces_total` (pieces marked), `revives_total` (ghosts taken
   back with no read), `returns_read_total` (returns that read the SSDs), `conv_split`, `split_deferred_total`,
-  `clean_numbers`, `image_pending`, `split_rides_total`, `image_waits_total` and `split_reader_waits_total`.
+  `clean_numbers`, `image_pending`, `image_waits_total`, `split_reader_waits_total`, and the copies made in pauses:
+  `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and arrivals) and the
+  same four `take_...` for consumers that were short (`split_rides_total` stays 0: nothing rides a run).
 - The dashboard: CONVERSATIONS counts conversations whose piece is only on the SSDs; CONTEXT CACHE's tooltip says how many GiB of
   free chunks still hold a ghost's bytes; the CACHE chart and CACHE HITS tile split prompt tokens into memory and SSD, and
   the CACHE chart's hover box says how many pieces were taken back from memory with no read.

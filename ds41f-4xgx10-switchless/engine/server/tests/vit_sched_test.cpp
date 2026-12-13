@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 #include "../interleave.h"
@@ -67,7 +68,7 @@ Walk walk(std::vector<Img> im, int piece, double budget, const EncCost& c, Mark&
       if (b1 == vitsched::kBlocks) im[(size_t)i].written = true;
       w.enc_images.push_back(i);
     }
-    w.enc_ms.push_back(ms);
+    w.enc_ms.push_back(u.count >= 2 ? c.unit_ms(ms, u.count) : ms);
   }
   for (size_t i = 0; i < im.size(); ++i)
     if (im[i].start + im[i].rows > start && next_block[i] != vitsched::kBlocks) w.blocks_ok = false;
@@ -127,6 +128,20 @@ int main() {
     check(u.kind == Unit::Rows, "unit: a written image is not encoded again, nor is a later one the piece does not reach");
     u = vitsched::next_unit(w, 0, 5000, 500, c, none, 1);
     check(u.kind == Unit::Encode && u.first == 1, "unit: a resume that moved back encodes the image it never encoded");
+    // first_of: next_unit's kind and first image, before any sizing (a pulling read looks at that image's pixels first: pull.h)
+    bool same = true;
+    for (const int pos : {0, im[0].start + 10, im[0].start + im[0].rows, im[1].start + im[1].rows})
+      for (const int rows : {5, 100, 5000})
+        for (const std::vector<Img>* v : {static_cast<const std::vector<Img>*>(&im), static_cast<const std::vector<Img>*>(&w)}) {
+          const Unit a = vitsched::first_of(*v, pos, rows, none, 1), b = vitsched::next_unit(*v, pos, rows, 500, c, none, 1);
+          same = same && a.kind == b.kind && (a.kind != Unit::Encode || (a.first == b.first && a.count == 1 && a.b0 == 0));
+        }
+    check(same, "first_of: the kind and the first image next_unit gives, unsized, at every position and piece");
+    Mark other;
+    other.ran(2, 0, 4);
+    check(vitsched::first_of(im, 0, 5000, other, 1).kind == Unit::Hold, "first_of: another request's image between its blocks: hold");
+    check(vitsched::first_of(im, 0, 5000, other, 2).first == 0 && vitsched::first_of(im, 0, 5000, other, 2).b0 == 4,
+          "first_of: this request's image between its blocks: it, from its next block");
   }
   {  // a run of whole images fits the budget: six 768 x 768 images in 470 ms (gap 600 less a 130 ms step), the seventh does not
     const std::vector<Img> im = clip(32);
@@ -165,6 +180,50 @@ int main() {
     check(u.kind == Unit::Encode && u.first == 0 && u.b0 == 11 && u.b1 == 32, "in progress: the next blocks of the same image, though the piece reaches none");
     u = vitsched::next_unit(im, 0, 5000, 1000, c, m, 2);
     check(u.kind == Unit::Hold, "in progress: another request's image waits (Hold)");
+  }
+
+  // ---- two images in flight: a unit of two or more whole images costs kov of their sum (model/vit_cmd.cu vit_unit) ----
+  {
+    EncCost o;
+    o.kov = vitsched::kOverlapStart;
+    check(near(o.unit_ms(3 * c.image_ms(kPatches768), 3), vitsched::kOverlapStart * 3 * c.image_ms(kPatches768), 1e-9),
+          "overlap: a unit of three whole images costs kov of their sum, not the sum");
+    check(near(o.unit_ms(c.image_ms(kPatches768), 1), c.image_ms(kPatches768), 1e-9), "overlap: one image alone is not overlapped");
+    check(near(c.unit_ms(3 * c.image_ms(kPatches768), 3), 3 * c.image_ms(kPatches768), 1e-9),
+          "overlap: kov 1 (one work area, the default) is the images one after the other");
+    const std::vector<Img> im = clip(32);
+    const Unit u = vitsched::next_unit(im, 0, 12224, 470, o, none, 1);
+    check(u.kind == Unit::Encode && u.count == 7,
+          "overlap: seven 768 x 768 images fit 470 ms at kov 0.80 (0.80 x 7 x 77.75 = 435 ms; eight: 498) where six fit one after the other (red)");
+    Mark m;
+    const Walk w = walk(clip(32), 12224, 470, o, m);
+    check(w.blocks_ok && w.enc_images.size() == 32 && !m.active(), "overlap: a 32-image clip still encodes every image once, whole, in order");
+    std::vector<Img> small = clip(100, 16, 8);  // 4 x 4 patches: 4.6 ms each, so the cap binds before the unit's time does
+    const Unit big = vitsched::next_unit(small, 0, 1 << 30, std::numeric_limits<double>::max(), o, none, 1);
+    check(big.kind == Unit::Encode && big.count == vitsched::kUnitMax,
+          "overlap: a unit holds at most kUnitMax (64) images, whatever the budget (not all 100 a piece reaches)");
+    const Unit one = vitsched::next_unit(small, 0, 1 << 30, std::numeric_limits<double>::max(), c, none, 1);
+    check(one.count == vitsched::kUnitMax, "overlap: the cap holds one after the other too");
+    // a unit is one command, cancelled only between commands: however large the budget (no decoders), an overlapped unit is at most
+    // kUnitMaxMs, so a cancel waits at most that long (one image alone is never cut by it: the largest is 274 ms)
+    const std::vector<Img> big3 = clip(3, kPatchesBig, 1024);
+    const Unit cap = vitsched::next_unit(big3, 0, 1 << 30, std::numeric_limits<double>::max(), o, none, 1);
+    check(cap.kind == Unit::Encode && cap.count == 2 && o.unit_ms(2 * c.image_ms(kPatchesBig), 2) <= vitsched::kUnitMaxMs,
+          "overlap: with no budget, two of the largest images make a unit (438 ms), three do not (657 ms over kUnitMaxMs 600)");
+    const Unit lone = vitsched::next_unit(clip(1, kPatchesBig, 1024), 0, 1 << 30, std::numeric_limits<double>::max(), o, none, 1);
+    check(lone.count == 1 && lone.b0 == 0 && lone.b1 == 32, "overlap: one image alone is whole whatever kUnitMaxMs (274 ms)");
+    EncCost f;
+    f.kov = vitsched::kOverlapStart;
+    for (int i = 0; i < 40; ++i) f.observe_unit(0.70 * 1000.0, 1000.0);
+    check(near(f.kov, 0.70, 0.01), "overlap: kov follows units that take 0.70 of their images' sum");
+    EncCost z;
+    z.kov = vitsched::kOverlapStart;
+    z.observe_unit(0, 1000.0);
+    z.observe_unit(500.0, 0);
+    check(z.kov == vitsched::kOverlapStart, "overlap: a unit with no time, or no fit, leaves kov alone");
+    EncCost one_area;
+    one_area.observe_unit(700.0, 1000.0);
+    check(one_area.kov == 1.0, "overlap: with one work area (kov 1) a measured unit does not move it (no unit is ever overlapped)");
   }
 
   // ---- one image at a time, and every way a request ends clears the mark ----

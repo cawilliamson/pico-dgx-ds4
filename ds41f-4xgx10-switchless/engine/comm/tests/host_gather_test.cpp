@@ -84,7 +84,7 @@ int main() {
     check(!c[0].died && c[0].all.size() == 16, "control (no head): rank 0 returns its 4-byte answer from the others' frame bytes and nothing stops it");
     int stuck = 0;
     for (int r = 1; r < 4; ++r) stuck += c[r].died;
-    check(stuck == 3, "control: ranks 1 to 3 are left waiting (their own timeout here, the engine's next command frame in production)");
+    check(stuck == 3, "control: ranks 1 to 3 are left waiting (their own timeout here, the engine's next command frame when serving)");
     const std::vector<Out> g = run(call, n, true);
     check(g[0].died && g[0].why.find("agree") != std::string::npos && g[0].why.find("command frame") != std::string::npos && g[0].why.find("out of step") != std::string::npos,
           "row 2: rank 0 dies naming both calls: " + g[0].why);

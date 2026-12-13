@@ -10,9 +10,12 @@ Subcommands (each exits 0 on pass, 1 on a failure, 2 when the run did not reach 
       same session straight after the first), greedy with top-2 logprobs. Run once on a build with --save, once on
       the build to compare with --ref: every token id and every logprob must be equal (the rows are the same bytes, read from the store).
   leak     [--nodes n1,n2,n3,n4] [--rows-spans 36]
-      A request of 36 x 1,100 = 39,600 rows: STATS image_numbers rises to ceil(rows/204) = 195 while it prefills and is 0 after
-      it ends; pool_free is back to its value before; with --nodes, every rank's MemAvailable (/proc/meminfo over ssh) is back
-      within --spread GiB (a lasting fall fails the test). The test's own request payload
+      A request of 36 x 1,100 = 39,600 rows: STATS image_numbers rises to ceil(rows/819) = 49 while it prefills and is 0 after
+      it ends; pool_free is back to its value before; with --nodes, no rank's MemAvailable (/proc/meminfo over ssh) has fallen by
+      more than --spread GiB (a leak is less memory after; a rise is printed as information). On the served engine (--v9) the
+      request's lent groups (image staging, the encoder's work areas) stay lent for the engine's linger (30 s, Caps.linger_ms) for
+      the next image request and come back after it: the after-readings wait until pool_free is back, up to --settle-s seconds, so
+      they are taken with nothing lent, as the before-readings are. The test's own request payload
       is freed before the nodes are read. The workers are judged by MemAvailable; the box the client runs on (rank 0's Spark, 'local') by the
       engine's own terms (its cgroup's memory.current, rank 0's VmRSS, the engine's GPU memory: each within --engine-tol-mib, 256, of
       its value before) and the store's (image_numbers 0, pool_free back); its MemAvailable, /proc/meminfo's terms and the client's
@@ -22,8 +25,11 @@ Subcommands (each exits 0 on pass, 1 on a failure, 2 when the run did not reach 
       After each, image_numbers is 0 (a client that left is found at the next prefill piece: --wait seconds).
   resume   [--log ENGINE.log]
       More sessions than slots (start with --slots 2): an image request (700 rows) decodes in turns beside two text decoders and
-      loses its line; its reply must equal the same request alone. With --log the run proves it reached a resume that sent no
-      row ("images: ... held") and exits 2 when it did not.
+      loses its line; its reply must equal the same request alone. With --log (the engine started with --setenv
+      DSGB10_LOG_DETAIL=1: a go's image line is a detail line) the run proves it reached a resume, a later go of the image request,
+      and exits 2 when it did not. Rows sent as rows: the resume holds the rows and sends none ("held"). The served engine (--v9):
+      a pulling request's rows go back at its read's end, so its resume takes them again and pulls its images anew ("taken, to be
+      encoded here" or "to be taken image by image").
   pair
       Two image requests at once on different sessions beside a text decoder: each reply equals its alone run, image_numbers is
       the sum of both while both run and 0 after.
@@ -48,9 +54,19 @@ Subcommands (each exits 0 on pass, 1 on a failure, 2 when the run did not reach 
       image_store_test.py --socket S --tokens T.npy move --logs rank0.log rank1.log rank2.log rank3.log --save I-ref.json
       image_store_test.py --socket S --tokens T.npy move --logs rank0.log rank1.log rank2.log rank3.log --ref I-ref.json [--pixels] [--null]
 
-Engine settings (engine-test.sh takes them as one string; as image_link_test.py and resume_test.py):
-  replies / leak / cancel / pair / ttft:  engine-test.sh BIN "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 0" image_store_test.py ...
-  resume:  engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 400000 --disk-gib 0" image_store_test.py resume --log ~/dsgb10/logs/...
+Engine settings (engine-test.sh takes them as one string; as image_link_test.py and resume_test.py).
+--v9: the served engine (leases and the helper as served). The requests are protocol 9 with pixels: each span is one image whose rows are
+as near the span's as an image may be (at most 1,024: a 1,100-row span is a 1,024-row image), the same text around them, each staging its
+lease's final size before its SUBMIT (pixel_client.enable_leases); the counts follow the images' own rows.
+  replies / leak / cancel / pair / ttft:  engine-test.sh BIN "--slots 4 --big-slots 0 --disk-gib 0 --disk-tag imgs" image_store_test.py --v9 ...
+  resume:  engine-test.sh BIN "--slots 2 --big-slots 0 --disk-gib 0 --disk-tag imgs" image_store_test.py --v9 resume --log ~/dsgb10/logs/...
+  (the store as served: the start's floor counts one largest image request and lease, which the old --pool-tokens no longer hold)
+  move:  --v9 move --pixels.
+Without --v9 the requests send rows as rows (FLAG_IMAGES, version 4), which an engine that lends refuses on every connection; they run on a
+FAULT build (DSGB10_TEST_FAULTS) without leases and without the helper, images allowed in that untested mode:
+  R="--no-leases --memlimit-socket off --setenv DSGB10_IMAGES_ANY_MODE=1"
+  engine-test.sh FAULT_BIN "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 0 $R --disk-tag imgs" image_store_test.py CASE ...
+  move without --pixels (rows moved while read) has the rows route only.
 
   python3 engine/server/tests/image_store_test.py --socket S --tokens T.npy replies --save ref-installed.json     (one build)
   python3 engine/server/tests/image_store_test.py --socket S --tokens T.npy replies --ref ref-installed.json     (the build to compare)
@@ -75,6 +91,7 @@ from collections import deque
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import CANCEL, DONE, PROGRESS, SUBMIT, TOKENS, F_KEEP, F_LOGPROBS, REASONS, Engine, load_npy_i32  # noqa: E402
 from stats_test import NAMES, STATS, STATS_REQ, stats  # noqa: E402
+from pixel_client import PullEngine, enable_leases, pixel_submit, rows_of  # noqa: E402
 
 
 class Conn(Engine):
@@ -103,10 +120,67 @@ class Conn(Engine):
     def done_seen(self, rid):
         return any(t == DONE and struct.unpack('<Q', p[:8])[0] == rid for t, p in self.q)
 
+class Conn9(PullEngine):
+    """A protocol-9 connection, as the served engine takes images: whole-frame pixel requests (kFlagPixels), each staging its lease's
+    final size first (pixel_client.enable_leases), STATS asked on it as Conn asks (the frames before its answer kept for frame())."""
+
+    def __init__(self, path):
+        self.q = deque()
+        super().__init__(path, 9)
+        enable_leases(self)
+
+    def frame(self):
+        return self.q.popleft() if self.q else PullEngine.frame(self)
+
+    def numbers(self):
+        time.sleep(0.6)
+        self.send(STATS_REQ, struct.pack('<II', 0, 0))
+        while True:
+            t, p = PullEngine.frame(self)
+            if t == STATS:
+                n = struct.unpack('<II', p[:8])[1]
+                return dict(zip(NAMES, struct.unpack('<%dQ' % n, p[8:8 + 8 * n]))).get('image_numbers')
+            self.q.append((t, p))
+
+    def done_seen(self, rid):
+        return any(t == DONE and struct.unpack('<Q', p[:8])[0] == rid for t, p in self.q)
+
+
+def connect(path, v9):
+    """The test's connection: protocol 9 with pixels and leases (--v9: the served engine), else rows sent as rows (an engine that lends
+    nothing: a fault build started with --no-leases, see the header)"""
+    return Conn9(path) if v9 else Conn(path)
+
+
+def grid_for(rows):
+    """An image's patches (h, w) whose rows are exactly `rows` (rows_of: ceil(h/3) * (ceil(w/3) + 1) + 2), the squarest such, at most
+    1,024 rows and 9,216 patches (the engine's limits for one image); the most rows under that when none is exact"""
+    rows = min(rows, 1024)
+    while rows > 3:
+        best = None
+        for a in range(1, rows):
+            if (rows - 2) % a:
+                continue
+            b = (rows - 2) // a - 1
+            if b < 1 or 9 * a * b > 9216:
+                continue
+            c = (abs(a - b), 3 * a, 3 * b)
+            best = c if best is None or c < best else best
+        if best:
+            return best[1], best[2]
+        rows -= 1
+    return 3, 3
+
+
+def pixel_bytes(h, w, seed):
+    import random
+    return random.Random(seed).randbytes(588 * h * w)
+
+
 F_IMAGES = 8
 IMAGE_ID = 129264
 DIM = 5120
-PER_NUMBER = 204  # whole rows in one store number (2 MiB of a number's first array / 10,240 B)
+PER_NUMBER = 819  # rows in one store number: each rank holds its quarter of a row (2 MiB of a number's first array / 2,560 B; img_rows.h)
 S0 = 0x696d6773746f0000  # 'imgsto'
 fails = 0
 
@@ -156,7 +230,21 @@ def rows_bytes(n, seed):
 
 
 def image_submit(e, session, text, spans, seed, max_new=24, keep=True, base=0, tail=64):
-    """text: token ids; spans: [(position, rows)] in the prompt where image ids go. The prompt is text[0:p0] + ids + text..."""
+    """text: token ids; spans: [(position, rows)] in the prompt where image ids go. The prompt is text[0:p0] + ids + text...
+    On a protocol-9 connection each span is one image of pixels whose rows are as near the span's as an image may be (grid_for: at most
+    1,024), the same text around them; e.last_rows is the request's rows either way."""
+    if isinstance(e, Conn9):
+        gaps, plen, ti, images = [], 0, 0, []
+        for k, (p_at, rows) in enumerate(spans):
+            take = p_at - plen  # the text before the span, as the rows form lays it out
+            gaps.append(text[ti:ti + take])
+            ti += take
+            plen += take + rows
+            h, w = grid_for(rows)
+            images.append((h, w, pixel_bytes(h, w, seed * 1000 + k)))
+        e.last_rows = sum(rows_of(h, w) for h, w, _ in images)
+        rid, top = pixel_submit(e, session, [], images, max_new=max_new, top=2, gaps=gaps, tail=text[ti:ti + tail], keep=keep)
+        return rid, top, sum(len(g) for g in gaps) + e.last_rows + len(text[ti:ti + tail])
     prompt, pos, ti = [], 0, 0
     sp = []
     for (p_at, rows) in spans:
@@ -173,6 +261,7 @@ def image_submit(e, session, text, spans, seed, max_new=24, keep=True, base=0, t
     body = hdr + struct.pack('<I', 1) + struct.pack('<%dI' % len(prompt), *prompt)
     body += struct.pack('<I', len(sp)) + b''.join(struct.pack('<IIQ', s, r, 0) for s, r in sp)
     total = sum(r for _, r in sp)
+    e.last_rows = total
     body += rows_bytes(total, seed)
     e.send(SUBMIT, body)
     return rid, 2, len(prompt)
@@ -279,9 +368,20 @@ def let_go():
 
 
 def leak_ok(node, x, y, spread, own_growth):
-    """a node's MemAvailable fell from x to y GiB: within the spread, once the fall this process's own resident growth explains
-    on the node it runs on ('local') is taken out"""
-    return abs((x - y) - (own_growth if node == 'local' else 0.0)) <= spread
+    """a node's MemAvailable went from x to y GiB: a leak is a fall, so only a fall beyond the spread fails, once the part of it this
+    process's own resident growth explains on the node it runs on ('local') is taken out. A rise is not a leak"""
+    return (x - y) - (own_growth if node == 'local' else 0.0) <= spread
+
+
+def wait_pool_back(e, want, seconds):
+    """STATS until pool_free is `want` again, at most `seconds`: (the last STATS, the seconds it took). The served engine keeps a
+    request's lent groups for its linger after the request ends; rows sent as rows lend nothing, and the first reading is back"""
+    t0 = time.time()
+    while True:
+        s = stats(e)[2]
+        if s['pool_free'] == want or time.time() - t0 >= seconds:
+            return s, time.time() - t0
+        time.sleep(1.0)
 
 
 def need_s3(e):
@@ -328,8 +428,8 @@ def t_replies(a, e, T):
 
 def big(e, T, session, n_spans=36, seed=9, max_new=8):
     text, spans = layout(T, 2000, n_spans, 1100, 1200)
-    rows = sum(r for _, r in spans)
-    return image_submit(e, session, text, spans, seed, max_new=max_new, keep=False), rows
+    req = image_submit(e, session, text, spans, seed, max_new=max_new, keep=False)
+    return req, e.last_rows
 
 
 MEMINFO_TERMS = ('MemAvailable', 'MemFree', 'Cached', 'Shmem', 'AnonPages', 'Slab', 'SUnreclaim', 'Mlocked', 'Unevictable',
@@ -387,10 +487,15 @@ def t_leak(a, e, T):
     o = collect(e, req)
     print('  request: %s, %d tokens, prefill %.1f s, %d rows' % (o['reason'], len(o['ids']), o['prefill_us'] / 1e6, rows))
     need(not o['error'], 'the request ran')
-    check(peak == want, 'while it ran the ranks held %d image numbers (ceil(%d / 204) = %d)' % (peak, rows, want))
+    check(peak == want, 'while it ran the ranks held %d image numbers (ceil(%d / %d) = %d)' % (peak, rows, PER_NUMBER, want))
     time.sleep(1.5)
     s1 = stats(e)[2]
     check(s1['image_numbers'] == 0, 'after it ended image_numbers is %d' % s1['image_numbers'])
+    if s1['pool_free'] != s0['pool_free']:
+        print('  information: pool_free %d at the request\'s end (was %d): the lent groups linger; waiting for them, at most %d s' %
+              (s1['pool_free'], s0['pool_free'], a.settle_s))
+        s1, took = wait_pool_back(e, s0['pool_free'], a.settle_s)
+        print('  information: %.0f s after the end pool_free is %d' % (took + 1.5, s1['pool_free']))
     check(s1['pool_free'] == s0['pool_free'], 'pool_free is back: %d (was %d)' % (s1['pool_free'], s0['pool_free']))
     if nodes:
         del req, o  # the client's own payload is freed before anything is read
@@ -410,7 +515,9 @@ def t_leak(a, e, T):
                 print('    %-16s %d -> %d %s' % (k, p0['meminfo'].get(k, 0), p1['meminfo'].get(k, 0), '' if k.startswith('Huge') else 'kB'))
         for n, x, y in zip(nodes, m0, m1):
             if n != 'local':
-                check(leak_ok(n, x, y, a.spread, 0.0), '%s MemAvailable %.2f -> %.2f GiB (spread %.2f)' % (n, x, y, a.spread))
+                check(leak_ok(n, x, y, a.spread, 0.0), '%s MemAvailable %.2f -> %.2f GiB (a fall beyond %.2f fails)' % (n, x, y, a.spread))
+                if y - x > a.spread:
+                    print('  information: %s MemAvailable rose %.2f GiB (not a leak)' % (n, y - x))
 
 
 # ---- cancel ---------------------------------------------------------------------------------------------------------------
@@ -437,7 +544,7 @@ def t_cancel(a, e, T):
     req2, rows = big(e, T, S0 + 21, max_new=2000)
     need(wait_numbers(e, numbers_for(rows), 60) == numbers_for(rows), 'the second request holds its numbers')
     e.s.close()
-    e = Conn(a.socket)
+    e = connect(a.socket, isinstance(e, Conn9))
     check(wait_numbers(e, 0, a.wait) == 0, 'after the client closed its connection: image_numbers 0')
     # a RELEASE of its session while it runs (applied at its end)
     req3, rows = big(e, T, S0 + 22, max_new=200)
@@ -481,9 +588,19 @@ def t_resume(a, e, T):
         with open(a.log, 'rb') as f:
             f.seek(log_off)
             txt = f.read().decode(errors='replace')
-        held = re.findall(r'images: \d+ spans, \d+ rows, held in', txt)
-        need(len(held) >= 1, 'rank 0 logged %d go(es) that held the rows and sent none (a resume)' % len(held))
-        print('  log: %d "held" lines, %d "taken and sent" lines' % (len(held), len(re.findall(r'taken and sent', txt))))
+        # the image request's goes (serve.cpp images(): a detail line), its first and every later one
+        goes = re.findall(r'serve: req %d images: \d+ spans(?: \([^)]*\))?, \d+ rows, (.+?) in [\d.]+ ms' % req[0], txt)
+        print('  log: %d go(es) of the image request (req %d): %s; %d "resumes" line(s)' %
+              (len(goes), req[0], '; '.join(goes) or 'none', len(re.findall(r'serve: req %d resumes ' % req[0], txt))))
+        need(len(goes) >= 1, 'rank 0 logged the image request\'s first go: the log is read (the engine runs with --setenv DSGB10_LOG_DETAIL=1)')
+        if isinstance(e, Conn9):
+            # a pulling request's rows go back at its read's end (release_read_images): its resume takes and pulls them anew
+            again = [g for g in goes[1:] if g.startswith('taken, to be encoded') or g.startswith('to be taken image by image')]
+            what = 'took its rows again and pulled its images anew'
+        else:
+            again = [g for g in goes[1:] if g == 'held']
+            what = 'held the rows and sent none'
+        need(len(again) >= 1, 'rank 0 logged %d later go(es) of the image request that %s (a resume)' % (len(again), what))
 
 
 # ---- pair -----------------------------------------------------------------------------------------------------------------
@@ -497,7 +614,9 @@ def t_pair(a, e, T):
     peak = 0
     dec = e.submit(S0 + 42, T[70000:72000], max_new=200, keep=False, stop=())
     rx = image_submit(e, S0 + 43, tx, sx, 6, keep=False)
+    rows_x = e.last_rows
     ry = image_submit(e, S0 + 44, ty, sy, 7, keep=False)
+    rows_y = e.last_rows
     res, pending = {}, {rx[0]: 'x', ry[0]: 'y', dec[0]: 'd'}
     outs = {'x': {'ids': [], 'lp': []}, 'y': {'ids': [], 'lp': []}, 'd': {'ids': [], 'lp': []}}
     while pending:
@@ -515,8 +634,8 @@ def t_pair(a, e, T):
             pending.pop(struct.unpack('<Q', p[:8])[0], None)
     check(outs['x']['ids'] == ax['ids'] and outs['x']['lp'] == ax['lp'], 'x together equals x alone')
     check(outs['y']['ids'] == ay['ids'] and outs['y']['lp'] == ay['lp'], 'y together equals y alone')
-    want = numbers_for(600) + numbers_for(900)
-    check(peak >= want - numbers_for(900) and peak <= want, 'image_numbers peaked at %d (both together: %d)' % (peak, want))
+    want = numbers_for(rows_x) + numbers_for(rows_y)
+    check(peak >= want - numbers_for(max(rows_x, rows_y)) and peak <= want, 'image_numbers peaked at %d (both together: %d)' % (peak, want))
     time.sleep(1.5)
     check(image_numbers(e) == 0, 'all ended: image_numbers 0')
 
@@ -653,14 +772,19 @@ def main():
     ap.add_argument('--nodes', default='')
     ap.add_argument('--spread', type=float, default=0.15)
     ap.add_argument('--engine-tol-mib', type=float, default=256, dest='engine_tol_mib')
+    ap.add_argument('--settle-s', type=float, default=45, dest='settle_s')  # leak: the engine's 30 s linger of lent groups, and a margin
     ap.add_argument('--rows-spans', type=int, default=36, dest='rows_spans')
     ap.add_argument('--wait', type=float, default=60)
     ap.add_argument('--new', type=int, default=400)
     ap.add_argument('--log')
+    ap.add_argument('--v9', action='store_true', help='protocol 9: pixels and leases, as the served engine takes images (else rows sent as rows: '
+                    'a fault build started without leases, see the header)')
     a = ap.parse_args()
     T = [int(x) for x in load_npy_i32(a.tokens)]
     assert len(T) >= 100000, 'the token file is too short'
-    e = Conn(a.socket)
+    if a.v9 and a.cmd == 'move' and not a.pixels:
+        ap.error('move without --pixels sends rows as rows: the fault route (see the header); with --v9 run move --pixels')
+    e = connect(a.socket, a.v9)
     print('engine: %s, context %d' % (e.name, e.max_ctx))
     if a.cmd == 'replies' and not (a.save or a.ref):
         ap.error('replies needs --save or --ref')

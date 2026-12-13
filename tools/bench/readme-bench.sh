@@ -11,7 +11,7 @@
 # The lossy MoE re-route's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
 # another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL (deepseek-v4.1-flash-1017), TESTS.
-# tools/bench/readme-run/ holds the README's own run, made this way.
+# tools/bench/readme-run/ and readme-run-base/ hold the README's own runs, made this way.
 set -euo pipefail
 
 OUT=${1:?usage: tools/bench/readme-bench.sh OUT_DIR}

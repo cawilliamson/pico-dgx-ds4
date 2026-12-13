@@ -61,6 +61,17 @@ inline void handler(int sig) {
   const int k = backtrace(frames, 64);
   backtrace_symbols_fd(frames, k, 2);
 }
+inline void stack_here(int) {
+  char b[64];
+  char* p = b;
+  put(p, "rank ");
+  put(p, g_rank_text);
+  put(p, ": a thread's call stack, asked for by the watchdog\n");
+  (void)!::write(2, b, (size_t)(p - b));
+  void* frames[64];
+  const int k = backtrace(frames, 64);
+  backtrace_symbols_fd(frames, k, 2);
+}
 inline void install(int rank) {
   g_rank = rank;
   char* p = g_rank_text;
@@ -79,5 +90,12 @@ inline void install(int rank) {
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = SA_RESETHAND | SA_NODEFER;
   for (const int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) sigaction(sig, &sa, nullptr);
+  // SIGUSR2: the thread it is sent to writes its call stack and goes on (the watchdog asks the main thread and the encoder's worker for
+  // theirs before it aborts on a unit past its deadline)
+  struct sigaction su;
+  std::memset(&su, 0, sizeof su);
+  su.sa_handler = stack_here;
+  sigemptyset(&su.sa_mask);
+  sigaction(SIGUSR2, &su, nullptr);
 }
 }  // namespace lastwords

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Long copy steps (DSGB10_COPY_ROWS, model/copy_run.h) on the Sparks: the GPU rows G2, G3 and G4's commands, run by hand on
+# Long copy steps (DSGB10_COPY_ROWS, model/copy_run.h) on the Sparks: the commands of its sections g2, g3 and g4 (G1 to G4 below), run by hand on
 # the four Sparks (not by the build): the engine stopped for G2, running for G3 and G4. Each section says what it
 # proves and which settings it needs; the settings go on every rank (the start refuses ranks that differ).
 #
@@ -93,8 +93,8 @@ block3)
   # is verified; rows of at most 8 take the certified bodies, whose bits do not depend on the row count). Pass: ids equal, greedy and
   # sampled; logprob bits are reported (equal expected). Control: none needed beyond block2; the unset run is its reference.
   for L in 1024 4096 8192; do
-    echo "python3 $HERE/bit_probe.py --socket $SOCK --tokens $OUT/copy-$L.npy --out $OUT/B7-$L-mode.json --n 4 --len $L --new 400 [mode]"
-    echo "python3 $HERE/bit_probe.py --compare $OUT/U-$L-mode.json $OUT/B7-$L-mode.json"
+    echo "python3 $HERE/bit_probe.py --socket $SOCK --tokens $OUT/copy-$L.npy --out $OUT/rows64-$L-mode.json --n 4 --len $L --new 400 [mode]"
+    echo "python3 $HERE/bit_probe.py --compare $OUT/U-$L-mode.json $OUT/rows64-$L-mode.json"
   done
   ;;
 ring)
@@ -106,7 +106,7 @@ ring)
   # and --ref on this one, its tokens and log-probabilities must be equal too. Needs: ENGINE_TEST (a script that starts the engine binary with these arguments, runs the test and stops it), TESTDIR
   # (this tree's server/tests on the Spark).
   ET=${ENGINE_TEST:?engine-test.sh} TD=${TESTDIR:?this tree\'s server/tests}
-  ARGS="--slots 32 --big-slots 0 --pool-free-gib 6.3 --prefill-loan-low-groups 8 --prefill-loan-high-groups 8 --setenv DSGB10_LOG_DETAIL=1 --disk-tag ringcp --disk-gib 32"
+  ARGS="--slots 32 --big-slots 0 --pool-free-gib 6.3 --setenv DSGB10_LOG_DETAIL=1 --disk-tag ringcp --disk-gib 32"
   echo "+ MAXCTX=4194304 TESTDIR=$TD $ET $ENGINE_BIN \"$ARGS\" ring_copy_gpu.py --log ~/dsgb10/logs/engine-ring_copy_gpu.log --below 1000000 --max-new 1024"
   MAXCTX=4194304 TESTDIR="$TD" "$ET" "$ENGINE_BIN" "$ARGS" ring_copy_gpu.py --log "$HOME/dsgb10/logs/engine-ring_copy_gpu.log" --below 1000000 --max-new 1024
   ;;

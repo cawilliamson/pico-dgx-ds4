@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -35,6 +38,7 @@
 #include "model/pool_rules.h"
 #include "model/row_attn_rule.h"
 #include "model/store_core.h"
+#include "model/vit_slots.h"
 #include "model/vmm.h"
 
 namespace model {
@@ -295,8 +299,12 @@ struct Model::Impl {
   // the chunk handles the pool holds for `nums` numbers (and the arrays' bytes for them)
   size_t pool_chunks_for(size_t nums, size_t* bytes = nullptr) const;
   // numbers one conversation of the longest open window needs: what the pool keeps whatever it lends
-  size_t lend_whole() const;
-  size_t lend_room_whole() const;  // numbers one conversation of the longest window the options allow needs, open or not
+  // what tenant `id` leaves (-1: the image tenants' view, no keep of the image set): one conversation, the image rows and, for a
+  // non-image tenant, the image set's keep left (lend::image_keep_numbers of lend_keep_groups)
+  size_t lend_whole(int id = -1) const;
+  size_t lend_room_whole(int id = -1) const;  // numbers one conversation of the longest window the options allow needs, open or not
+  size_t lend_keep_extra = 0;      // and what the tenants leave beside it (Model::set_lend_keep: one largest image request's rows)
+  int lend_keep_groups = 0;        // the image set's maxima K, groups: the work areas + one largest lease (Model::set_lend_keep)
   int lend_settle();  // what is owed, asked for again (every rank)
   // The tenants of the pool (lend.h's table, tenant.cu): the windows' groups are booked under id 0 from window_open / window_close,
   // the Engram cache's under id 1, a test build's dummy device block under id 15. One driver runs every tenant's change.
@@ -312,8 +320,8 @@ struct Model::Impl {
     uint64_t avail() const;
     uint64_t chunks_for(size_t numbers) const;
     uint64_t chunk_bytes() const;
-    size_t whole() const;
-    size_t room_whole() const;
+    size_t whole(int id) const;
+    size_t room_whole(int id) const;
     int later_groups();
     uint64_t null_bytes() const;
     bool fault(tenant::Step s);
@@ -356,6 +364,11 @@ struct Model::Impl {
     const vit::DevWeights* w = nullptr;
     uint8_t* stage = nullptr;       // pinned, kVitStageBytes: rank 0's pixels pass through it (made by set_vision)
     cudaEvent_t stage_ev = nullptr;  // the last copy out of it: the next image's copy waits for it
+    // two images in flight (vit_unit): slot 1's staging buffer and its event (slot 0 uses stage / stage_ev), the slots' compute
+    // streams, the unit's comm stream (the greatest priority: every gather of the unit, in one order) and its fork / join events
+    uint8_t* stage1 = nullptr;
+    cudaEvent_t stage1_ev = nullptr, fork_ev = nullptr, join_ev = nullptr;
+    cudaStream_t vs[2] = {}, vcomm = nullptr;
     void* area = nullptr;
     uint64_t area_bytes = 0;
     std::thread th;                  // the body's thread
@@ -363,17 +376,93 @@ struct Model::Impl {
     std::atomic<uint64_t> cur{0}, before{0};
     int device = 0;
     int mid_key = 0, mid_span = -1, mid_next = 0;
-    std::map<int, std::vector<uint8_t>> written;
+    std::map<int, std::vector<uint8_t>> written;  // under mu: the worker beside decode writes it
+    // The encoder beside decode (vit_cmd.cu): whole images on a stream of a green context of `sms` SMs, their
+    // collectives on the vision ring (its own channel and host gather), run by one worker thread in the order they were queued, the
+    // same order on every rank. The command thread queues an image (vision_run_beside) and goes on; it waits for the worker only
+    // where its state is touched (vision_drain: an image command run in place, a flight's rows freed, a tenant's or a window's change).
+    struct RowDst {
+      int r = 0, cnt = 0;  // rows [r, r + cnt) of the image
+      void* dst = nullptr; // their place in the flight's numbers, read when the image was queued
+    };
+    struct Job {
+      int key = 0, span = 0, row0 = 0, nh = 0, nw = 0;
+      int slot = -1;     // its output slot (vit_slots.h)
+      uint64_t use = 0;  // its use of the slot (1, 2, ...): it starts once the slot's use before it was released (Slots::ready)
+      std::vector<uint8_t> px;  // rank 0: the image's pixels, copied when queued (the slot's bytes go at once)
+      std::vector<RowDst> dst;
+      // a unit of two or more images (vision_run_beside_unit): each image's record, rank 0's pixels and its rows' places
+      std::vector<Model::VitUnitImage> unit;
+      std::vector<std::vector<uint8_t>> upx;
+      std::vector<std::vector<RowDst>> udst;
+    };
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Job> q;
+    std::map<int, int> inflight;                          // flight key -> its images queued or running
+    // the output slots, under mu: each one's uses given out and freed (copied into the store, or dropped with its flight), the event
+    // the last copy out of it recorded on the engine's stream (the worker waits for it before it writes the slot again), and the jobs
+    // whose rows are in a slot by their first image (key, span): its images (span, row0, rows) and their offsets in the slot
+    vitslots::Slots<Model::kVitOutSlots> out;  // each slot's uses given out and released (model/vit_slots.h)
+    cudaEvent_t out_ev[Model::kVitOutSlots] = {};
+    bool out_ev_set[Model::kVitOutSlots] = {};
+    struct OutJob {
+      int slot = 0;
+      std::vector<std::array<int, 3>> imgs;  // span, row0, rows
+      std::vector<size_t> off;
+    };
+    std::map<std::pair<int, int>, OutJob> out_jobs;
+    std::map<std::pair<int, int>, std::pair<int, double>> bdone;  // (key, span) -> (VitStatus, the image's time on the worker, ms)
+    std::thread bth;
+    std::atomic<double> job_t0{0};  // the job the worker runs began (steady clock, s); 0: idle (the watchdog's deadline for a job)
+    bool bstop = false;
+    bool bready = false;           // the worker loaded every kernel it launches in its context (vit_beside_loop)
+    void* bctx = nullptr;          // the green context's CUcontext
+    void* bgreen = nullptr;        // the green context itself (CUgreenCtx), destroyed by vision_beside_off
+    cudaStream_t bst = nullptr;    // its stream (the lowest priority)
+    comm::DevChannel bch{};        // the vision ring's channel
+    comm::Ring* bring = nullptr;   // ... and its host gather (the vote)
+    int bsms = 0;                  // the SMs it was given; 0: off
+    int bcap = 48;                 // the main collectives' most blocks once it has started (the SMs outside its context)
+    cudaStream_t bvs[2] = {}, bcomm = nullptr;                               // a unit's streams in the green context (two in flight)
+    cudaEvent_t bfork = nullptr, bjoin = nullptr, bstage_ev[2] = {};          // ... and its events, made by the worker in its context
     ~Vit() {
+      {
+        std::lock_guard<std::mutex> l(mu);
+        bstop = true;
+      }
+      cv.notify_all();
+      if (bth.joinable()) bth.join();
       if (th.joinable()) th.join();
     }
   } vit;
+  void vit_beside_loop();  // vit_cmd.cu: the worker
+  void vit_drain(int key);  // vit_cmd.cu: until no image of flight `key` (0: of any) is queued or running on the worker
+  void vit_copy(int key, int span);  // vit_cmd.cu: a done job's rows from its output slot into the store, on the engine's stream
+  void vit_out_drop(int key);        // a flight's rows freed (img_free): its jobs' slots freed now (done) or at their end
+  uint8_t* out_place(int slot, size_t off);  // vit_cmd.cu: a place in the encoder's output slot `slot`
+  void graphs_drop();  // model.cu: the step graphs captured so far go (each is captured again at its next use)
   int rows_tenant_lend(int phase, int64_t mib);  // rows_lend.cu: tenant lend::kTenantPrefill
   bool pf_big_ready() const;  // the lent set of prefill row buffers is whole and its tenant has no change in flight
   int vit_tenant_lend(int phase, int64_t mib, bool capped);  // tenant.cu's tenant_lend for id 3
   int vit_run(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels);
+  // vit_run on a given stream, channel and host gather; `dst` (the worker): the span's rows' places, read when the image was queued
+  // (the command thread checked the image then: nothing of the store is read here)
+  int vit_run_on(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels, cudaStream_t s,
+                 const comm::DevChannel& c, comm::Ring* hr, const std::vector<Vit::RowDst>* dst);
+  int vit_unit(int key, const Model::VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad);
+  // Where a unit runs: in place (vit_unit: the model's st and the ring) or beside decode (the worker: its green context's streams and
+  // events, the vision ring, and each image's rows' places read when the unit was queued)
+  struct UnitEnv {
+    cudaStream_t base = nullptr, vs0 = nullptr, vs1 = nullptr, comm = nullptr;
+    cudaEvent_t fork = nullptr, join = nullptr, stage0 = nullptr, stage1 = nullptr;
+    const comm::DevChannel* ch = nullptr;
+    comm::Ring* hr = nullptr;
+    int gather_blocks = 8;
+    const std::vector<std::vector<Vit::RowDst>>* dst = nullptr;
+  };
+  int vit_unit_on(int key, const Model::VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad, const UnitEnv& env);
   bool vit_span_written(int key, size_t span) const;
-  void vit_prune();  // forgets the records of flights whose rows are gone
   int window_open(int f);
   void split_zone_update();  // Model::split_zone_update
   int window_close(int f);
@@ -445,7 +534,7 @@ struct Model::Impl {
   uint64_t tok_epoch = 0, hist_ep[kMaxUnits] = {};
   std::vector<uint32_t> ids;  // [R][2][24]
   // vision (docs/vision.md, set_images): the spans of the prefill in progress and the key of the flight whose rows they
-  // read (Store::img: store numbers, 204 rows each); empty for every text request
+  // read (Store::img: store numbers, each holding this rank's quarters of 819 image rows: img_rows.h kPerNumber); empty for every text request
   std::vector<std::pair<int, int>> img_span;
   std::vector<size_t> img_row0;  // span i's first row among the flight's rows
   int img_key = 0;               // the flight holding the rows (0: none)
@@ -472,6 +561,7 @@ struct Model::Impl {
   bool img_take(int key, size_t rows, int slot);
   void img_fill(int key, size_t row0, size_t n, const uint16_t* src);
   void img_free(int key);
+  void img_trim(int key, size_t below);
   size_t img_numbers() const;  // numbers the flights' rows hold now
   uint8_t* img_stage = nullptr;  // pinned, kImgStage bytes: img_fill copies each piece through it (made at the first fill)
   cudaEvent_t img_stage_ev = nullptr;  // the last copy out of it: the next piece waits for it

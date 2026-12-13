@@ -52,7 +52,11 @@ NAMES = ['pool_numbers', 'pool_free', 'pool_held', 'pool_shared', 'pool_reserved
          'copy_rows_accepted_total', 'copy_chance_pm_0', 'copy_chance_pm_1', 'copy_chance_pm_2', 'copy_chance_pm_3',
          'copy_failing_requests_total', 'lossy', 'lossy_want', 'change_wait_ms', 'change_wait_why', 'moved_numbers_total',
          'held_running', 'held_idle', 'held_with_image', 'held_without_image', 'held_unwritten', 'held_bookmarks', 'held_image_rows', 'held_shared',
-         'park_total', 'park_return_total', 'ids_held_bytes']
+         'park_total', 'park_return_total', 'ids_held_bytes', 'encode_us_total', 'encode_images_total',
+         'encode_gap_max_us', 'encode_beside_us_total', 'encode_equiv_us_total',
+         'leases_open', 'lease_bytes', 'lease_asks_waiting', 'lease_groups',
+         'rest_copies_total', 'rest_copy_units_total', 'rest_copy_us_total', 'rest_copy_max_us',
+         'take_copies_total', 'take_copy_units_total', 'take_copy_us_total', 'take_copy_max_us']
 S0 = 0x7374617400000000  # 'stat'
 fails = 0
 
@@ -195,7 +199,7 @@ ARMS = {'inprompt': arm_inprompt, 'inrun': arm_inrun}
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--numbers', type=int, help="the pool's numbers (its startup line)")
     ap.add_argument('--lines', type=int)
     ap.add_argument('--arm', choices=('inprompt', 'inrun'), help='a 5.15 arm instead of the frame checks (see the top)')

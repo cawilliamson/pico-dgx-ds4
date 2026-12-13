@@ -37,13 +37,26 @@ memory taken and fails its start.
 
 ## Upgrade
 
-1. On rank 0 in the repository: update the sources, rebuild (`cmake --build engine/build -j4`; `(cd frontend && cargo build --release -j4)`).
+1. On rank 0 in the repository: update the sources, rebuild (`cmake --build engine/build -j4`; `(cd frontend && cargo build --release -j4)`:
+   4 jobs beside the running engine, whose memory a build with many jobs would take). `deploy/setup.sh` refuses while the engine runs.
 2. Keep what runs: `cp ~/dsgb10/bin/dsgb10_rank ~/dsgb10/bin/dsgb10_rank.prev; cp ~/dsgb10/bin/dsfront ~/dsgb10/bin/dsfront.prev; cp ~/dsgb10/pico.env ~/dsgb10/pico.env.prev`.
 3. Put the rebuilt binaries and units in place: `../deploy/pico-ctl.sh install "$PWD"` (from `ds41f-4xgx10-switchless`). It enables and starts nothing.
 4. A front-end change alone: `systemctl --user restart pico-front`. An engine or settings change: `systemctl --user restart pico-engine`
    (the front-end holds requests meanwhile). The first start copies the rebuilt engine to the workers.
 5. Check the start lines, `/health`, one request, and `MemAvailable` on every Spark (more than `--pool-free-gib` at an idle
    engine: [store.md](store.md#what-stays-free)).
+
+**An upgrade with `deploy/setup.sh`** (the engine and the front-end stopped first: `systemctl --user stop pico-front pico-engine`;
+setup refuses otherwise) does steps 1-4 itself and restarts the media workers on the new image. Its settings step writes `pico.env`
+from the served defaults and keeps the previous file as `~/dsgb10/pico.env.before-setup` (it prints that line): your own changes
+(an engine argument such as `--pool-free-gib 3`, a `KEEP_GIB`, an added `--listen`) are not carried over. Put them back after setup
+ends, then restart the engine:
+
+```bash
+diff <(grep -v '^#' ~/dsgb10/pico.env.before-setup) <(grep -v '^#' ~/dsgb10/pico.env)   # what setup changed
+# edit ~/dsgb10/pico.env: your settings back; keep setup's new values (MEDIA_IMAGE, new defaults)
+systemctl --user restart pico-engine
+```
 
 What an upgrade changes for stored data:
 
@@ -101,9 +114,10 @@ A crashed rank's log is the one to read first: rank 0 reports `socket read: peer
 | `serve: BUG: a read-back the count paid for was refused` | a bookkeeping disagreement in the store | the engine carries on; keep the log and report it |
 | `not a kept index`, a start with empty sessions | the kept sessions were written by another binary, weights or arguments | expected after an upgrade |
 | `PREFIX_GONE` (a DONE reason, engine to front-end) | the engine restarted or does not hold the prefix | the front-end sends the whole prompt once; nothing to do |
-| `DONE too-large` / HTTP 413 | a request frame over `--frame-stage-mib` (400) or an image over `--front-image-mib` | send a smaller request or raise the cap (and `--pool-free-gib` follows) |
+| `DONE too-large` / HTTP 413 | a request frame over `--frame-stage-mib` (400), or a request whose images need more memory than the largest lease (`--lease-max-mib`) | send a smaller request or raise the cap (and `--pool-free-gib` follows) |
+| `the start is refused: images need --leases, the memory helper ...` | the start has `--vision-weights` with `--no-leases` or `--memlimit-socket off` | images need both (defaults of `--mode serve`); `systemctl --user status pico-memlimit` on each Spark |
+| HTTP 503 "the engine could not lend this request's image memory" | the engine refused an image request's lease: a media worker's memory limit could not be set (its Spark's `pico-memlimit` is down or refused the value) | `systemctl --user status pico-memlimit` on each Spark; its log names the refusal |
 | `this engine has no image encoder` | the engine started without `--vision-weights`, or `store: work area ... failed ...; the engine has no image encoder until the next start` | add the setting and restart; free memory for the work area |
-| HTTP 429 with `Retry-After` on an image | rows of images in flight are over `--max-image-rows-in-flight` (80,000) | retry after the header's seconds |
 | `engram row cache: display reservation not used (...)` | `--engram-vram on` could not open `/dev/dri/card0` (owner, or a screen is connected) | fix the owner, or use `--engram-vram off`; the cache runs in ordinary memory |
 | `copy: DSGB10_COPY_TABLE=... cannot read it on this rank` | `copy-T.txt` is missing on that Spark | put it at the same path on every Spark |
 | `copy drafting settings differ between the ranks` | a Spark has other `DSGB10_COPY*` settings, or another table file, than the others | set the same on every Spark (the engine stops at its start and names each rank's values) |

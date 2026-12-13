@@ -5,9 +5,9 @@ decoding sessions, the work area at the start. The host tests (vit_sched_test, i
 
 WHAT IT NEEDS. A FAULT BUILD (cmake -DDSGB10_TEST_FAULTS=ON) with the engine started on all four Sparks, rank 0's socket named, dsfront
 stopped (the engine serves one front-end connection at a time, so this script's one connection carries the decoding sessions, STATS and the
-pixel requests), the usual production settings (--vision-weights, --pool-free-gib, the 1M window), DSGB10_STORE_CHECK=1 in every rank's
+pixel requests), the served settings (--vision-weights, --pool-free-gib, the 1M window), DSGB10_STORE_CHECK=1 in every rank's
 environment, and for the byte tests DSGB10_VIT_DUMP=DIR (a directory every Spark has; each rank writes the rows it encoded) and
-DSGB10_VIT_POISON=1. The images are the reference run's as `.u8` files (588 * H * W bytes, FILE:HxW as pixel_client.py), and --ref DIR holds each image's
+DSGB10_VIT_POISON=1 (each rank writes its quarter of every row, [rows][1280]; the four side by side are the span). The images are the reference run's as `.u8` files (588 * H * W bytes, FILE:HxW as pixel_client.py), and --ref DIR holds each image's
 unsplit span rows, `<basename of the image file>.span.bin`, written by `vit_ring_test --only correct --raw FILE:HxW ... --dump-spans DIR`
 (the unsplit run on rank 0's whole weights: F3a's test). --hosts names rank 0..3's ssh targets ('local' for this machine) so the dumps are read.
 
@@ -28,19 +28,26 @@ unsplit span rows, `<basename of the image file>.span.bin`, written by `vit_ring
             printed and must be under --wait-max-s (the first image's remaining time: its 32 ranges and the decoders' windows).
   cancel    cancels a clip after each of --delays seconds (the largest image's command, after image k, between two block ranges when the
             engine has DSGB10_VIT_BUDGET_MS=0.001), then a single image of --image on the same connection: its rows are right every time;
-            --vote: the engine has DSGB10_VIT_FAIL=rank:R,at:vote: the first request is answered with the ranks-disagree error, the
-            next is right.                                                                                              [vit_cancel]
+            --vote: the engine has DSGB10_VIT_FAIL=rank:R,at:vote (one value of rank R's merger output G1 changed before the vote): the
+            first request is answered with the ranks-disagree error, the next is right. Its negative control: the same run on a build with
+            -DPICO_NO_G1_VOTE in CMAKE_CUDA_FLAGS (no vote): the first request is not refused.                                                                                              [vit_cancel]
   resume    turn 1 of a kept session with --image, then turn 2 (the same prompt and more) with --fillers other sessions beside it, until the
             engine's log (--log rank0.log) shows the session read again from the start; turn 2's reply is compared with the same turn run
             alone (greedy): the image is encoded after the resume line.                                               [vit_resume]
-  arena     the start: with --logs (the four ranks') the tenant line "work area (device memory, required): 2 groups", the hand-over's proof,
-            the four ranks' lines equal; STATS tenant_groups[3] = 2 and the pool exactly 128 numbers under the pool of the start line;
+  arena     the start: with --logs (the four ranks') the tenant line "work area (device memory, required): N groups" (--work-groups, 3: the
+            two work areas of the overlapped encoder), the hand-over's proof, the four ranks' lines equal; STATS tenant_groups[3] = N and
+            the pool exactly 64 N numbers under the pool of the start line;
             --fault room (a pool sized so that the room is one group: the area, which needs two, is refused whole: 0 groups and no block on
             every rank) or --fault alloc (the engine started with DSGB10_VIT_FAIL=rank:R,at:alloc): every rank at 0 groups, a text request equal to
             --text-ref (saved by --save-text on a normal start), a pixel request answered with the error and the connection alive. [vit_arena]
   clip      the arm of the pass line: --clip beside --sessions 8, --runs 5: the decoders' longest silence inside the request (median at
             most the gap, no run above 0.70 s), the clip's first token against --clip-first-s (14.979), the single --single image's
             engine-side time to its first token against --single-first-s (0.737).                                        [section 3's arm]
+  unit      two images in flight (vit_unit): with no decoders a request's images are one unit, run as one overlapped command. --image X
+            and --image2 Y (one grid, other pixels: only the bytes tell them apart), then Y X, then (--mixed FILE:HxW ...) a longer request
+            of mixed sizes: every span's four quarters side by side equal the unsplit run's (--ref), and rank 0's log (--log, the engine
+            with DSGB10_LOG_DETAIL=1) has an "encoded as one overlapped unit" line for units of two or more covering every image.  [vit_unit]
+            Its negative control: the same run on a build without the overlapped unit (every image its own command).
   check-log after any of them: --logs rank0.log .. rank3.log: no BUG line, equal store digests on the four ranks line by line, the
             expected fault lines.
 Every check prints ok / FAIL; the exit status is 0 only when all hold. Each test says in its output how many numbers the requests' rows and
@@ -177,16 +184,26 @@ def ref_of(refdir, im):
     return open(os.path.join(refdir, im.name + '.span.bin'), 'rb').read()
 
 
+QUARTER = 1280 * 2  # a rank's 1280 columns of a row (img_rows.h)
+
+
+def join_quarters(q):
+    """The four ranks' quarters ([rows][1280] each) side by side, rank order: the whole span's [rows][5120] bytes."""
+    rows = len(q[0]) // QUARTER
+    return b''.join(q[r][i * QUARTER:(i + 1) * QUARTER] for i in range(rows) for r in range(4))
+
+
 def check_flight(flight, images, refdir, tag):
-    """flight: {span: [4 byte strings]}; images in span order"""
+    """flight: {span: [4 byte strings: each rank's quarter of the span's rows]}; images in span order"""
     check(sorted(flight) == list(range(len(images))), '%s: every span was written (%s)' % (tag, sorted(flight)))
     for s, im in enumerate(images):
         rows = flight.get(s)
         if rows is None or None in rows:
             check(False, '%s: image %d: a rank wrote nothing' % (tag, s))
             continue
-        check(all(b == rows[0] for b in rows), '%s: image %d: the four ranks hold equal bytes' % (tag, s))
-        check(rows[0] == ref_of(refdir, im), '%s: image %d: equal to the unsplit run (%d bytes)' % (tag, s, len(rows[0])))
+        check(all(len(b) == len(rows[0]) and len(b) % QUARTER == 0 for b in rows), '%s: image %d: four quarters of one size' % (tag, s))
+        whole = join_quarters(rows)
+        check(whole == ref_of(refdir, im), '%s: image %d: the four quarters side by side equal the unsplit run (%d bytes)' % (tag, s, len(whole)))
 
 
 def ok_done(q, tag):
@@ -322,17 +339,29 @@ def cmd_cancel(a):
     c = Rig(a.socket, a.tokens, a.sessions)
     c.pump(time.time() + 20)
     clip, one = Image(a.clip), Image(a.image[0])
+    def settled(tag):
+        # the engine sends a request's DONE before its rows go back (finish: done, then end_images), and a STATS request is answered with
+        # the frame last published (every 0.5 s): the freed rows show at a reading up to 2 s later (read at once, a reading can still
+        # show the request's rows held)
+        s = c.numbers(tag)
+        t_end = time.time() + 2.0
+        while s[IMAGE_NUMBERS] != 0 and time.time() < t_end:
+            c.pump(time.time() + 0.25)
+            s = c.stats()
+        return s
     if a.vote:
         dump_clear(a.hosts, a.dump)
         q = c.wait(c.pixels([one], 0x76630000, c.T[:200]))
         check(q['reason'] == 'error' and 'disagree' in q['error'], 'the vote made to differ ends the request with an error (%r), the connection lives' % q['error'])
+        s = settled('after the vote')
+        check(s[IMAGE_NUMBERS] == 0, 'the failed request\'s rows were freed (image numbers %d, read for up to 2 s: the STATS cadence)' % s[IMAGE_NUMBERS])
         dump_clear(a.hosts, a.dump)
         q = c.wait(c.pixels([one], 0x76630001, c.T[:200]))
         ok_done(q, 'the next request (the fault fires once)')
         for fl in dump_read(a.hosts, a.dump).values():
             check_flight(fl, [one], a.ref, 'the next request')
-        s = c.numbers('after the vote')
-        check(s[IMAGE_NUMBERS] == 0, 'the failed request\'s rows were freed (image numbers %d)' % s[IMAGE_NUMBERS])
+        s = settled('after the next request')
+        check(s[IMAGE_NUMBERS] == 0, 'the next request\'s rows were freed too (image numbers %d, read for up to 2 s)' % s[IMAGE_NUMBERS])
         c.close()
         return 0
     for k, delay in enumerate(float(x) for x in a.delays.split(',')):
@@ -343,11 +372,7 @@ def cmd_cancel(a):
         q = c.wait(rid)
         print('  cancel at %.2f s: %s (%d tokens)' % (delay, q['reason'], len(q['ids'])))
         check(q['reason'] in ('cancelled', 'stop', 'length'), 'the cancelled request ended (%s)' % q['reason'])
-        s = c.numbers('after the cancel')
-        t_end = time.time() + 2.0  # STATS are published on a cadence: the freed rows show at the next reading, within 2 s
-        while s[IMAGE_NUMBERS] != 0 and time.time() < t_end:
-            c.pump(time.time() + 0.25)
-            s = c.stats()
+        s = settled('after the cancel')
         check(s[IMAGE_NUMBERS] == 0, 'its rows were freed (image numbers %d, read for up to 2 s: the STATS cadence)' % s[IMAGE_NUMBERS])
         dump_clear(a.hosts, a.dump)
         q = c.wait(c.pixels([one], 0x76630101 + 2 * k, c.T[:200]))
@@ -456,9 +481,10 @@ def cmd_arena(a):
     fault = a.fault in ('alloc', 'room')
     if texts:
         line = re.search(r'store tenant 3, work area \(device memory, required\): (\d+) groups of ([\d.]+) MiB', texts[0])
-        check(line is not None and int(line.group(1)) == (0 if fault else 2), 'rank 0\'s tenant line: work area (device memory, required): %s groups' % (line.group(1) if line else '?'))
+        check(line is not None and int(line.group(1)) == (0 if fault else a.work_groups), 'rank 0\'s tenant line: work area (device memory, required): %s groups' % (line.group(1) if line else '?'))
         if not fault:
-            check(re.search(r'store: work area 0 -> 2 groups', texts[0]) is not None, 'the hand-over\'s proof is printed (rank 0: "store: work area 0 -> 2 groups")')
+            proof = 'store: work area 0 -> %d groups' % a.work_groups
+            check(proof in texts[0], 'the hand-over\'s proof is printed (rank 0: "%s")' % proof)
         if a.fault == 'room':
             print("  premise: the pool's room for the area, from the start table: %s" % re.findall(r'^chunk pool: [^\n]*', texts[0], re.M)[:1])
         got = [re.search(r'rank %d: vision work area: .*\(status (\d+)\): (.*)' % r, t) for r, t in enumerate(texts)]
@@ -473,9 +499,10 @@ def cmd_arena(a):
         engram_numbers = int(eg.group(1)) if eg else 0  # the other tenant lent at the same hand-over
     c = Rig(a.socket, a.tokens, 0)
     s = c.stats()
-    check(s[TENANT3] == (0 if fault else 2), 'STATS tenant_groups[3] = %d' % s[TENANT3])
+    check(s[TENANT3] == (0 if fault else a.work_groups), 'STATS tenant_groups[3] = %d (want %d)' % (s[TENANT3], 0 if fault else a.work_groups))
+    area = 64 * a.work_groups  # the work areas' numbers (groups of 64)
     if texts and pool and not fault:
-        check(s[0] == int(pool.group(1)) - engram_numbers - 128, 'the pool is the start line\'s %d less the Engram cache\'s %d and the area\'s 128: %d (STATS %d)' % (int(pool.group(1)), engram_numbers, int(pool.group(1)) - engram_numbers - 128, s[0]))
+        check(s[0] == int(pool.group(1)) - engram_numbers - area, 'the pool is the start line\'s %d less the Engram cache\'s %d and the areas\' %d: %d (STATS %d)' % (int(pool.group(1)), engram_numbers, area, int(pool.group(1)) - engram_numbers - area, s[0]))
     if a.pool_noflag:
         print('  the pool of a start without --vision-weights: %d; this start\'s: %d; the weights\' own cost and the area\'s 128: %d' % (a.pool_noflag, s[0], a.pool_noflag - s[0]))
     if a.save_text:
@@ -490,6 +517,52 @@ def cmd_arena(a):
         check(q['reason'] == 'error' and 'work area' in q['error'], 'a pixel request is answered with the error (%r)' % q['error'])
         q = c.wait(c.text(0x76610003, c.T[:500], max_new=8))
         check(q['reason'] in ('stop', 'length'), 'the connection is alive: the next text request runs')
+    return 0
+
+
+OVL_LINE = re.compile(r'serve: req (\d+): images (\d+)-(\d+) of \d+ encoded as one overlapped unit')
+
+
+def ovl_units(log, rid, start_re):
+    """rank 0's overlapped-unit lines of request rid in this start's log: [(first image, last image)] (1-based), waiting up to 10 s"""
+    for _ in range(20):
+        got = [(int(m.group(2)), int(m.group(3))) for m in OVL_LINE.finditer(last_start(open(log, errors='replace').read(), start_re))
+               if int(m.group(1)) == rid]
+        if got:
+            return got
+        time.sleep(0.5)
+    return []
+
+
+def cmd_unit(a):
+    """Two images in flight (model/vit_cmd.cu vit_unit, vision/vit_overlap.h): a request whose images are read as one unit (no decoders:
+    the budget is unbounded) runs them as one overlapped command. Two images of ONE grid with different pixels (the
+    stale aligner blocks of the other image have the right size, so only the bytes catch them), then a longer mixed request; every rank's
+    quarter rows side by side equal the unsplit run's, every span, and rank 0's log says the unit ran overlapped."""
+    x, y = Image(a.image[0]), Image(a.image2)
+    check((x.h, x.w) == (y.h, y.w) and x.px != y.px, 'the pair: two images of one grid (%dx%d), different pixels' % (x.h, x.w))
+    c = Rig(a.socket, a.tokens, 0)
+    c.pump(time.time() + 5)
+    cases = [('one grid, two images', [x, y]), ('one grid, the other order', [y, x])]
+    if a.mixed:
+        others = [Image(s) for s in a.mixed]
+        cases.append(('mixed sizes', [x] + others + [y] + others[::-1]))
+    for k, (tag, use) in enumerate(cases):
+        dump_clear(a.hosts, a.dump)
+        c.numbers('before %s' % tag)
+        rid = c.pixels(use, 0x76770000 + k, c.T[:200])
+        q = c.wait(rid)
+        ok_done(q, tag)
+        flights = dump_read(a.hosts, a.dump)
+        check(len(flights) == 1, '%s: one flight wrote rows (%s)' % (tag, sorted(flights)))
+        for fl in flights.values():
+            check_flight(fl, use, a.ref, tag)
+        units = ovl_units(a.log, rid, a.start_re)
+        covered = sum(b - f + 1 for f, b in units)
+        check(bool(units) and all(b > f for f, b in units),
+              '%s: rank 0 says the images ran as overlapped units of two or more (%s)' % (tag, units or 'no "encoded as one overlapped unit" line'))
+        check(covered == len(use), '%s: the overlapped units cover all %d images (%d)' % (tag, len(use), covered))
+    c.close()
     return 0
 
 
@@ -632,6 +705,7 @@ def main():
     p.add_argument('--pool-noflag', type=int, default=0)
     p.add_argument('--save-text')
     p.add_argument('--text-ref')
+    p.add_argument('--work-groups', type=int, default=3, help='the work areas\' groups: two areas of 195.8 MiB in groups of about 178 MiB')
     p = sub.add_parser('clip')
     common(p, dump=False)
     p.add_argument('--clip', required=True)
@@ -643,15 +717,37 @@ def main():
     p.add_argument('--single-first-s', type=float, default=0.737)
     p.add_argument('--log', required=True, help="rank 0's log of this start (the engine's per-request line is read from it)")
     p.add_argument('--start-re', default=r'^rank \d: vision encoder: ')
+    p = sub.add_parser('unit')
+    common(p)
+    p.add_argument('--image2', required=True, help='FILE:HxW of the same grid as --image, other pixels')
+    p.add_argument('--mixed', action='append', default=[], help='FILE:HxW: images of other grids for the mixed request')
+    p.add_argument('--log', required=True, help="rank 0's log of this start (DSGB10_LOG_DETAIL=1: the unit lines)")
+    p.add_argument('--start-re', default=r'^rank \d: vision encoder: ')
     p = sub.add_parser('check-log')
     p.add_argument('--logs', nargs=4, required=True)
     p.add_argument('--expect', choices=['none', 'mid', 'vote', 'alloc', 'room'], default='none')
     p.add_argument('--start-re', default=r'^rank \d: vision encoder: ', help='the line every rank prints once at a start')
-    a = ap.parse_args()
-    if a.cmd in ('bytes', 'cancel', 'resume', 'arena') and not a.image and not (a.cmd == 'arena' and not a.fault):
+    # engine-test.sh adds --socket and --tokens before the test's own arguments; the subcommand takes them, so they go after it. One the
+    # caller gave after the subcommand wins: the leading default is dropped (engine-test.sh's default --tokens, moved last, would
+    # otherwise override the explicit one and name a file that is not there)
+    argv, lead = sys.argv[1:], []
+    for flag in ('--socket', '--tokens'):
+        while flag in argv:
+            i = argv.index(flag)
+            if i > 0 and argv[i - 1] in ('--socket', '--tokens'):
+                break
+            sub_at = next((j for j, x in enumerate(argv) if x in sub.choices), len(argv))
+            if i > sub_at:
+                break
+            given_later = flag in argv[sub_at + 1:]
+            if not given_later:
+                lead += argv[i:i + 2]
+            del argv[i:i + 2]
+    a = ap.parse_args(argv + lead)
+    if a.cmd in ('bytes', 'cancel', 'resume', 'arena', 'unit') and not a.image and not (a.cmd == 'arena' and not a.fault):
         ap.error('--image FILE:HxW is needed')
     rc = {'bytes': cmd_bytes, 'ranges': cmd_ranges, 'two': cmd_two, 'cancel': cmd_cancel, 'resume': cmd_resume, 'arena': cmd_arena,
-          'clip': cmd_clip, 'check-log': cmd_check_log}[a.cmd](a)
+          'clip': cmd_clip, 'unit': cmd_unit, 'check-log': cmd_check_log}[a.cmd](a)
     print('%s vit_engine_test %s: %d failed' % ('FAIL' if fails else 'PASS', a.cmd, fails))
     return 1 if fails else rc
 

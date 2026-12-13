@@ -141,7 +141,7 @@ int main() {
   {  // admission counts the rows until they are taken
     imghold::Hold h;
     h.rows = 40000;
-    check(imghold::admission_numbers(h) == 197, "a request of 40,000 rows adds 197 numbers to its want");
+    check(imghold::admission_numbers(h) == 49, "a request of 40,000 rows adds 49 numbers to its want (a rank's quarters, 819 rows a number)");
     h.key = 3;
     check(imghold::admission_numbers(h) == 0, "a flight that holds its rows adds none");
     imghold::Hold t;

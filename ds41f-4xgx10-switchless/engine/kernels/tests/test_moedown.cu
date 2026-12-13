@@ -1,6 +1,6 @@
 // k_moe_down_ra's NCH 1 (one bulk copy a unit, the code words a unit ahead, the union's first unit asked for between its two parts) and
-// its pass forms (k_moe_up_rg's form 3 operands), also on today's three copies (NCH 3 + D2, DSGB10_DOWN_NCH=4), against NCH 3 (today's
-// kernel) and k_moe_down_rg:
+// its pass forms (k_moe_up_rg's form 3 operands), also on the three copies (NCH 3 + D2, DSGB10_DOWN_NCH=4, served), against NCH 3 (the
+// kernel with DSGB10_DOWN_NCH unset) and k_moe_down_rg:
 //   bits   every form's whole y (M x 5120 words) against k_moe_down_rg's and NCH 3's, on the served route and on spread unions, at 9 / 16 / 17 /
 //          32 / 48 / 64 rows; the controls that must differ (the code words of the unit in place of its next one, a copy 16 bytes short,
 //          the activation scale selectors swapped, on step 2 and on NCH 3 + D2)
@@ -214,9 +214,9 @@ static double ev_us(cudaEvent_t a, cudaEvent_t b) {
   return ms * 1000.0;
 }
 
-// The forms. nch 3: today's kernel. nch 1 with fx: 0 step 1 (one copy, code words ahead, the union in two parts), 1 step 2 (and the pass
+// The forms. nch 3: the kernel with DSGB10_DOWN_NCH unset. nch 1 with fx: 0 step 1 (one copy, code words ahead, the union in two parts), 1 step 2 (and the pass
 // forms); the controls: 2 / 3 the code words of the unit in place of its next one (on 0 / 1), 4 / 5 a copy 16 bytes short (on 0 / 1), 9 the
-// activation scale selectors swapped (on 1). nch 4 (set_moe_down_nch): today's three copies with the pass forms (fx 1), and its control (fx 9).
+// activation scale selectors swapped (on 1). nch 4 (set_moe_down_nch): the three copies with the pass forms (fx 1), and its control (fx 9).
 // The first kNTimed forms are the timed ones.
 struct Form {
   const char* name;
@@ -224,7 +224,7 @@ struct Form {
   bool must_equal;
 };
 static const Form kForms[] = {
-    {"NCH 3 (today's)", 3, 0, true},
+    {"NCH 3 (unset)", 3, 0, true},
     {"NCH 1 step 1 (D1 + P)", 1, 0, true},
     {"NCH 1 step 2 (D1 + P + D2)", 1, 1, true},
     {"NCH 3 + D2", 4, 1, true},
@@ -344,10 +344,10 @@ static void test_time(const Route& real, bool cold) {
       sx += us[i], sy += y, sxx += (double)us[i] * us[i], sxy += us[i] * y;
     }
     const double b = (4 * sxy - sx * sy) / (4 * sxx - sx * sx), a = (sy - b * sx) / 4;
-    printf("%s fit %-28s: t = %.1f us + %.2f us an expert (the fixed part and the slope; warm record's NCH 3 on 40 / 80 / 128: 60.7 us + 6.52)\n",
+    printf("%s fit %-28s: t = %.1f us + %.2f us an expert (the fixed part and the slope; NCH 3 measured warm on 40 / 80 / 128: 60.7 us + 6.52)\n",
            tag, kForms[k].name, a, b);
   }
-  {  // the served route, for the record's 533.1 us (G3 ablation full)
+  {  // the served route (measured: 533.1 us)
     route_use(real);
     for (int k = 0; k < kT; ++k) {
       use_form(kForms[k]);
@@ -399,7 +399,7 @@ static void test_attrs() {
   int regs3 = 0;
   size_t smem3 = 0;
   const int occ3 = dsk::moe_down_ra_blocks_per_sm(true, &regs3, &smem3);
-  printf("MD attrs NCH 3 (today's, code):   %3d registers a thread, %zu B of static shared memory a block, %d blocks an SM\n", regs3, smem3, occ3);
+  printf("MD attrs NCH 3 (unset, code):     %3d registers a thread, %zu B of static shared memory a block, %d blocks an SM\n", regs3, smem3, occ3);
   for (int fx : {0, 1}) {
     int regs = 0;
     size_t smem = 0, local = 0;

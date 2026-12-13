@@ -58,7 +58,7 @@ def stats(e):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--n', type=int, default=60000, help="A's prompt")
     ap.add_argument('--fillers', type=int, default=4, help="the engine's lines (--slots)")
     ap.add_argument('--filler-n', type=int, default=300000)

@@ -57,7 +57,7 @@ class Flights:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--m', type=int, default=500000, help='positions the long requests may generate')
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)

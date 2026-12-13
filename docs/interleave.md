@@ -36,7 +36,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
   whole; above it, it is a long prompt.
 - **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of 16,384 rows
-  while the prefill's lent set of buffers is held (8,192 rows otherwise; see [the README](../README.md#long-prompts-processed-16384-rows-at-a-time)), back to
+  while the prefill's lent set of buffers is held (8,192 rows otherwise; see [the README](../README.md#long-prompts)), back to
   back, as fast as processed whole (measured below); a session decoding with no long prompt waiting is unaffected.
 - **A queued prompt holds nothing.** Long prompts wait in a queue, first come first served, with no slot and no
   memory; the front one begins when a slot can take it. A cancel ends a queued prompt at once.

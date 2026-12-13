@@ -201,13 +201,18 @@ class PixelsEqualReferenceTests(unittest.TestCase):
                 self.check(png(im), args)
 
     def test_other_formats(self):
+        # DeepSeek's formats are the reference's image, bit for bit; any other format (BMP here) is refused, never decoded
         args = config()
         im = sample_images()["noise_301x517"]
-        for fmt in ("JPEG", "BMP", "WEBP", "GIF"):
+        for fmt in ("JPEG", "WEBP", "GIF"):
             b = io.BytesIO()
             im.convert("RGB").save(b, fmt)
             with self.subTest(fmt):
                 self.check(b.getvalue(), args)
+        b = io.BytesIO()
+        im.convert("RGB").save(b, "BMP")
+        with self.assertRaises(self.mw.MediaError):
+            self.mw.measure(b.getvalue())
 
     def test_the_resize_branch_for_extreme_ratios(self):
         args = config(vision_max_wh_ratio=4)
@@ -263,45 +268,8 @@ class F0StemsTests(unittest.TestCase):
                 self.assertFalse(got[:, 588:].any())
 
 
-class ImagePixelLimitTests(unittest.TestCase):
-    """--max-image-pixels means what it says: an image over it is refused from its header, before any decode."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.mw = worker()
-
-    def setUp(self):
-        self.saved = (self.mw.a.max_image_pixels, Image.MAX_IMAGE_PIXELS)
-        self.mw.a.max_image_pixels = Image.MAX_IMAGE_PIXELS = 2_000_000
-
-    def tearDown(self):
-        self.mw.a.max_image_pixels, Image.MAX_IMAGE_PIXELS = self.saved
-
-    def png_of(self, w, h):
-        return png(Image.fromarray(np.zeros((h, w, 3), dtype=np.uint8)))
-
-    def test_at_the_limit_is_taken_and_over_it_is_refused(self):
-        px, rows, grid = self.mw.measure(self.png_of(2000, 1000))  # 2,000,000 px
-        self.assertGreater(rows, 0)
-        for w, h in ((2000, 1001), (1500, 1500), (3000, 1000)):  # between 1x and 2x PIL's limit, and over 2x
-            with self.assertRaisesRegex(Exception, r"exceeds limit of 2000000 pixels"):
-                self.mw.measure(self.png_of(w, h))
-
-    def test_the_refusal_decodes_nothing(self):
-        raw = self.png_of(1500, 1500)
-        calls = []
-        real = Image.Image.convert
-        Image.Image.convert = lambda self, *a, **k: calls.append(1) or real(self, *a, **k)
-        try:
-            with self.assertRaises(Exception):
-                self.mw.plan(raw)
-        finally:
-            Image.Image.convert = real
-        self.assertEqual(calls, [])
-
-    def test_the_reply_is_an_error_with_the_message(self):
-        with self.assertRaisesRegex(Exception, "exceeds limit of 2000000 pixels"):
-            list(self.mw.handle({"images": [{"data": base64.b64encode(self.png_of(1500, 1500)).decode()}]}))
+# The image size limit (DeepSeek's side rule, which replaced --max-image-pixels) is tested in test_media_worker_pull.py, with the PLAN and
+# PIXELS calls; those tests need no torch.
 
 
 class WorkerShapeTests(unittest.TestCase):

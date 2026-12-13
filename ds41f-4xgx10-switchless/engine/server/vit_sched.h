@@ -27,14 +27,36 @@ constexpr int kBlocks = 32;  // the tower's blocks; a range of blocks costs its 
 struct EncCost {
   static constexpr double kA = 4.24, kB = 0.021823, kC = 8.192e-7;
   double k = 1.0;
+  // A unit of two or more whole images runs them two in flight (model/vit_cmd.cu vit_unit, vision/vit_overlap.h): it takes kov of
+  // the images' times one after the other. 1 (the default): no overlap (one work area); the server sets kOverlapStart when the encoder
+  // has its two areas, and kov follows the measured units (observe_unit) as k follows the pieces.
+  double kov = 1.0;
   double image_ms(int patches) const { return k * (kA + kB * patches + kC * (double)patches * patches); }
   double ms(int patches, int blocks) const { return image_ms(patches) * blocks / kBlocks; }
+  // a unit of `count` whole images whose times one after the other add up to sum_ms
+  double unit_ms(double sum_ms, int count) const { return count >= 2 ? kov * sum_ms : sum_ms; }
   // a piece that took `measured_ms` for `blocks` blocks of an image of `patches` patches
   void observe(double measured_ms, int patches, int blocks) {
     const double fit = ms(patches, blocks) / k;
     if (fit > 0 && measured_ms > 0) k = 0.8 * k + 0.2 * measured_ms / fit;
   }
+  // a unit of two or more whole images that took measured_ms, whose images one after the other the cost puts at sum_ms
+  // kov 1 means one work area (no unit is ever overlapped) and stays; a measured kov is kept under 1 (at most 0.99) and over 0.3, so it
+  // can never read as "one area" and a unit's fit stays sane whatever one odd measurement says.
+  void observe_unit(double measured_ms, double sum_ms) {
+    if (kov == 1.0 || measured_ms <= 0 || sum_ms <= 0) return;
+    kov = std::min(0.99, std::max(0.3, 0.8 * kov + 0.2 * measured_ms / sum_ms));
+  }
 };
+// The measured start of kov (vit_ring_test pairsweep, the four Sparks, real weights, two equal images at lead 2 and 8 gather blocks:
+// 0.73 / 0.76 / 0.78 at 5,625 / 8,649 / 9,189 patches; 0.91 for a 93x93 + 39x39 pair): the larger of the equal pairs', which the units'
+// own measurements then correct.
+constexpr double kOverlapStart = 0.80;
+// The most whole images one unit runs (model::Model::kVitUnitMax: the unit's command carries them and their vote sums).
+constexpr int kUnitMax = 64;
+// The longest an overlapped unit runs, by its cost (unit_ms), however large the budget: a unit is one command and a cancel is taken
+// only between commands, so this bounds the cancel's wait (one image alone, at most 274 ms, is never cut by it).
+constexpr double kUnitMaxMs = 600;
 
 // One image of a request: its span (first position, rows), its patches, and whether its rows are written.
 struct Img {
@@ -101,36 +123,47 @@ inline int fit_blocks(const EncCost& c, int patches, int b0, double budget_ms) {
   return std::min(kBlocks, b0 + std::max(1, n));
 }
 
+// The image the next unit of request `req` starts with, whose next row piece is [pos, pos + rows), before the unit is sized: Rows when
+// no image that piece reaches is unwritten; Encode with `first` when one is (count 1, its blocks not yet fitted: next_unit fits them);
+// Hold when the image in progress belongs to another request.
+inline Unit first_of(const std::vector<Img>& im, int pos, int rows, const Mark& mark, uint64_t req) {
+  Unit u;
+  if (mark.active()) {  // the image in progress goes on, whatever the piece
+    if (mark.req != req) return u.kind = Unit::Hold, u;
+    u.kind = Unit::Encode, u.first = mark.image, u.count = 1, u.b0 = mark.next;
+    return u;
+  }
+  for (size_t i = 0; i < im.size(); ++i)
+    if (!im[i].written && im[i].start + im[i].rows > pos) {
+      if (im[i].start < pos + rows) u.kind = Unit::Encode, u.first = (int)i, u.count = 1;
+      break;
+    }
+  return u;
+}
+
 // The next unit of request `req` whose next row piece is [pos, pos + rows): Rows when no image that piece reaches is unwritten;
-// Encode when one is (the images the piece reaches, in order, as many as fit budget_ms, or a range of blocks of one); Hold when the
+// Encode when one is (the images the piece reaches, in order, as many as fit budget_ms at the unit's cost, EncCost::unit_ms: two or
+// more whole images run two in flight; at most kUnitMax; or a range of blocks of one); Hold when the
 // image in progress belongs to another request (the scheduler never asks: two image requests do not read together).
 inline Unit next_unit(const std::vector<Img>& im, int pos, int rows, double budget_ms, const EncCost& c, const Mark& mark, uint64_t req) {
-  Unit u;
 #ifdef PICO_OLD_RULES
   budget_ms = std::numeric_limits<double>::max();  // without the rule: the images of a piece are one run, however long
 #endif
-  if (mark.active()) {  // the image in progress goes on, whatever the piece
-    if (mark.req != req) return u.kind = Unit::Hold, u;
-    const Img& i = im[(size_t)mark.image];
-    u.kind = Unit::Encode, u.first = mark.image, u.count = 1, u.b0 = mark.next, u.b1 = fit_blocks(c, i.patches, mark.next, budget_ms);
+  Unit u = first_of(im, pos, rows, mark, req);
+  if (u.kind != Unit::Encode) return u;
+  if (mark.active()) {  // the image in progress: the blocks from its next that fit
+    u.b1 = fit_blocks(c, im[(size_t)mark.image].patches, mark.next, budget_ms);
     return u;
   }
-  int f = -1;
-  for (size_t i = 0; i < im.size(); ++i)
-    if (!im[i].written && im[i].start + im[i].rows > pos) {
-      f = (int)i;
-      break;
-    }
-  if (f < 0 || im[(size_t)f].start >= pos + rows) return u;  // Rows
-  u.kind = Unit::Encode, u.first = f, u.count = 1;
+  const int f = u.first;
   if (c.image_ms(im[(size_t)f].patches) > budget_ms) {  // longer than the room: a range of its blocks
     u.b0 = 0, u.b1 = fit_blocks(c, im[(size_t)f].patches, 0, budget_ms);
     return u;
   }
-  double t = c.image_ms(im[(size_t)f].patches);
-  for (size_t i = (size_t)f + 1; i < im.size() && !im[i].written && im[i].start < pos + rows; ++i) {
+  double t = c.image_ms(im[(size_t)f].patches);  // the images one after the other; the unit costs c.unit_ms of it
+  for (size_t i = (size_t)f + 1; i < im.size() && !im[i].written && im[i].start < pos + rows && u.count < kUnitMax; ++i) {
     const double m = c.image_ms(im[i].patches);
-    if (t + m > budget_ms) break;
+    if (c.unit_ms(t + m, u.count + 1) > std::min(budget_ms, kUnitMaxMs)) break;
     t += m, ++u.count;
   }
   return u;

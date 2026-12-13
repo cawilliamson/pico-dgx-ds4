@@ -1,11 +1,12 @@
 // A SUBMIT that carries its images as pixels (fe::kFlagPixels) instead of rows (host only; tested by tests/pixels_test.cpp).
 //
 // The image part, after the prompt ids (`base` bytes into the payload):
-//   u32 n                                   1 .. fe::kMaxImages
+//   u32 n                                   1 .. fe::kMaxFrameImages (with fe::kFlagPixelsPull: 1 .. fe::kMaxImages)
 //   ImageSpan spans[n]                      as for rows: start, rows, hash
 //   {u16 n_h, u16 n_w} grids[n]             in patches; the array padded with zeros to a multiple of 8 bytes
 //   image i: 588 * n_h * n_w bytes of u8    the media worker's padded image, each padded to a multiple of 8 bytes
-// A request carries rows or pixels, never both.
+// A request carries rows or pixels, never both. With fe::kFlagPixelsPull the part ends after the grids: no image's bytes are in the frame;
+// the engine asks for each with a kPull when it is about to encode it (server/pull.h) and the bytes come in a kPixels frame each.
 //
 // parse() tells apart the two kinds of wrong frame the reader has: kMalformed (the frame's bytes cannot be accounted for: the
 // connection closes) and kRefused (a well-formed frame the engine will not run: DONE with `why`, the connection lives).
@@ -24,6 +25,7 @@ namespace pixels {
 
 constexpr size_t kPatchBytes = vit::kPatchK;  // u8 values of one patch: 3 x 14 x 14
 constexpr uint32_t kMaxRows = 1024;           // the encoder's bound on one image's span (IMAGE_START .. IMAGE_END)
+static_assert(uint64_t(fe::kMaxImages) * kMaxRows == fe::kMaxTotalImageRows, "a request's image rows at most: kMaxImages of the largest span");
 constexpr const char* kNoEncoder = "this engine has no image encoder";
 
 struct Grid {
@@ -35,7 +37,7 @@ enum class Verdict { kOk, kMalformed, kRefused };
 struct Parsed {
   std::vector<fe::ImageSpan> spans;
   std::vector<Grid> grids;
-  std::vector<size_t> off;  // each image's first byte in the payload; its bytes are 588 * n_h * n_w
+  std::vector<size_t> off;  // each image's first byte in the payload; its bytes are 588 * n_h * n_w (empty with fe::kFlagPixelsPull)
 };
 
 struct Result {
@@ -52,9 +54,12 @@ inline uint64_t rows_of(const Grid& g) {
   return lh * (lw + 1) + 2;
 }
 
+// The bytes of an image of grid g: 588 per patch (a kPixels frame's image, unpadded)
+inline size_t bytes_of(const Grid& g) { return kPatchBytes * g.n_h * g.n_w; }
+
 // The payload `p` (n bytes) of a SUBMIT with `flags`, whose image part starts at `base`. kMalformed: both flags, n_images 0 or over
-// fe::kMaxImages, or a byte count that is not exactly the layout's. kRefused: a grid of 0, a grid whose rows are not its span's,
-// rows over kMaxRows, patches over vit::kMaxPatches.
+// fe::kMaxFrameImages (with fe::kFlagPixelsPull over fe::kMaxImages), or a byte count that is not exactly the layout's (with the pull flag the
+// part ends after the grids). kRefused: a grid of 0, a grid whose rows are not its span's, rows over kMaxRows, patches over vit::kMaxPatches.
 inline Result parse(const char* p, size_t n, size_t base, uint32_t flags) {
   Result r;
 #ifdef PICO_OLD_RULES
@@ -63,9 +68,10 @@ inline Result parse(const char* p, size_t n, size_t base, uint32_t flags) {
 #else
   if ((flags & fe::kFlagImages) || !(flags & fe::kFlagPixels)) return r;
   if (n < base + 4) return r;
+  const bool pull = flags & fe::kFlagPixelsPull;
   uint32_t ni = 0;
   std::memcpy(&ni, p + base, 4);
-  if (ni < 1 || ni > fe::kMaxImages) return r;
+  if (ni < 1 || ni > (pull ? fe::kMaxImages : fe::kMaxFrameImages)) return r;
   const size_t spans_at = base + 4, grids_at = spans_at + size_t(ni) * sizeof(fe::ImageSpan), data_at = grids_at + pad8(size_t(ni) * 4);
   if (n < data_at) return r;
   r.px.spans.resize(ni);
@@ -73,10 +79,11 @@ inline Result parse(const char* p, size_t n, size_t base, uint32_t flags) {
   r.px.grids.resize(ni);
   std::memcpy(r.px.grids.data(), p + grids_at, size_t(ni) * 4);
   size_t at = data_at;  // u16 x u16 x 588 stays far below 2^63: no overflow
-  for (const Grid& g : r.px.grids) {
-    r.px.off.push_back(at);
-    at += pad8(kPatchBytes * g.n_h * g.n_w);
-  }
+  if (!pull)
+    for (const Grid& g : r.px.grids) {
+      r.px.off.push_back(at);
+      at += pad8(bytes_of(g));
+    }
   if (at != n) return r;
   r.v = Verdict::kRefused;
   for (uint32_t i = 0; i < ni; ++i) {

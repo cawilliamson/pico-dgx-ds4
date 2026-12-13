@@ -70,7 +70,7 @@ CASES = [  # name, mode, files (lists of lines), the exit it must give, RED (8aa
     ('audit: two tails from one position, rank 2 has one request\'s line twice and none of the other\'s', 'audit',
      [audit_log(same_from=True, swap=True)], 1, True),
     ('audit: two tails from one position, every line there', 'audit', [audit_log(same_from=True)], 0, False),
-    ('audit: lines that name no request (an engine before H9)', 'audit',
+    ('audit: lines that name no request (an older engine)', 'audit',
      [[l.replace('pmirror-audit: req 2 ', 'pmirror-audit: ').replace('pmirror-audit: req 3 ', 'pmirror-audit: ') for l in audit_log()]], 1, True),
     ('audit: ranks 1-3 in another file', 'audit', [[l for l in audit_log() if 'rank 1 ' not in l and 'rank 2 ' not in l and 'rank 3 ' not in l],
                                                    [l for l in audit_log() if 'rank 1 ' in l or 'rank 2 ' in l or 'rank 3 ' in l]], 0, True),

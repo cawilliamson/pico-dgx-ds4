@@ -23,10 +23,10 @@ static void check(bool ok, const std::string& what) {
 static const std::map<std::string, std::string> kFlagValues = {
     {"--max-ctx", "4194304"}, {"--slots", "32"},         {"--big-slots", "0"},           {"--pool-free-gib", "6.3"},
     {"--prefill-rows-max", "16384"}, {"--engram-vram", "on"}, {"--disk-gib", "512"},     {"--engram-cache-mib", "2032"},
-    {"--front-mib", "840"},   {"--media-mib", "512"},    {"--pscan", "all"},             {"--kv-split", "tiered"},
-    {"--keep-gib", "64"},
+    {"--front-mib", "840"},   {"--media-mib", "2048"},   {"--pscan", "all"},             {"--kv-split", "tiered"},
+    {"--keep-gib", "64"},     {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock"},
 };
-static const std::vector<std::string> kSwitches = {"--draft-head4", "--draft-markov8"};
+static const std::vector<std::string> kSwitches = {"--draft-head4", "--draft-markov8", "--leases"};
 static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},  {"DSGB10_PF_TUNE", "hc,small,down"},
     {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},      {"DSGB10_DOWN_NCH", "4"},
@@ -104,6 +104,8 @@ int main() {
     check(m.count("--disk-gib") && m.count("--front-mib"), "the others still are");
     const auto o = taken({"--mode", "serve", "--no-draft-head4", "--no-draft-markov8"});
     check(!o.count("--draft-head4") && !o.count("--draft-markov8"), "--no-draft-head4 / --no-draft-markov8 keep the drafters off");
+    check(!taken({"--mode", "serve", "--no-leases"}).count("--leases"), "--no-leases keeps the leases off");
+    check(taken({"--mode", "serve", "--memlimit-socket", "/x.sock"}).count("--memlimit-socket") == 0, "a start's own --memlimit-socket is not defaulted again");
     check(!taken({"--mode", "serve", "--pool-tokens", "1000"}).count("--pool-free-gib"), "--pool-tokens: no --pool-free-gib default");
     check(!taken({"--mode", "serve", "--prefill-rows", "4096"}).count("--prefill-rows-max"), "--prefill-rows: no second set by default");
     check(!taken({"--mode", "serve", "--draft-bf16"}).count("--draft-head4"), "--draft-bf16: no --draft-head4 default");

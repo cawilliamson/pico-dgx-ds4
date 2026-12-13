@@ -18,6 +18,9 @@ add_library(dsk_kernels STATIC
   prefill_mhc.cu
 )
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
+# prefill.cu's moe_combine_rs takes its blocks through comm::launch_blocks (comm/collectives.cu), the one ceiling of a main
+# collective's grid: every program that links the kernels links comm too (the kernel tests and benches as well as the engine)
+target_link_libraries(dsk_kernels PUBLIC dsgb10_comm)
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
@@ -57,7 +60,7 @@ target_link_libraries(test_pattn dsk_kernels dsattn)
 add_executable(bench_pattn tests/bench_pattn.cu)
 target_link_libraries(bench_pattn dsk_kernels dsattn)
 add_executable(bench_chain tests/bench_chain.cu)
-target_link_libraries(bench_chain dsk_kernels dsattn)
+target_link_libraries(bench_chain dsk_kernels dsattn vit_kernels cuda)  # vit_kernels and the driver API: --beside-vit (green contexts)
 
 # lossless weight compression benches (docs/engine.md; stack5.md): bench only
 add_executable(bench_wcomp tests/bench_wcomp.cu)

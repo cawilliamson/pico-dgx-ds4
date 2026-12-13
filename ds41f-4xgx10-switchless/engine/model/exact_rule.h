@@ -2,8 +2,8 @@
 // (tests/exact_rule_test.cpp). model.cu reads the values through these; server/main.cpp refuses a start whose value is outside
 // its range (exact_env_error), so a mistyped value never runs as another one.
 //
-//   DSGB10_NORM_EXACT       0 | 1       the separate RMSNorm launches of a 9..64-row step add a row's squares in the fused kernels' order
-//   DSGB10_WIDE_EXACT       0..95       bit set of the families of a 17..64-row step that run through the decode kernels' sums:
+//   DSGB10_NORM_EXACT       0 | 1       the separate RMSNorm launches of a 9..128-row step add a row's squares in the fused kernels' order
+//   DSGB10_WIDE_EXACT       0..95       bit set of the families of a 17..128-row step that run through the decode kernels' sums:
 //                                       1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the gate, 8 the MoE, 16 the Engram's GEMV;
 //                                       64 runs the selected families through the row-group kernels (one read of the weights);
 //                                       95 = all of them. Bit 32 is not a family.

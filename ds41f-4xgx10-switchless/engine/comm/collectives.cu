@@ -1,7 +1,13 @@
 // Standalone collectives on the ring (collectives.h), built from the ring_dev.cuh halves.
 #include "comm/collectives.h"
+
+#include <chrono>
+
 #include "comm/argmax_row.h"
+#include "comm/grid_blocks.h"
 #include "comm/ring_dev.cuh"
+#include <chrono>
+
 #include "common/check.h"
 
 namespace comm {
@@ -34,6 +40,50 @@ __device__ __forceinline__ void stall_for_test(size_t i, size_t npieces) {
 #define TEST_STALL(i, npieces) stall_for_test(i, npieces)
 #else
 #define TEST_STALL(i, npieces) ((void)0)
+#endif
+
+#ifdef DSGB10_COMM_TEST_HOOKS
+// Test only (test_probe): every multi-buffer all-gather's block 0 records globaltimer at its first instruction, after its
+// first post, when its first collective's contributions have all arrived, and after its last copy-out, with its chunk count:
+// six words a gather, in launch order; test_stamp's one-thread kernel records the time the stream reached it, so a stamp
+// queued right before a gather gives that gather's start delay.
+struct AgProbe {
+  unsigned long long* rec;     // [cap][6]: start, posted, arrived, end, chunks, 0
+  unsigned long long* stamps;  // [cap]
+  unsigned int* count;         // [2]: gathers recorded, stamps recorded
+  unsigned int cap;
+};
+__device__ AgProbe g_ag_probe;
+__device__ __forceinline__ uint64_t probe_now() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__global__ void stamp_kernel() {
+  const AgProbe p = g_ag_probe;
+  if (!p.stamps) return;
+  const unsigned i = atomicAdd(p.count + 1, 1u);
+  if (i < p.cap) p.stamps[i] = probe_now();
+}
+#define AG_PROBE_AT(var) const uint64_t var = (blockIdx.x == 0 && threadIdx.x == 0) ? probe_now() : 0
+#define AG_PROBE_SET(var) (var = (blockIdx.x == 0 && threadIdx.x == 0) ? probe_now() : var)
+#define AG_PROBE_VAR(var) uint64_t var = 0
+#define AG_PROBE_END(t_start, t_post, t_arr, nchunks)                                               \
+  do {                                                                                             \
+    if (blockIdx.x == 0 && threadIdx.x == 0 && g_ag_probe.rec) {                                    \
+      const uint64_t t_end_ = probe_now();                                                         \
+      const unsigned i_ = atomicAdd(g_ag_probe.count, 1u);                                         \
+      if (i_ < g_ag_probe.cap) {                                                                   \
+        unsigned long long* r_ = g_ag_probe.rec + (size_t)i_ * 6;                                  \
+        r_[0] = t_start, r_[1] = t_post, r_[2] = t_arr, r_[3] = t_end_, r_[4] = nchunks, r_[5] = 0; \
+      }                                                                                            \
+    }                                                                                              \
+  } while (0)
+#else
+#define AG_PROBE_AT(var) ((void)0)
+#define AG_PROBE_SET(var) ((void)0)
+#define AG_PROBE_VAR(var) ((void)0)
+#define AG_PROBE_END(t_start, t_post, t_arr, nchunks) ((void)0)
 #endif
 
 // The sum of the four contributions' 16 bytes at offset off, as 16 bytes of the same element type.
@@ -288,7 +338,53 @@ struct AgArgs {
   int nseg;
 };
 
-__global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
+// allgather_multi_quiet's waits: the conditions of ring_dev.cuh's wait_all, polled with relaxed loads and __nanosleep(ns)
+// between polls, and one acquire fence once they hold. The acquire loads of wait_all compile to a load and a CCTL.IVALL each
+// turn: a spinning block invalidates its SM's whole L1 continuously, under whatever else runs on that SM. Used only by
+// allgather_multi_quiet; wait_all is unchanged for every other collective.
+__device__ __forceinline__ uint64_t ld_relaxed_sys_u64(const uint64_t* p) {
+  uint64_t v;
+  asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ uint64_t ld_relaxed_gpu_u64(const unsigned long long* p) {
+  uint64_t v;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void quiet_wait_all(const DevChannel& ch, uint64_t s, uint32_t ns) {
+  const bool first_block = blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0;
+  const bool t0 = threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0;
+  if (first_block) {
+    if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {  // poll_arrived's lanes, relaxed
+      const int lane = threadIdx.x & 31;
+      const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
+      bool ok = lane > kNumWait;
+      for (;;) {
+        if (!ok) ok = ld_relaxed_sys_u64(f) == s;
+        if (__all_sync(0xffffffffu, ok)) break;
+        if (ns) __nanosleep(ns);
+      }
+      asm volatile("fence.acq_rel.sys;" ::: "memory");  // the acquire of what the six flags released
+    }
+    __syncthreads();
+    if (t0 && gridDim.x * gridDim.y * gridDim.z > 1) st_release_gpu(ch.ready, s);
+  } else {
+    if (t0) {
+      while (ld_relaxed_gpu_u64(ch.ready) < s)
+        if (ns) __nanosleep(ns);
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");  // the acquire of block 0's release
+    }
+    __syncthreads();
+  }
+}
+
+// The multi-buffer all-gather's body (allgather_multi; allgather_multi_quiet with kQuiet, its waits quiet_wait_all).
+template <bool kQuiet>
+__device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const AgArgs& a, uint32_t chunk, uint32_t ns) {
+  AG_PROBE_AT(p_start);
+  AG_PROBE_VAR(p_post);
+  AG_PROBE_VAR(p_arr);
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t total = a.off[a.nseg], nchunks = (total + chunk - 1) / chunk;
@@ -309,10 +405,13 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
   };
   copy(0, s0);
   post_grid(ch, s0, len(0));
+  AG_PROBE_SET(p_post);
   if (nchunks > 1) copy(1, s0 + 1);
   for (size_t j = 0; j < nchunks; j++) {
     const uint64_t s = s0 + j;
-    wait_all(ch, s);
+    if constexpr (kQuiet) quiet_wait_all(ch, s, ns);
+    else wait_all(ch, s);
+    if (j == 0) AG_PROBE_SET(p_arr);
     if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
     TEST_STALL(j, nchunks);
     const uint32_t units = len(j) / 16;
@@ -326,7 +425,16 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
     }
     if (j + 2 < nchunks) copy(j + 2, s + 2);
   }
+  AG_PROBE_END(p_start, p_post, p_arr, nchunks);
   finish_grid(ch, s0 + nchunks - 1);
+}
+
+__global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
+  allgather_multi_body<false>(ch, a, chunk, 0);
+}
+
+__global__ void __launch_bounds__(kThreads) allgather_multi_quiet_kernel(DevChannel ch, AgArgs a, uint32_t chunk, uint32_t ns) {
+  allgather_multi_body<true>(ch, a, chunk, ns);
 }
 
 // All-to-all by rows (alltoall_rows): the bulk reduce-scatter's pieces and pipeline, with every
@@ -457,7 +565,7 @@ template <bool kBf16>
 void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStream_t st, int blocks) {
   if (bytes % 64 || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of 64)", bytes);
   const uint32_t chunk = ch.cap & ~63u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -469,7 +577,7 @@ void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size
   if (rb % 16 || !rb || !rows || rows * rb > 0xffffffffull * 16 || rb > 0xffffffffu || rows > 0xffffffffu)
     die("comm: bulk reduce-scatter of %zu rows of %zu bytes per quarter (a multiple of 16)", rows, rb);
   const uint32_t piece = (ch.cap / 4) & ~63u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   reduce_scatter_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out, ld_out,
                                                                   (uint32_t)rows, (uint32_t)rb, piece);
   CUDA_CHECK(cudaGetLastError());
@@ -477,11 +585,24 @@ void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size
 
 }  // namespace
 
-int grid_for(size_t bytes) {
-  const size_t chunks = (bytes + 15) / 16;
-  int g = (int)((chunks + kThreads - 1) / kThreads);
-  return g < 1 ? 1 : g > 48 ? 48 : g;
+// A main collective's blocks at its launch on `st`: at most the one ceiling (grid_blocks.h), the same whether the launch runs now or is
+// captured into a step graph (a static rule: a captured graph is replayed whenever)
+int launch_blocks(int blocks, cudaStream_t st) {
+  (void)st;
+  return clamp_main_blocks(blocks);
 }
+
+namespace {
+int grid_blocks_for(size_t bytes) {
+  const size_t chunks = (bytes + 15) / 16;
+  const int g = (int)((chunks + kThreads - 1) / kThreads);
+  const int full = main_grid().full.load(std::memory_order_relaxed);  // the GPU's SMs (48 on GB10): no literal (the one ceiling's rule)
+  return g < 1 ? 1 : g > full ? full : g;
+}
+}  // namespace
+
+int grid_for(size_t bytes) { return grid_blocks_for(bytes); }  // tests (ring_test): no stream, no encoder
+int grid_for(size_t bytes, cudaStream_t st) { return launch_blocks(grid_blocks_for(bytes), st); }  // at most the SMs outside the encoder's
 
 int block_for(size_t bytes) {
   const size_t chunks = (bytes + 15) / 16;
@@ -491,14 +612,14 @@ int block_for(size_t bytes) {
 void allreduce_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 2;
   check_size(ch, bytes);
-  allreduce_kernel<true><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
+  allreduce_kernel<true><<<grid_for(bytes, st), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 4;
   check_size(ch, bytes);
-  allreduce_kernel<false><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
+  allreduce_kernel<false><<<grid_for(bytes, st), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -508,7 +629,7 @@ void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, c
     allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
   } else {
     check_size(ch, nbytes);
-    allgather_kernel<<<grid_for(nbytes), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
+    allgather_kernel<<<grid_for(nbytes, st), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -516,14 +637,14 @@ void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, c
 void reduce_scatter_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 2;
   check_size(ch, bytes, 64);
-  reduce_scatter_kernel<true><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
+  reduce_scatter_kernel<true><<<grid_for(bytes, st), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void reduce_scatter_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 4;
   check_size(ch, bytes, 64);
-  reduce_scatter_kernel<false><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
+  reduce_scatter_kernel<false><<<grid_for(bytes, st), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -541,7 +662,7 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
   // every chunk's quarter must be whole 16-byte units of bf16: chunks of a multiple of 128 bytes
   if (bytes % 128 || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of 128)", bytes);
   const uint32_t chunk = ch.cap & ~127u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -567,7 +688,8 @@ void reduce_scatter_rows_f32(const DevChannel& ch, const float* in, size_t ld_in
   rs_bulk<false>(ch, in, ld_in * 4, out, ld_out * 4, rows, (size_t)cols * 4, st, blocks);
 }
 
-void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks) {
+namespace {
+AgArgs ag_args(const AgSeg* segs, int nseg) {
   if (nseg < 1 || nseg > kMaxAgSegs) die("comm: all-gather of %d segments (1 to %d)", nseg, kMaxAgSegs);
   AgArgs a{};
   a.nseg = nseg;
@@ -576,8 +698,32 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
     a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  return a;
+}
+}  // namespace
+
+void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks) {
+  const AgArgs a = ag_args(segs, nseg);
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void allgather_multi_quiet(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t sleep_ns) {
+  // An SM runs blocks of one L1 / shared-memory split at a time. This kernel uses no shared memory, so by default its blocks
+  // are placed under a small split, and while one waits on an SM no block that needs a large split (the encoder's GEMM:
+  // 82,944 B) can run there: measured on one GB10 (bench_vit --corun), 8 resident blocks cost a GEMM +16 % and an attention
+  // +12-23 %, 16 blocks +43 % / +36-47 %, whatever the poll; at the largest split, -0.5 % / +0.2-7.5 %. So its blocks ask for
+  // the largest shared-memory split (a preference the driver applies at launch; the kernel's code is unchanged).
+  static const bool carveout = [] {
+    CUDA_CHECK(cudaFuncSetAttribute((const void*)allgather_multi_quiet_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    (int)cudaSharedmemCarveoutMaxShared));
+    return true;
+  }();
+  (void)carveout;
+  const AgArgs a = ag_args(segs, nseg);
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
+  allgather_multi_quiet_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u, sleep_ns);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -593,7 +739,7 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
     a.ld_in[g] = e.ld_in, a.ld_out[g] = e.ld_out, a.rb[g] = e.rb;
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
   alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -603,6 +749,19 @@ void test_stall(uint32_t ns, int block, int piece, cudaStream_t st) {
   const TestStall t{ns, block, piece};
   CUDA_CHECK(cudaMemcpyToSymbolAsync(g_test_stall, &t, sizeof t, 0, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+void test_probe(unsigned long long* rec, unsigned long long* stamps, unsigned int* count, unsigned int cap, cudaStream_t st) {
+  cudaFuncAttributes fa;  // loaded now: its first launch would come while a gather may spin (CUDA's lazy loading)
+  CUDA_CHECK(cudaFuncGetAttributes(&fa, (const void*)stamp_kernel));
+  const AgProbe p{rec, stamps, count, cap};
+  CUDA_CHECK(cudaMemcpyToSymbolAsync(g_ag_probe, &p, sizeof p, 0, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+void test_stamp(cudaStream_t st) {
+  stamp_kernel<<<1, 1, 0, st>>>();
+  CUDA_CHECK(cudaGetLastError());
 }
 #endif
 
@@ -618,6 +777,28 @@ void argmax_rows_row(const DevChannel& ch, const ArgMax* in, ArgMax* out, int ro
   check_size(ch, row_block_bytes(rows, sizeof(ArgMax), (size_t)row_u4 * 16));
   argmax_row_kernel<<<1, 256, 0, st>>>(ch, in, out, rows, (const uint4*)table, base, table_rows, row_u4, vocab, (uint4*)rows_out);
   CUDA_CHECK(cudaGetLastError());
+}
+
+int load_kernels(double* ms) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const void* const ks[] = {
+      (const void*)allreduce_kernel<true>,            (const void*)allreduce_kernel<false>,
+      (const void*)reduce_scatter_kernel<true>,       (const void*)reduce_scatter_kernel<false>,
+      (const void*)allreduce_bulk_kernel<true>,       (const void*)allreduce_bulk_kernel<false>,
+      (const void*)allreduce_bulk_f32_bf16_kernel,    (const void*)allgather_kernel,
+      (const void*)allgather_bulk_kernel,             (const void*)reduce_scatter_bulk_kernel<true>,
+      (const void*)reduce_scatter_bulk_kernel<false>, (const void*)allgather_multi_kernel,
+      (const void*)allgather_multi_quiet_kernel,      (const void*)alltoall_rows_kernel,
+      (const void*)argmax_kernel,
+      (const void*)argmax_row_kernel,
+#ifdef DSGB10_COMM_TEST_HOOKS
+      (const void*)stamp_kernel,  // the test hooks' stamp (test_stamp): launched beside spinning gathers too
+#endif
+  };
+  cudaFuncAttributes a;
+  for (const void* k : ks) CUDA_CHECK(cudaFuncGetAttributes(&a, k));
+  if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return (int)(sizeof ks / sizeof ks[0]);
 }
 
 }  // namespace comm

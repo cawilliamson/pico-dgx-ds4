@@ -3,8 +3,14 @@
 // line when the smallest reading is a new low under `keep - 64 MiB`: once per new low, not once per reading; a reading back at or
 // above `keep` ends the episode, so the next dip prints again.
 //
-// The watch rides a decoding run: rank 0 toggles kCtlBit of its control word, every rank's loop sees the other value in the same step's
-// output and runs the reading there, between two steps, without ending the run (flipped, ride_due, ends_reply).
+// The watch never rides a decoding run and never ends one (ride_due): nothing is done between two decode steps. It is read where the engine is
+// between commands anyway: at the loop's top after a run ended (a request's end, an arrival, a turn), while a prompt's chunk computes
+// (chunk_ride_due), and on an idle engine. What it is for: STATS' available memory by Spark and one log line when the smallest reading is a
+// new low under the memory kept free; it reports and decides nothing. How late it may be: by the length of one decoding run, so by the time
+// until the next request ends or arrives (seconds under load; at worst the whole of the longest single reply when nothing else happens).
+// Before, it rode the runs: rank 0 toggled bit 30 of its control word, every rank read its memory between two steps and joined a host
+// all-gather there.
+// PICO_WATCH_RIDES builds that gate (the red run of tests/mem_watch_test.cpp).
 //
 // PICO_OLD_RULES (never defined by the engine) builds the report without the rule: every reading under the threshold prints, and the
 // watch never rides a run (a watch that is due ends the run, as a pause; the bit is never set).
@@ -64,20 +70,13 @@ inline bool watch_only(int n_ops, OpAt op_at, int watch_op) {
 #endif
 }
 
-// The watch's bit in rank 0's control word (its low half; the entries' cancel bits are in the high half, bit 32 + k, ctl_word.h; bit 31 is the pause).
-constexpr uint32_t kCtlBit = 1u << 30;
-// The split's ride bit: a toggle like the watch's, read in the same step's output on every rank; the ride's own work is one
-// host all-gather and the store's bookkeeping, between two steps, the run going on.
-constexpr uint32_t kCtlSplitBit = 1u << 29;
-
-// Whether rank 0 flips the bit now: the watch is on and due, no flip is waiting for a step to read it, and no pause is being asked
-// (a pause ends the run, and the watch is then a command between runs).
+// Whether rank 0 flips the watch's bit inside a decoding run: never (the header's first lines).
 inline bool ride_due(bool on, double now, double last, bool pausing, bool flip_waiting) {
-#ifdef PICO_OLD_RULES
-  (void)on, (void)now, (void)last, (void)pausing, (void)flip_waiting;
-  return false;
-#else
+#ifdef PICO_WATCH_RIDES
   return on && !pausing && !flip_waiting && now - last >= kEveryS;
+#else
+  (void)on, (void)now, (void)last, (void)pausing, (void)flip_waiting;
+  return false;  // never inside a decoding run: the watch is read between runs (due), on a prompt's chunk, or idle
 #endif
 }
 
@@ -104,42 +103,9 @@ inline bool defer_to_chunk(bool reading, double now, double last) {
 #endif
 }
 
-// Whether a step whose output shows control word `ctl` runs the watch on this rank. `seen` is the bit's value this loop saw last (0 when
-// a run starts: rank 0 starts every run with the bit clear); a step that shows the other value is the one, once.
-inline bool flipped(uint32_t& seen, uint32_t ctl) {
-#ifdef PICO_OLD_RULES
-  (void)seen;
-  return (ctl & kCtlBit) != 0;  // without the value last seen: every step after a flip runs the watch
-#else
-  const uint32_t now = ctl & kCtlBit;
-  if (now == seen) return false;
-  seen = now;
-  return true;
-#endif
-}
-// The same for the split's bit: the step that shows the other value than the one this loop saw last is the ride, once. With
-// PICO_OLD_RULES the bit is never set and never read (the engine that has no ride).
-inline bool split_flipped(uint32_t& seen, uint32_t ctl) {
-#ifdef PICO_OLD_RULES
-  (void)seen, (void)ctl;
-  return false;
-#else
-  const uint32_t now = ctl & kCtlSplitBit;
-  if (now == seen) return false;
-  seen = now;
-  return true;
-#endif
-}
-
-// The part of a control word that ends a single session's response as a cancel: any bit but the watch's. (The batch loops test their own
-// bits: an entry's and the pause.)
-inline uint32_t ends_reply(uint32_t ctl) {
-#ifdef PICO_OLD_RULES
-  return ctl;
-#else
-  return ctl & ~(kCtlBit | kCtlSplitBit);
-#endif
-}
+// The part of a control word's low half that ends a single session's response as a cancel: any bit. (Bits 29 and 30 were the imager's and the
+// watch's toggles while they rode the runs; nothing sets them now. The batch loops test their own bits: an entry's and the pause.)
+inline uint32_t ends_reply(uint32_t ctl) { return ctl; }
 
 // MemAvailable from /proc/meminfo's text (a missing line: 0)
 inline uint64_t parse_mem_available(const char* meminfo) {

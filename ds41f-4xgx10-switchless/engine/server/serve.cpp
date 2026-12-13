@@ -104,8 +104,13 @@
 #include "server/ids_file.h"
 #include "server/alt_map.h"
 #include "server/frames.h"
+#include "server/held.h"
+#include "server/lease.h"
+#include "server/lease_table.h"
+#include "server/memlimit_client.h"
 #include "server/mem_watch.h"
 #include "server/pixels.h"
+#include "server/pull.h"
 #include "vision/vit_rank.h"
 #include "server/prefix.h"
 #include "server/refusal.h"
@@ -113,8 +118,10 @@
 namespace srv {
 namespace {
 
-// Image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs.
-constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
+// A whole frame's image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs. A whole frame carries at most
+// kMaxFrameImages images; a pulled request's images (up to kMaxImages) come one a kPixels frame, far under it.
+constexpr uint32_t kMaxFrame = fe::kMaxFrameImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
+static_assert(uint64_t(fe::kMaxFrameImages) * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20) < (uint64_t(1) << 32), "kMaxFrame is a u32");
 constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
@@ -158,6 +165,7 @@ struct Conn {
   std::mutex mu;
   cancel::Set reqs;  // the requests in flight and the CANCELs received for them (ids are per connection; under mu)
   bounds::OutQueue outq;  // the bytes queued for the writer; past bounds::kOutCap the connection is dropped (Io::send)
+  pull::Slots pulls;      // the images its pulling requests were asked for (kPull) and the kPixels frames that came (pull.h)
   explicit Conn(int f) : fd(f) {}
   ~Conn() { close(fd); }
   void kill() {
@@ -186,6 +194,10 @@ struct Request {
   pixels::Parsed px;
   std::vector<char> pix;
   std::string refuse;
+  // vision: `pixel` the request's images are pixels the engine encodes (a well-formed fe::kFlagPixels frame, whole or pulled); `pulling`
+  // its images are not in the frame: each is asked for (kPull) when the read is about to encode it, and comes in a kPixels frame
+  // (pull.h); `pix` stays empty
+  bool pixel = false, pulling = false;
   // what the request waits for while it waits for memory (wait_note.h); kept through every queue and into its flight. Mutable: done(),
   // which takes the request as it is, ends the wait of one that is cancelled or refused
   mutable waitnote::Rec wait;
@@ -219,7 +231,8 @@ struct Frame {
 
 class Io {
  public:
-  Io(const std::string& path, std::vector<char> hello, uint64_t frame_cap) : path_(path), hello_(std::move(hello)), frame_cap_(frame_cap) {
+  Io(const std::string& path, std::vector<char> hello, uint64_t frame_cap, uint64_t max_image_rows, const frames::LeaseCaps& lease_caps = {})
+      : path_(path), hello_(std::move(hello)), frame_cap_(frame_cap), max_image_rows_(max_image_rows), lease_caps_(lease_caps) {
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -250,10 +263,21 @@ class Io {
   }
   bool pop(Event& e, int timeout_ms) {
     std::unique_lock<std::mutex> l(mu_);
-    if (!cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return !ev_.empty(); })) return false;
+    const bool got = cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return !ev_.empty() || woken_; });
+    woken_ = false;
+    if (!got || ev_.empty()) return false;
     e = std::move(ev_.front());
     ev_.pop_front();
     return true;
+  }
+  // A pulled image came, or a pulling request's error (pull.h): the loop's wait for an event ends at once (pop returns false with no
+  // event), so a read whose pixels were pending goes on without sleeping out its slice. Only a pulling request's frames call it.
+  void wake() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      woken_ = true;
+    }
+    cv_.notify_one();
   }
   // a SUBMIT waits to be taken (time-slicing pauses the decode in flight for it)
   bool submit_waiting() {
@@ -279,6 +303,45 @@ class Io {
     c = cfg_, cfg_new_ = false;
     return true;
   }
+  // The E granted to lease (c, req) as the reader may read it (the server writes it on each grant, read end and close: its own lock)
+  void set_granted_e(const ConnP& c, uint64_t req, uint64_t e) {
+    std::lock_guard<std::mutex> l(lmu_);
+    if (e) granted_e_[std::make_pair(c.get(), req)] = e;
+    else granted_e_.erase(std::make_pair(c.get(), req));
+  }
+  uint64_t granted_e(const ConnP& c, uint64_t req) {
+    std::lock_guard<std::mutex> l(lmu_);
+    const auto it = granted_e_.find(std::make_pair(c.get(), req));
+    return it == granted_e_.end() ? 0 : it->second;
+  }
+  // The kStage and kReconcile frames read since the last call, in order, each with its connection (the server's lease table answers
+  // them: lease_table.h)
+  struct LeaseEv {
+    ConnP c;
+    bool reconcile = false;
+    fe::Stage st{};
+    std::vector<uint64_t> reqs;
+  };
+  // the kStage frames read and not taken yet (lease_due_now looks at them: a growth the store can grant now pauses a decoding run);
+  // stages_n_ lets it skip the copy when there are none
+  std::vector<fe::Stage> stages_waiting(std::vector<ConnP>* conns) {
+    std::vector<fe::Stage> v;
+    if (stages_n_.load(std::memory_order_relaxed) == 0) return v;
+    std::lock_guard<std::mutex> l(cmu_);
+    for (const LeaseEv& e : stages_)
+      if (!e.reconcile) v.push_back(e.st), conns->push_back(e.c);
+    return v;
+  }
+  // the sessions the server holds (kHeld at each protocol-9 connect): the server publishes, the reader waits for the first list
+  held::List& held_list() { return held_list_; }
+  std::vector<LeaseEv> take_stages() {
+    std::lock_guard<std::mutex> l(cmu_);
+    std::vector<LeaseEv> v;
+    v.swap(stages_);
+    stages_n_.store(0, std::memory_order_relaxed);
+    return v;
+  }
+
   // Queues a frame for c's writer. A connection whose queue passes bounds::kOutCap (its reader stopped) is dropped.
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
@@ -304,10 +367,22 @@ class Io {
     std::lock_guard<std::mutex> l(r.conn->mu);
     return !r.conn->reqs.cancelled(r.h.req_id);
   }
-  // r's request is over: its id leaves the connection's live set and its cancel mark with it
+  // r's request is over: its id leaves the connection's live set and its cancel mark with it, and its pulled images' slots go (a kPixels
+  // frame for it is dropped from here on)
   static void forget(const Request& r) {
-    std::lock_guard<std::mutex> l(r.conn->mu);
-    r.conn->reqs.forget(r.h.req_id);
+    {
+      std::lock_guard<std::mutex> l(r.conn->mu);
+      r.conn->reqs.forget(r.h.req_id);
+    }
+    if (r.pulling) r.conn->pulls.drop(r.h.req_id);
+  }
+  // Asks r's front-end for image i of r (kPull; r pulls, so its connection is of fe::kVersionPull). False: its connection is gone.
+  bool pull_image(const Request& r, uint32_t i) {
+    if (r.conn->dead) return false;
+    std::vector<char> f = frames::pull_frame(r.conn->version, r.h.req_id, i);
+    if (f.empty()) return false;
+    send(r.conn, std::move(f));
+    return true;
   }
 
  private:
@@ -326,9 +401,14 @@ class Io {
     uint64_t req = 0;
     uint64_t left = h.size;
     const bool submit = h.type == fe::kSubmit && left >= sizeof req;
+    fe::PixelsHeader px{};
+    const bool image = h.type == fe::kPixels && frames::has_pull(c->version) && left >= sizeof px;  // a pulled image: its request's error
     if (submit) {
       if (!read_all(c->fd, &req, sizeof req)) return false;
       left -= sizeof req;
+    } else if (image) {
+      if (!read_all(c->fd, &px, sizeof px)) return false;
+      left -= sizeof px;
     }
     std::vector<char> skip(64 << 10);
     while (left > 0) {
@@ -339,7 +419,8 @@ class Io {
     char why[160];
     std::snprintf(why, sizeof why, "the request is %llu MiB, over the %llu MiB the engine reads in one frame (--frame-stage-mib)",
                   (unsigned long long)(h.size >> 20), (unsigned long long)(frame_cap_ >> 20));
-    std::printf("serve: %s frame of %llu bytes not read: %s\n", submit ? "request" : "a", (unsigned long long)h.size, why);
+    std::printf("serve: %s frame of %llu bytes not read: %s\n", submit ? "request" : image ? "an image's" : "a", (unsigned long long)h.size, why);
+    if (image && c->pulls.fail(px.req_id, std::string("image ") + std::to_string(uint64_t(px.image) + 1) + ": " + why)) wake();
     if (submit) {
       fe::DoneHeader d{};
       d.req_id = req;
@@ -350,26 +431,109 @@ class Io {
     return true;
   }
 
+  // A SUBMIT the reader does not read (its head read): the rest skipped, the request ended with DONE kTooLarge naming the bound
+  bool refuse_unread(const ConnP& c, const fe::FrameHeader& h, uint64_t req, bool whole_pixels) {
+    uint64_t left = h.size - sizeof(fe::SubmitHeader);
+    std::vector<char> skip(64 << 10);
+    while (left > 0) {
+      const size_t n = (size_t)std::min<uint64_t>(left, skip.size());
+      if (!read_all(c->fd, skip.data(), n)) return false;
+      left -= n;
+    }
+    char why[200];
+    if (whole_pixels)
+      std::snprintf(why, sizeof why, "the request's frame is %llu MiB, over what its image memory lease holds for it (%llu MiB of E, twice the frame)",
+                    (unsigned long long)(h.size >> 20), (unsigned long long)(granted_e(c, req) >> 20));
+    else
+      std::snprintf(why, sizeof why, "the request's frame is %llu MiB, over the %llu MiB a request with no image memory lease may be",
+                    (unsigned long long)(h.size >> 20), (unsigned long long)(lease_caps_.text_frame_max_bytes >> 20));
+    std::printf("serve: request %llu not read: %s\n", (unsigned long long)req, why);
+    fe::DoneHeader d{};
+    d.req_id = req;
+    d.reason = fe::kTooLarge;
+    d.error_len = (uint32_t)std::strlen(why);
+    send(c, Frame(fe::kDone).add(&d).add(why, d.error_len).take());
+    return true;
+  }
+
   // One frame from c: false when the connection is to be closed.
   bool frame(const ConnP& c) {
     fe::FrameHeader h;
     if (!read_all(c->fd, &h, sizeof h) || h.size > kMaxFrame) return false;
     if (frame_cap_ && h.size > frame_cap_) return too_large(c, h);
-    std::vector<char> p(h.size);
-    if (!p.empty() && !read_all(c->fd, p.data(), p.size())) return false;
+    // a frame's head is judged before any buffer of its size is taken: with leases (protocol 9)
+    // the reader never waits for memory: a SUBMIT's head is read first, and a whole-frame pixel SUBMIT over half its lease's E, or any
+    // other over the text bound, is refused with DONE and never read past it; a kPixels frame is read whole only when its image is asked
+    // for and not here yet, at the length asked (else skipped through a small buffer)
+    char head[sizeof(fe::SubmitHeader) > sizeof(fe::PixelsHeader) ? sizeof(fe::SubmitHeader) : sizeof(fe::PixelsHeader)];
+    size_t got = 0;
+    if (lease_caps_.text_frame_max_bytes && h.type == fe::kSubmit && h.size >= sizeof(fe::SubmitHeader)) {
+      fe::SubmitHeader sh{};
+      if (!read_all(c->fd, &sh, sizeof sh)) return false;
+      std::memcpy(head, &sh, sizeof sh), got = sizeof sh;
+      const bool pixels = (sh.flags & fe::kFlagPixels) != 0, pulling = (sh.flags & fe::kFlagPixelsPull) != 0;
+      if (!lease::frame_readable(h.size, pixels, pulling, granted_e(c, sh.req_id), lease_caps_.text_frame_max_bytes))
+        return refuse_unread(c, h, sh.req_id, pixels && !pulling);
+    } else if (h.type == fe::kPixels && frames::has_pull(c->version) && h.size >= sizeof(fe::PixelsHeader)) {
+      fe::PixelsHeader px{};
+      if (!read_all(c->fd, &px, sizeof px)) return false;
+      std::memcpy(head, &px, sizeof px), got = sizeof px;
+      const size_t bytes = h.size - sizeof px;
+      if (!frames::pixels_gone(c->version, px, bytes)) {
+        const uint64_t want = c->pulls.expects(px.req_id, (uint32_t)px.image);
+        if (want == 0 || bytes != want) {  // never asked, here already, or another length: its bytes are skipped, never held
+          std::vector<char> sk(64 << 10);
+          for (size_t left = bytes; left > 0;) {
+            const size_t n = std::min(left, sk.size());
+            if (!read_all(c->fd, sk.data(), n)) return false;
+            left -= n;
+          }
+          if (want && c->pulls.fail(px.req_id, "image " + std::to_string((unsigned long long)px.image + 1) + "'s pixels came as " +
+                                                   std::to_string(bytes) + " bytes, its grid takes " + std::to_string(want))) {
+            std::printf("serve: req %llu: image %llu's pixels are not its grid's length (%zu bytes); the request ends in an error\n",
+                        (unsigned long long)px.req_id, (unsigned long long)px.image + 1, bytes);
+            wake();
+          }
+          return true;
+        }
+      }
+    }
+    std::vector<char> p;
+    p.resize(h.size);
+    if (got) std::memcpy(p.data(), head, got);
+    if (p.size() > got && !read_all(c->fd, p.data() + got, p.size() - got)) return false;
     if (h.type == fe::kHello) {
       fe::HelloFe hi;
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
       if (!frames::version_ok(hi.version)) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kVersion, fe::kVersionRefuse);
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kVersion, fe::kVersionLease);
         return false;
       }
-      c->version = hi.version;
+      // a HELLO that takes the pull frames away from a connection: its pulling requests' images can no longer come, so each
+      // ends in an error at its next unit (Slots::fail_all); one that has not asked yet ends when its ask cannot go (ask_image)
+      if (const uint32_t was = c->version.exchange(hi.version); was != hi.version && frames::has_pull(was) && !frames::has_pull(hi.version)) {
+        const int n = c->pulls.fail_all("the front-end connection's protocol version changed from " + std::to_string(was) + " to " +
+                                        std::to_string(hi.version) + ": its pulled images cannot come");
+        if (n > 0) {
+          std::printf("serve: the front-end connection's version went from %u to %u: %d pulling requests end in an error\n", was, hi.version, n);
+          wake();
+        }
+      }
       if (hi.version != fe::kVersion) {  // the engine's HELLO went out at the connect in fe::kVersion: this one answers the connection's
         std::vector<char> h2 = hello_;
         std::memcpy(h2.data() + sizeof(fe::FrameHeader), &hi.version, sizeof hi.version);
         send(c, std::move(h2));
+      }
+      // a front-end that pulls pixels learns what this engine takes right after the second HELLO (never inside it: a HELLO of version 7
+      // with any more bytes is refused by a front-end of version 7)
+      if (std::vector<char> caps = frames::caps_frame(hi.version, max_image_rows_, lease_caps_); !caps.empty()) send(c, std::move(caps));
+      // then the sessions this engine holds (protocol 9), before any SUBMIT of the connection is read: the front-end forgets the others.
+      // Never before the server's first list (the kept sessions loaded): until then this reader waits
+      if (frames::has_lease(hi.version)) {
+        const std::optional<std::vector<uint64_t>> ids = held_list_.wait([] { return g_stop.load(); });
+        if (!ids) return false;  // the engine stops before it loaded its kept sessions: no kHeld, the connection closes
+        if (std::vector<char> b = frames::held_frame(hi.version, *ids); !b.empty()) send(c, std::move(b));
       }
     } else if (h.type == fe::kSubmit) {
       Event e;
@@ -390,7 +554,7 @@ class Io {
       if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
-        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
+        if (ni < 1 || ni > fe::kMaxFrameImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
         size_t rows = 0;
@@ -408,8 +572,13 @@ class Io {
         pixels::Result pr = pixels::parse(p.data(), p.size(), base, r.h.flags);
         if (pr.v == pixels::Verdict::kMalformed) return false;
         r.spans = std::move(pr.px.spans);
-        if (pr.v == pixels::Verdict::kRefused) r.refuse = std::move(pr.why);
-        else r.px.grids = std::move(pr.px.grids), r.px.off = std::move(pr.px.off), r.pix = std::move(p);
+        if (pr.v == pixels::Verdict::kRefused) {
+          r.refuse = std::move(pr.why);
+        } else {
+          r.pixel = true, r.pulling = (r.h.flags & fe::kFlagPixelsPull) != 0;
+          r.px.grids = std::move(pr.px.grids), r.px.off = std::move(pr.px.off);
+          if (!r.pulling) r.pix = std::move(p);  // a pulled request's frame holds no pixels: nothing of it is kept
+        }
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -418,6 +587,46 @@ class Io {
         c->reqs.submit(r.h.req_id);  // in flight from here: only a CANCEL for an id in this set counts
       }
       push(std::move(e));
+    } else if (h.type == fe::kPixels) {  // an image of a pulling request (pull.h): into its slot if it was asked for, else dropped
+      fe::PixelsHeader x;
+      size_t bytes = 0;
+      if (!frames::parse_pixels_head(p.data(), p.size(), c->version, &x, &bytes)) return false;  // malformed: the connection closes
+      if (frames::pixels_gone(c->version, x, bytes)) {  // the front-end let the image's bytes go: the request ends at once (a bug, logged)
+        std::printf("serve: BUG: req %llu: the front-end has no bytes for image %llu (kPixelsGone): the request ends\n", (unsigned long long)x.req_id,
+                    (unsigned long long)x.image + 1);
+        if (c->pulls.fail(x.req_id, "the front-end let its images go before the request ended")) wake();  // its lease holds to its end
+        return true;
+      }
+      const pull::Got g = c->pulls.arrive(x.req_id, x.image, std::move(p), sizeof x);
+      if (g == pull::Got::kWrongLength)
+        std::printf("serve: req %llu: image %llu's pixels are not its grid's length (%zu bytes); the request ends in an error\n",
+                    (unsigned long long)x.req_id, (unsigned long long)x.image + 1, bytes);
+      if (g != pull::Got::kDropped) wake();  // a read whose pixels were pending goes on (or ends) now
+    } else if (h.type == fe::kStage) {  // a lease's whole size (protocol 9): the loop's book answers it (lease_tick)
+      fe::Stage x{};
+      if (!frames::parse_stage(p.data(), p.size(), c->version, &x)) return false;  // malformed, or not protocol 9: the connection closes
+      if (lease_caps_.lease_max_bytes == 0) {  // no --leases: nothing is lent; answered here at once, never queued
+        if (std::vector<char> b = frames::staged_frame(c->version, frames::staged_without_leases(x)); !b.empty()) send(c, std::move(b));
+        return true;
+      }
+      {
+        std::lock_guard<std::mutex> l(cmu_);
+        stages_.push_back(LeaseEv{c, false, x, {}});
+        stages_n_.fetch_add(1, std::memory_order_relaxed);
+      }
+      wake();
+    } else if (h.type == fe::kReconcile) {  // the front-end's open leases (protocol 9): the table ends the others, in order
+      std::vector<uint64_t> ids;
+      if (!frames::parse_reconcile(p.data(), p.size(), c->version, &ids)) return false;  // malformed: the connection closes
+      if (lease_caps_.lease_max_bytes == 0) {  // no --leases: the engine holds none
+        if (std::vector<char> b = frames::reconciled_frame(c->version, {}); !b.empty()) send(c, std::move(b));
+        return true;
+      }
+      {
+        std::lock_guard<std::mutex> l(cmu_);
+        stages_.push_back(LeaseEv{c, true, {}, std::move(ids)});
+      }
+      wake();
     } else if (h.type == fe::kCancel) {
       fe::Cancel x;
       if (p.size() < sizeof x) return false;
@@ -499,10 +708,12 @@ class Io {
   std::string path_;
   std::vector<char> hello_;
   uint64_t frame_cap_ = 0;  // bytes; a frame over it is skipped (too_large); 0: none
+  uint64_t max_image_rows_ = 0;  // the image rows a request may take (--max-image-rows), said in kCaps
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
   std::condition_variable cv_;
+  bool woken_ = false;  // wake(): under mu_
   std::deque<Event> ev_;
   std::mutex wmu_;
   std::mutex smu_;
@@ -510,6 +721,12 @@ class Io {
   std::mutex cmu_;
   fe::Config cfg_{};  // the CONFIG frames not taken yet, merged (take_config)
   bool cfg_new_ = false;
+  std::vector<LeaseEv> stages_;  // under cmu_: the kStage and kReconcile frames not taken yet (take_stages), in order
+  std::atomic<int> stages_n_{0};  // the kStage frames among them
+  held::List held_list_;          // the front-end's ids of every session the server holds (held.h)
+  frames::LeaseCaps lease_caps_{};                   // Caps' lease fields (protocol 9): all 0 with leases off
+  std::mutex lmu_;
+  std::map<std::pair<const Conn*, uint64_t>, uint64_t> granted_e_;  // under lmu_: each lease's E granted (set_granted_e)
   std::condition_variable wcv_;
   std::deque<std::pair<ConnP, std::vector<char>>> out_;
   std::thread rd_, wr_;
@@ -662,10 +879,22 @@ struct Flight {
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   bool done_sent = false;            // its DONE went out when it ended inside a batch (finish() sends no other)
+  double t_done = 0;                 // ... and when (now_s): its DONE line's decode ends there, not at the run's end
   int fac = kBaseFactor;             // the factor its next run needs: its prompt's, then what its response has grown to
   bool cross = false;                // its decode reached the window of fac: cross() before its next run
   imghold::Hold img;                 // its image rows in the store: the key the ranks hold them under, and how many rows
   std::vector<char> enc;             // a pixel request: which spans' rows are written (the images encoded so far)
+  static constexpr int kJobCopied = -2;
+  std::vector<int> enc_job;          // beside decode: each image's job, by its first image (-1: none; kJobCopied at the first: copied out); its rows reach the store at kCmdVitCopy, before any read of them
+  int img_first = 0;                 // its rows hold its spans from this one on: a pulling read's, those its restart reaches (images()); else 0
+  // a pulling read in pieces (or its images encoded ahead): its rows are taken image by image as they are encoded and given back behind
+  // the read (img_grow, pf_piece's trim), not all at its begin. img_held: its rows numbered from img_first that its
+  // numbers reach now; img_freed: its leading numbers given back
+  bool img_grow = false;
+  size_t img_held = 0, img_freed = 0;
+  // its rows' allowance and the numbers of it its slot has reserved now (pull::rows_allowance): set at its begin, the
+  // reserved count down by each take and up by each trim, 0 once its last image is taken
+  int64_t img_allow = 0, img_resv = 0;
   std::string err;                   // the error its DONE carries when it ends in one
   bool sample_failed = false;        // a row of its came back with no token (refusal::sample_end): it ends kError, its conversation dropped
   bool parked = false;               // a standstill parked it on the SSD: its conversation is off its line and comes back when the pool can hold it
@@ -708,10 +937,11 @@ class Server {
       const model::Model::PoolStats ps = m.pool_stats();
       init_split_marks(ps.number_bytes ? (int64_t)(room / ps.number_bytes) : 0);
       if (o.imager) {
-        std::printf("serve: kv split %s: a conversation's blocks are written to each Spark's SSD as quarters in the background (idle: %d pieces a command; "
-                    "in a run: %d pieces every %d ms%s) and then %s; a return takes them back when nobody used them, else reads the quarters (--ssd-flush-s is the least time between two checkpoints while nothing runs; it starts no write of its own)\n",
-                    o.kv_split_mode == 0 ? "off" : o.kv_split_mode == 1 ? "tiered" : "max", o.kv_split_budget, o.kv_split_ride_pieces, o.kv_split_ride_ms,
-                    o.kv_split_mode == 2 ? "" : (", only under the high mark of " + std::to_string((long long)split_marks_.high)).c_str(),
+        std::printf("serve: kv split %s: a conversation's blocks are written to each Spark's SSD as quarters when its request ends (at most %d units in that pause, "
+                    "the rest at the following ends and arrivals), by the idle engine (%d pieces a command), and for a consumer that is short (what it lacks, in its own "
+                    "pause); nothing is written during a decoding run. They are then %s; a return takes them back when nobody used them, else reads the quarters "
+                    "(--ssd-flush-s is the least time between two checkpoints while nothing runs; it starts no write of its own)\n",
+                    o.kv_split_mode == 0 ? "off" : o.kv_split_mode == 1 ? "tiered" : "max", splitpace::kRestUnits, o.kv_split_budget,
                     o.kv_split_mode == 0 ? "evicted clean, writing nothing, when memory is wanted" : "marked free where they lie");
       } else
       std::printf("serve: kv split %s: demote at %.0f s idle with the spare numbers at the high mark of %lld, down to 0 s at the low mark of %lld "
@@ -744,6 +974,15 @@ class Server {
     }
 #endif
     loan_mib_ = m.prefill_loan_mib(), loan_groups_ = m.prefill_loan_groups();
+    if (const char* e = std::getenv("DSGB10_REST_UNITS")) {  // a test control: the budget of the copy at a request's end (0: none)
+      rest_units_budget_ = std::max(0, std::atoi(e));
+      std::printf("serve: a request's end writes at most %d units of the conversations at rest (DSGB10_REST_UNITS)\n", rest_units_budget_);
+    }
+    {  // the store's high mark in numbers, whatever the split's mode (init_split_marks sets the same value when a split or the imager is on)
+      const model::Model::PoolStats ps0 = m.pool_stats();
+      const size_t room0 = std::max<size_t>(256ull << 20, m.state_ceiling() / 16);
+      loan_high_ = ps0.number_bytes ? (int64_t)(room0 / ps0.number_bytes) : 0;
+    }
     loan_goal_ = loan_mib_ > 0 && m.tenant_group_count(model::lend::kTenantPrefill) > 0 ? 1 : -1;
 #ifdef DSGB10_TEST_FAULTS
     if (test_loan_gate_ == 1) {}  // a test start with the loan not asked for: no failed ask is recorded (the policy then answers by its gate, not "the last ask failed")
@@ -758,11 +997,25 @@ class Server {
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
+  // The front-end's ids of every session held (resident, split or on the disk tier; an alternate answers to its owner's id), to the
+  // reader for kHeld at each connect: once the kept sessions are loaded, then whenever the list changes (checked every pass)
+  void publish_held() {
+    io_.held_list().publish(sess_gen_, [&] {
+      std::vector<uint64_t> ids;
+      ids.reserve(sess_.size());
+      for (const auto& [key, S] : sess_) ids.push_back(S.owner ? S.owner : key);
+      return ids;
+    });
+  }
+  uint64_t sess_gen_ = 1;  // bumped wherever a session is added to or removed from sess_ (publish_held builds its list again then)
+
   void loop() {
     while (!g_stop) {
       fe::Config cf;
       if (io_.take_config(cf)) apply_config(cf);
       lossy_apply(false);  // between two commands: a run paused for the waiting CONFIG (lend_pause_due) has ended
+      lease_tick();
+      publish_held();
       lend_tick();
       split_tick();
       watch_tick();
@@ -779,6 +1032,7 @@ class Server {
       if (!ready_.empty()) {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
+        if (!flying_.empty() || !rot_.empty()) rest_copy(0);  // the run ended for this arrival: what earlier ends left without a copy is written in this pause (an idle engine has imager_tick)
         admit(std::move(rq));
       } else if (!wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
                  pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0) {
@@ -830,11 +1084,17 @@ class Server {
       pfq_.pop_front();
     }
     push_ = nullptr, brief_ = nullptr;
-    for (std::deque<Request>* d : {&ready_, &held_, &wait_}) {
+    for (std::deque<Request>* d : {&ready_, &held_, &wait_, &lease_wait_}) {
       for (const Request& rq : *d) done(rq, fe::kCancelled, 0, 0, now_s(), 0), Io::forget(rq);
       d->clear();
     }
+    if (o_.leases) {  // the leases still open (staged, no request yet), the kStages read but not taken included, end with their terminal frame
+      lease_stages();
+      table_.stop();
+      apply_lease_effects();
+    }
     keep();
+    m_.vision_drain(0);   // the images queued beside decode end on every rank before the stop (each rank's worker runs the same queue)
     bcast(ring_, Cmd{});  // stop the other ranks
   }
 
@@ -939,6 +1199,7 @@ class Server {
     size_t positions = 0;
     for (const auto& [id, s] : kept) positions += s.len();
     if (!kept.empty()) clock_ = std::max<uint64_t>(clock_, hd.clock);
+    ++sess_gen_;
     sess_.insert(std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
     for (const auto& [id, x] : sess_)
       if (x.owner) alt_[{x.owner, x.factor}] = id;
@@ -1029,6 +1290,7 @@ class Server {
         v.push_back({kStFree, it->second.h, 0, 0});
         drop_ids(it->second);
         altmap::forget(alt_, it->second.owner, it->second.factor, it->first);
+        ++sess_gen_;
         it = sess_.erase(it);
         ++old;
         continue;
@@ -1050,6 +1312,7 @@ class Server {
         v.push_back({kStFree, s.h, 0, 0});
         drop_ids(sess_.at(id));
         altmap::forget(alt_, s.owner, s.factor, id);
+        ++sess_gen_;
         sess_.erase(id);
         ++freed;
       }
@@ -1222,6 +1485,7 @@ class Server {
         v.push_back({kStFree, S.h, 0, 0});
         drop_ids(S);
         altmap::forget(alt_, S.owner, S.factor, it->first);
+        ++sess_gen_;
         it = sess_.erase(it);
         ++expired;
         continue;
@@ -1285,6 +1549,7 @@ class Server {
       if (it->second.slot >= 0) v.push_back({kStRelease, 0, it->second.slot, 0}), slot_[it->second.slot] = 0;
       state(v);
       drop_ids(it->second);
+      ++sess_gen_;
       sess_.erase(it);
     }
   }
@@ -1310,6 +1575,7 @@ class Server {
           if (it->second.slot >= 0) v.push_back({kStRelease, 0, it->second.slot, 0}), slot_[it->second.slot] = 0;
           drop_ids(it->second);
           altmap::forget(alt_, it->second.owner, it->second.factor, it->first);
+          ++sess_gen_;
           sess_.erase(it);
           break;
         }
@@ -1413,6 +1679,7 @@ class Server {
     state(v);
     drop_ids(it->second);
     altmap::forget(alt_, it->second.owner, it->second.factor, key);
+    ++sess_gen_;
     sess_.erase(it);
   }
   // The conversation is freed: its ids files go at once, but the one the last index names, which goes with the next index.
@@ -1455,6 +1722,7 @@ class Server {
       if (victim->second.slot >= 0) v.push_back({kStRelease, 0, victim->second.slot, 0}), slot_[victim->second.slot] = 0;
       drop_ids(victim->second);
       altmap::forget(alt_, victim->second.owner, victim->second.factor, victim->first);
+      ++sess_gen_;
       sess_.erase(victim);
     }
     if (!v.empty()) state(v);
@@ -1696,6 +1964,7 @@ class Server {
     d.error_len = (uint32_t)err.size();
     io_.send(rq.conn, frames::done_frame(rq.conn->version, d, tail, err));
     if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
+    lease_close(rq.conn, rq.h.req_id);  // its lease ends with it, whatever the end (and with it what may encode)
   }
 
   // kFlagPrefix: the request's prompt built from the history entry its epoch names (prefix.h), once. False when it cannot be (DONE
@@ -1736,16 +2005,66 @@ class Server {
       return Io::forget(rq);
     }
     if (rq.h.flags & fe::kFlagPixels) {  // pixels.h: a frame the engine will not run, or a request the encoder cannot take
-      const refusal::Why why = refusal::pixel_refused(rq.refuse, m_.vision_state(), pixels::kNoEncoder);
+      // with --leases the work areas are taken at first use: no areas yet is a wait (below), not a refusal
+      const int vs = m_.vision_state();
+      const refusal::Why why = refusal::pixel_refused(rq.refuse, o_.leases && vs == 2 ? 1 : vs, pixels::kNoEncoder);
       if (why.stops()) {
         done(rq, why.reason, 0, 0, now_s(), 0, why.text);
         return Io::forget(rq);
       }
     }
+    if (!rq.spans.empty()) {  // the image rows a request may take: this engine's --max-image-rows (said in kCaps; the start check sized for it)
+      uint64_t rows = 0;
+      for (const fe::ImageSpan& sp : rq.spans) rows += sp.rows;
+      if (rows > o_.max_image_rows) {
+        const refusal::Why why = refusal::refused(fe::kRefused, "the request's images take " + std::to_string(rows) + " image rows, over the " +
+                                                                    std::to_string(o_.max_image_rows) + " this engine takes (--max-image-rows)");
+        done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+        return Io::forget(rq);
+      }
+    }
+    // image memory lent per request (protocol 9): a pixel request runs only on its lease's final size,
+    // held; it waits for it here, never in the reader. A front-end below protocol 9 gets its images refused.
+    if (lease::images_refused(o_.leases, (rq.h.flags & fe::kFlagPixels) != 0, (rq.h.flags & fe::kFlagImages) != 0, frames::has_lease(rq.conn->version))) {
+      const refusal::Why why = refusal::refused(fe::kRefused, (rq.h.flags & fe::kFlagImages)
+                                                                  ? "this engine lends image memory per request: images must come as pixels, not as encoded rows"
+                                                                  : "this engine lends image memory per request: the front-end must speak protocol 9");
+      done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+      return Io::forget(rq);
+    }
+    if (o_.leases && (rq.h.flags & fe::kFlagPixels)) {
+      const uint64_t ck = conn_key(rq.conn);
+      lease_conns_[ck] = rq.conn;
+      if (!table_.has(ck, rq.h.req_id)) lease_stages();  // its kStages, read before its SUBMIT, may not be taken yet
+      switch (table_.admit(ck, rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1)) {
+        case lease::Admit::NoLease: {  // no lease (never staged, refused, ended): it ends now, never waits
+          const refusal::Why why = refusal::refused(fe::kError, "no image memory lease for this request (protocol 9: its kStage must come first and be granted)");
+          done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+          return Io::forget(rq);
+        }
+        case lease::Admit::ChargeBug: {  // its lease grew after the SUBMIT while it waited here (no pull slot to fail yet): it ends now
+          const refusal::Why why = refusal::refused(fe::kError, "image memory asked for after the request began");
+          done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+          return Io::forget(rq);
+        }
+        case lease::Admit::Wait:  // its lease, and the encoder's work areas (taken at first use: lease_tick)
+          wait_say(rq, fe::kWaitLease, m_.vision_state() != 1 ? "the image encoder's work areas are being taken" : "its image memory is being lent");
+          return lease_wait_.push_back(std::move(rq));
+        case lease::Admit::SmallE: {  // its pull slots are its E's: a charge bug
+          const refusal::Why why = refusal::refused(fe::kError, "image memory asked for after the request began: its lease's E does not hold its read's window");
+          done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+          return Io::forget(rq);
+        }
+        case lease::Admit::Go:  // it may encode until its read ends (or its end)
+          break;
+      }
+    }
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
     if (vit_gated(rq)) return wait_.push_back(std::move(rq));  // an image of another request is between its blocks: it waits for the last block
     if (!rq.built && !build_prompt(rq)) return;  // kFlagPrefix: the prompt, once, from the history as it is after the session's request in flight
-    note_image_ask(rq);
+    // a pulling request is counted for no image rows here: its rows are taken image by image as its read encodes them, each counted then
+    // (img_grow), or at its begin for a whole read (pf_begin)
+    if (!rq.pulling) note_image_ask(rq);
     const PromptRef rq_pref = ask_of(rq);
     const Session* cs = find_at(rq.h.session_id, factor_for((int64_t)rq.prompt.size()));  // its session at its factor
     const int need = need_clamped(rq);
@@ -1875,14 +2194,20 @@ class Server {
     for (const fe::ImageSpan& sp : f.rq.spans) f.img.rows += sp.rows;
     flying_.insert(h.session_id);
     JoinAsk ja;
-    const int rows = il_.on ? rows_to_compute(f, false, &ja) : 0;
-    if (il_.on && (ja.deferred || !whole_now(f, rows))) {
-      auto L = std::make_unique<Long>();  // a long prompt: read in pieces, between the decoders' windows
-      L->brief = il::brief_reader(il_, rows, f.img.rows > 0);
+    // with interleaving off only a pulling request's rows are counted: whether its read reaches an image not here (read_of)
+    const int rows = il_.on ? rows_to_compute(f, false, &ja) : f.rq.pulling ? rows_to_compute(f) : 0;
+    // a long prompt: read in pieces, between the decoders' windows; a pulling request wanted whole whose images are not here: its images
+    // encoded ahead as units of their own, then its whole read (a whole read never waits for pixels)
+    const pull::Read how = read_of(f, rows, !il_.on || (!ja.deferred && whole_now(f, rows)));
+    if (how != pull::Read::kWhole) {
+      auto L = std::make_unique<Long>();
+      L->brief = il::brief_reader(il_, rows, f.img.rows > 0, m_.vision_beside_sms() > 0);
+      L->ahead = L->r.ahead = how == pull::Read::kAhead;
       L->f = std::move(f);
       L->rows = rows;
       L->ja = ja;
       L->joining = ja.deferred;
+      note_read_allowance(*L);
       cb_grant_.moved(L->f.rq.h.req_id);  // it moved: out of wait_, a long prompt now (a run ended for its begin later is a new grant)
       enqueue_long(std::move(L));
       return;
@@ -1894,6 +2219,7 @@ class Server {
     const Begin b = go(f, false);
     if (b == Begin::Began) {  // it decodes in the next run, first; with the turn rule behind the requests that have gone longer without a token
       cb_grant_.moved(f.rq.h.req_id);
+      wait_end(f.rq, "it goes on");  // a queued prompt read whole by a burst may have been told it waited
       f.t_paused = now_s();
       f.t_tok = f.t_first > 0 ? f.t_first : f.t_paused;
       f.wt = turns::Wait{false, f.t_tok};  // its first token is its prompt's: it ties behind older waits
@@ -1963,7 +2289,7 @@ class Server {
   }
 
   // What read_whole adds to an image request's read: for a request with pixels the run's edge (measured: il::Edge), else one step
-  double run_edge_ms(const Flight& f) const { return il::read_edge_ms(!f.rq.pix.empty(), step_ms(), edge_.value(step_ms())); }
+  double run_edge_ms(const Flight& f) const { return il::read_edge_ms(f.rq.pixel, step_ms(), edge_.value(step_ms())); }
   // The decoders' silence across the units of requests read in pieces beside them (il::Edge): the last TOKENS before a unit and the first
   // after it. `tok_at_` is the time of the last token sent; `pend_` the unit whose silence is open.
   il::Edge edge_;
@@ -2018,7 +2344,7 @@ class Server {
   double whole_ms(const Flight& f, int rows, bool resume = false) const {
     if (decoders_now() == 0) return 0.0;
     double enc = 0;
-    if (f.img.rows > 0 && !f.rq.pix.empty()) {
+    if (f.img.rows > 0 && f.rq.pixel) {
       const int q = (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows;
       enc = vitsched::encode_ms(vit_imgs(f), q, enc_cost_);
     }
@@ -2033,7 +2359,7 @@ class Server {
   }
   int briefs_unbegun() const {
     int n = 0;
-    for (const auto& x : pfq_) n += il::counts_in_burst(x->brief, x->begun, x->joining, x->resume, x->start_waited);
+    for (const auto& x : pfq_) n += il::counts_in_burst(x->brief, x->begun, x->joining, x->resume, x->start_waited, x->ahead);
     return n;
   }
   // A burst (il::burst): a brief reader that waits unbegun is read whole now, as an arrival read whole is (a resume's, a joining one or
@@ -2045,7 +2371,7 @@ class Server {
     int read = 0;
     for (size_t i = 0; i < pfq_.size();) {
       Long& q = *pfq_[i];
-      if (!il::counts_in_burst(q.brief, q.begun, q.joining, q.resume, q.start_waited) || &q == push_ || &q == brief_) {
+      if (!il::counts_in_burst(q.brief, q.begun, q.joining, q.resume, q.start_waited, q.ahead) || &q == push_ || &q == brief_) {
         ++i;
         continue;
       }
@@ -2059,7 +2385,7 @@ class Server {
       if (ja.deferred || !whole_now(q.f, rows)) {  // no longer one a burst may read whole: it stays a reader in pieces, as start() queues one
         const bool was_brief = q.brief;
         if (!q.join_settled) q.ja = ja, q.joining = ja.deferred;
-        q.brief = il::brief_reader(il_, rows, q.f.img.rows > 0);
+        q.brief = il::brief_reader(il_, rows, q.f.img.rows > 0, m_.vision_beside_sms() > 0);
         if (decoders) owe(il::window_ms(il_, 1e3 * (now_s() - t0)));  // what the re-count took
         if (was_brief && !q.brief) {  // no longer brief: queued again as a long prompt (queue_at: after every brief reader and every long prompt queued)
           std::unique_ptr<Long> L = std::move(pfq_[i]);
@@ -2090,12 +2416,66 @@ class Server {
   void il_pass() {
     briefs_whole();  // a burst: the brief readers waiting unbegun are read whole (the burst rule)
     if (pfq_.empty()) return;
+    beside_sweep();  // every reader's done jobs out of the encoder's output slots, whichever reader runs
+    // a front reader that waits for its next image's pixels or room computes nothing: the first queued prompt that can begin is begun as
+    // the front in its place, and the waiting reader becomes the second reader, which reads first again once its pixels or room come
+    // (il::front_yields: a prompt of any length is not held behind a read that waits). The prompt is begun here, beside
+    // the waiting reader (its line kept), and moved to the front only once it began (il::yield_swaps): one that waits
+    // stays queued and the waiting reader stays the front, so it reads, ends, times out and is cancelled as any front does.
+    if (pfq_.size() > 1 && pfq_.front()->begun) {
+      Long& W = *pfq_.front();
+      const bool w_waits = il::front_waits(W.r.pending >= 0, W.r.room, pull_waits(W));  // pixels that came since its last unit: no yield
+      for (size_t i = 1; i < pfq_.size() && i < 8; ++i) {
+        Long& q = *pfq_[i];
+        const bool beside = il::may_begin_beside(W.f.img.rows > 0, q.f.img.rows > 0, q.joining);
+        const std::set<uint64_t> keep{W.f.rq.h.session_id};
+        if (!il::front_yields(true, w_waits, push_ != nullptr, q.begun, q.joining, beside, !q.begun && !q.joining && beside &&
+                              il::begin_fits(pick_slot(keep, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s())))
+          continue;
+        const double t0 = now_s();
+        if (!q.resume) q.f.t_start = t0;  // its prefill starts here: its wait in the queue is queue time, as BeginReader counts it
+        Begin b = Begin::Waits;
+#ifdef DSGB10_TEST_FAULTS
+        // pull_serve_test yieldwait: the first N begins of a yielded prompt answer Waits, as a begin does where the count and the pool
+        // disagree (the state il::yield_swaps guards, reached at will)
+        static int yield_waits = [] { const char* w = std::getenv("DSGB10_YIELD_WAITS"); return w ? std::atoi(w) : 0; }();
+        if (yield_waits > 0) --yield_waits;
+        else
+#endif
+          b = pf_begin(q.f, q.resume, keep, q.r);
+        if (b == Begin::Ended) {
+          drop_long(&q);  // it ended at its start
+        } else if (!il::yield_swaps(b == Begin::Began)) {
+          q.jw.stuck(t0), q.start_waited = true;
+          wait_say(q.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+        } else {
+          q.begun = true, q.start_waited = false, cb_grant_.moved(q.f.rq.h.req_id);
+          wait_end(q.f.rq, "it goes on");
+          std::printf("serve: req %llu begins as the front reader while req %llu waits for %s\n", (unsigned long long)q.f.rq.h.req_id,
+                      (unsigned long long)W.f.rq.h.req_id, W.r.room ? "the store's room" : "its pixels");
+          std::unique_ptr<Long> x = std::move(pfq_[i]);
+          pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
+          pfq_.push_front(std::move(x));
+          push_ = pfq_[1].get();  // the waiting reader, behind the new front
+        }
+        if (!rot_.empty()) owe(il::window_ms(il_, 1e3 * (now_s() - il::credit_start(dec_end_, t0, owed_upto_))));  // as BeginReader
+        break;
+      }
+    }
     if (!pfq_.front()->begun && !pfq_.front()->joining) {  // nobody reads: the first queued prompt that can begin is the front (the gap rule, il::first_that_begins)
       std::vector<bool> fits;
       for (size_t i = 0; i < pfq_.size() && i < 8; ++i) {
-        const Long& q = *pfq_[i];
-        fits.push_back(!q.begun && !q.joining &&
-                       il::begin_fits(pick_slot({}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()));
+        Long& q = *pfq_[i];
+        const bool picked = !q.begun && !q.joining && pick_slot({}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0;
+        fits.push_back(!q.begun && !q.joining && il::begin_fits(picked, q.jw, now_s()));
+        // a queued prompt the pool cannot give a line now is not begun at all: it waits, and its client hears so, as for a request in wait_
+        // (a begin that was tried and waits says it in BeginReader): for a line when none fits it now, else for the pool's numbers. It
+        // counts as one whose start waited, so a burst does not read it whole behind the note's back
+        if (il::queued_waits(q.begun, q.joining, picked)) {
+          q.start_waited = true;
+          if (line_free(need_long(q), q.f.rq.h.session_id, bkf(q.f))) wait_say(q.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+          else wait_say(q.f.rq, fe::kWaitSlot, "no line can be had for its " + std::to_string(need_long(q)) + " positions now");
+        }
       }
       const int k = il::first_that_begins(fits);
       if (k > 0) {
@@ -2130,6 +2510,9 @@ class Server {
           cand = &q;
       }
     s.push_fits = cand != nullptr;
+    // a reader whose next unit waits for pixels reads nothing (pull_waits): with every reader so, the pass goes to an arrival, a
+    // second reader, the decoders or the loop's sleep, and nobody is owed anything for it
+    s.pending = L.begun && pull_waits(L) && (!push_ || pull_waits(*push_)) && (!brief_ || pull_waits(*brief_));
     const bool waiting = !wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
                          pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0;
     // a join is a store change, and a return that waits for the pool waits for room an admission would take: nothing is admitted meanwhile
@@ -2166,15 +2549,28 @@ class Server {
         if (!X.resume) X.f.t_start = t0;  // a first run's prefill starts here: its wait in the queue is queue time (DONE queue_us)
         // a prompt that waits stays queued, never dropped: it has no DONE yet, and it is asked again after its retry time
         if (L.begun) {  // the second reader, beside the front one (whose slot it may not take); or a brief third beside both
+          // its client hears that it waits for the pool, and that it goes on, as for a request read whole (begin_whole)
           const Begin b = pf_begin(cand->f, cand->resume, beside, cand->r);
-          if (b == Begin::Began) cand->begun = true, cand->start_waited = false, (third ? brief_ : push_) = cand, cb_grant_.moved(cand->f.rq.h.req_id);
-          else if (b == Begin::Ended) drop_long(cand);
-          else cand->jw.stuck(t0), cand->start_waited = true;
+          if (b == Begin::Began) {
+            cand->begun = true, cand->start_waited = false, (third ? brief_ : push_) = cand, cb_grant_.moved(cand->f.rq.h.req_id);
+            wait_end(cand->f.rq, "it goes on");
+          } else if (b == Begin::Ended) {
+            drop_long(cand);
+          } else {
+            cand->jw.stuck(t0), cand->start_waited = true;
+            wait_say(cand->f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+          }
         } else {
           const Begin b = pf_begin(L.f, L.resume, {}, L.r);
-          if (b == Begin::Began) L.begun = true, L.start_waited = false, pf_waits_ = false, cb_grant_.moved(L.f.rq.h.req_id);
-          else if (b == Begin::Ended) drop_long(&L);  // it ended at its start
-          else L.jw.stuck(t0), L.start_waited = true, pf_waits_ = true;
+          if (b == Begin::Began) {
+            L.begun = true, L.start_waited = false, pf_waits_ = false, cb_grant_.moved(L.f.rq.h.req_id);
+            wait_end(L.f.rq, "it goes on");
+          } else if (b == Begin::Ended) {
+            drop_long(&L);  // it ended at its start
+          } else {
+            L.jw.stuck(t0), L.start_waited = true, pf_waits_ = true;
+            wait_say(L.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
+          }
         }
         // the decoders have waited since their last run (the arrival, its admission, this setup): owed before a piece
         if (s.decoders) owe(il::window_ms(st, 1e3 * (now_s() - il::credit_start(dec_end_, t0, owed_upto_))));
@@ -2206,18 +2602,63 @@ class Server {
           if (s.decoders && r != 2) owe(il::window_ms(st, 1e3 * (now_s() - t0)));
           break;
         }
-        Long& P = brief_ ? *brief_ : push_ ? *push_ : L;  // a brief third reader first, then the second reader
+        // a brief third reader first, then the second reader, then the front; one whose pixels are pending reads nothing (pull_waits)
+        Long& P = brief_ && !pull_waits(*brief_) ? *brief_ : push_ && !pull_waits(*push_) ? *push_ : L;
         Reader& r = P.r;
         const bool dec = !rot_.empty();
+        if (P.ahead) {  // a whole read whose images are not all here (pull::read_of): phase 1, one encode unit a pass, then phase 2
+          const int e = vit_step(r, r.n - r.pos);  // the unit the rest of the prompt reaches, sized as a read in pieces sizes it
+          if (e == 2) break;                       // its pixels are not here: nothing ran, nothing is owed
+          if (e < 0) {
+            if (pf_end(r)) die("serve: BUG: req %llu ended in its images' units and went on", (unsigned long long)P.f.rq.h.req_id);
+            drop_long(&P);
+            break;
+          }
+          if (e == 1) {  // a unit ran beside decoders: their window, as after a piece (with interleaving off nothing is owed: a whole read)
+            if (dec && il_.on) owe(il::reader_window_ms(st, 1e3 * (now_s() - t0), false, edge_.value(step_ms()), step_ms()));
+            break;
+          }
+          // every image the read encodes is written: phase 2, the whole read through go()'s own pieces (it encodes nothing, waits for
+          // nothing). With interleaving on the gap rule is asked again for the rows left, as for any request; a read it no longer allows
+          // whole goes on in pieces
+          P.ahead = false;
+          if (il_.on && !whole_now(P.f, r.n - r.pos, P.resume)) break;
+          const bool went = whole_rest(r);
+          if (dec && il_.on) owe(il::window_ms(st, 1e3 * (now_s() - t0)));  // the decoders' window for this whole read, as an admission's
+          if (went) {  // it decodes from here, first in the next run
+            P.f.t_paused = now_s();
+            turns::reader_token(P.f.t_tok, P.f.gap_max, P.resume, P.f.t_first, P.f.t_paused);
+            P.f.wt = turns::Wait{false, P.f.t_tok};
+            enter_rot(std::move(P.f));
+            stalled_ = false;
+          }
+          drop_long(&P);
+          break;
+        }
         il::Settings sr = st;  // the pieces are bounded by this request's capacity, not the standing one
         sr.prefill_rows = r.cap;
-        const double sz = il::sizing_step_ms(P.brief, step_ms(), edge_.value(step_ms()));  // a brief reader: sized with the run's edge (the gap rule)
-        const int R = il::adjust_piece(il::piece_rows(sr, il_cost_, sz, dec), r.pos, r.n, r.ced, r.cap);
+        double sz = il::sizing_step_ms(P.brief, step_ms(), edge_.value(step_ms()));  // every reader: sized with the run's edge (the gap rule)
+#ifdef DSGB10_TEST_FAULTS
+        // DSGB10_PIECE_ONE_STEP=1, a test control: a long prompt's pieces sized with one step (the rule before the edge sizing), the
+        // build otherwise the same, so the two sizings are measured on one binary
+        static const bool one_step = [] {
+          const char* e = std::getenv("DSGB10_PIECE_ONE_STEP");
+          const bool on = e && std::atoi(e) != 0;
+          if (on) std::printf("serve: DSGB10_PIECE_ONE_STEP=1: a long prompt's pieces are sized with one step, not the run's edge (a test control)\n");
+          return on;
+        }();
+        if (one_step && !P.brief) sz = step_ms();
+#endif
+        // an image request's piece is sized so its image rows cost no more than a text piece (il::piece_rows_img)
+        const auto img_of = [&](int rows) { return img_rows_in(P.f, r.pos, rows); };
+        const int R = il::adjust_piece(il::piece_rows_img(sr, il_cost_, sz, dec, img_of), r.pos, r.n, r.ced, r.cap);
         const int next = il::piece_rows(sr, il_cost_, sz, dec);
+        const int img_in = img_rows_in(P.f, r.pos, R);
         const int before = r.pos;
         const bool ok = pf_piece(r, R, next);
+        if (ok && r.pending >= 0) break;  // its unit's pixels are not here: nothing ran, nothing is owed or measured
         const double ms = 1e3 * (now_s() - t0);
-        if (ok && r.pos > before) il_cost_.k = 0.8 * il_cost_.k + 0.2 * ms / (il_cost_.fixed_ms + il_cost_.per_row_ms * R);  // an encode unit moves no rows
+        if (ok && r.pos > before) il::observe_piece(il_cost_, R, img_in, ms);  // a text piece teaches k, one with image rows their cost (an encode unit moves no rows)
         if (ok && r.pos > before) note_unit(P.f.rq.h.req_id, 1, ms);  // every request read in pieces: the line's second half (a text prompt is the control)
         if (ok && P.brief) brief_reqs_.insert(P.f.rq.h.req_id);  // its line says so
         if (dec) owe(il::reader_window_ms(st, ms, P.brief, edge_.value(step_ms()), step_ms()));  // a brief reader's decoders: the run's edge, or the share when shorter (the gap rule)
@@ -2237,7 +2678,10 @@ class Server {
         burst_ms_ = splitpace::run_window(pf_waits_, pf_reading(), owed_ms_, st.burst_max_ms);
         if (burst_ms_ == 0) owed_ms_ = 0;  // nothing is being read: nobody owes the decoders
         burst_end_ = 0;
+        pull_run_ = s.pending && owed_ms_ <= 0 && pixels_wait();  // the decoders' turn while a read's pixels are pending: it ends when they come
+                                                                  // (pause_wanted); a wait for the store's room is asked again after the window
         run();
+        pull_run_ = false;
         burst_ms_ = 0;
         owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true);
         break;
@@ -2322,6 +2766,7 @@ class Server {
   // A decode run's window: set at its first step; over when a long prompt waits and the window has passed
   // whether the run is ended for another request (splitpace::pause_for_others); `can_begin` is asked last, at most every 50 ms
   bool pause_wanted(bool batch, bool ends) {
+    if (pull_run_ && !pixels_wait()) return true;  // a run given while a read waited for pixels: they came (or the read ends)
     splitpace::PauseIn o;
     o.batch = batch, o.pf = !pfq_.empty(), o.pf_busy = splitpace::pfq_busy(!pfq_.empty(), pf_reading(), pf_waits_), o.burst_over = burst_over();
     o.submit = io_.submit_waiting(), o.admissible = o.submit && !return_holds() ? admissible() : false, o.ends = ends, o.wait = !wait_.empty();
@@ -2365,6 +2810,13 @@ class Server {
     return true;
   }
   double cb_last_ = 0, cb_miss_until_ = 0;
+  bool pull_run_ = false;  // il_pass's run of the decoders while every reader waited for pixels, nothing owed
+  // Whether a reader in the queue waits for pixels now (pull_waits; not for the store's room)
+  bool pixels_wait() const {
+    for (const auto& L : pfq_)
+      if (!L->r.room && pull_waits(*L)) return true;
+    return false;
+  }
   splitpace::Grant cb_grant_;  // the waiter a run was last ended for (spent when it moves)
   bool burst_over() {
     const bool pf = !pfq_.empty();
@@ -2388,6 +2840,12 @@ class Server {
     double t0 = 0;
     bool whole = false;  // go(): the prompt is prefilled in one run (the encode of its images is not cut to the gap)
     bool fail = false;   // the request ended in an error inside a piece (Flight::err says which)
+    int pending = -1;    // a pulling read: the image whose pixels its next unit waits for (vit_step's 2: nothing ran); -1: none
+    bool enc_wait = false;  // ... or the image being encoded beside decode that its next piece reads (vit_beside)
+    bool slot_wait = false; // ... or an output slot of the encoder beside decode for its next image (vit_beside: none free)
+    bool room = false;   // ... or the store's room for that image's rows (img_grow), asked again from room_retry on
+    bool ahead = false;  // its images are encoded ahead, then it is read whole (Long::ahead): its begin reserves every row (pull::read_allowance)
+    double room_retry = 0;
     // The set of row-sized prefill buffers the prompt is read on (Cmd::rows_set) and the rows a piece may have at most: chosen at the
     // prompt's begin, one value for every piece (its look-ahead lookups, its CED state and its snapshots belong to one set).
     int rows_set = 0, cap = 0;
@@ -2401,6 +2859,154 @@ class Server {
       im[i] = {(int)f.rq.spans[i].start, (int)f.rq.spans[i].rows, (int)f.rq.px.grids[i].n_h * (int)f.rq.px.grids[i].n_w, i < f.enc.size() && f.enc[i] != 0};
     return im;
   }
+  // Image i's pixels: in the request's frame, or a pulling request's slot (nullptr while they are not there: pull.h)
+  const uint8_t* pixels_of(const Flight& f, int i) const {
+    if (f.rq.pulling) return f.rq.conn->pulls.data(f.rq.h.req_id, (uint32_t)i);
+    return reinterpret_cast<const uint8_t*>(f.rq.pix.data()) + f.rq.px.off[(size_t)i];
+  }
+  // A pulling request's image i asked for (kPull) unless it has its slot already. False: the ask cannot go: its connection is gone, or it no
+  // longer speaks the pull frames (its HELLO changed the version).
+  bool ask_image(Flight& f, int i) {
+    if (!f.rq.conn->pulls.ask(f.rq.h.req_id, (uint32_t)i, pixels::bytes_of(f.rq.px.grids[(size_t)i]))) return true;
+    return io_.pull_image(f.rq, (uint32_t)i);
+  }
+  // An ask that could not go ends the read (never ignored): cancelled when its connection is gone, else an error (its
+  // version changed). Returns -1, vit_step's "the request ended".
+  int ask_failed(Reader& r, int i) {
+    Flight& f = *r.f;
+    if (f.rq.conn->dead) {
+      r.cancelled = true;
+    } else {
+      f.err = "image " + std::to_string(i + 1) + " could not be asked for: the front-end connection no longer speaks the pull frames (its version changed)";
+      r.fail = true;
+    }
+    return -1;
+  }
+  // The pulling window (pull::window): the next images the read from r.pos needs, asked for ahead of the pieces that reach them. 0, or -1
+  // when an ask could not go (ask_failed).
+  int pull_window(Reader& r) {
+    Flight& f = *r.f;
+    const uint64_t req = f.rq.h.req_id;
+    const pull::Slots& sl = f.rq.conn->pulls;
+    const std::vector<int> ask = pull::window(vit_imgs(f), r.pos, pull::kWindowBytes, [&](int k) { return sl.has(req, (uint32_t)k); },
+                                              [&](int k) { return enc_mark_.active() && enc_mark_.req == req && enc_mark_.image == k; });
+    for (const int i : ask)
+      if (!ask_image(f, i)) return ask_failed(r, i);
+    return 0;
+  }
+  // A pulling read's unit whose first image i is not here (pull::ready_step; the engine never waits for it): 2 while it is
+  // pending (r.pending = i: no unit ran, nothing is owed or measured; the read stays at i and its ask stays out), else -1 with the request
+  // ended: a frame of it that was not its grid's length or a changed version (r.fail, Flight::err), a cancel, a dead connection or the
+  // stop (r.cancelled), or the image asked for --pull-timeout-s ago and still not here (r.fail).
+  int pull_pending(Reader& r, int i) {
+    Flight& f = *r.f;
+    const uint64_t req = f.rq.h.req_id;
+    pull::Slots& sl = f.rq.conn->pulls;
+    if (!sl.has(req, (uint32_t)i) && !ask_image(f, i)) return ask_failed(r, i);  // without the window's rule the unit asks for its own
+    const std::string err = sl.failed(req);
+    switch (pull::ready_step(sl.ready(req, (uint32_t)i), !err.empty(), Io::cancelled(f.rq), sl.asked_ms(req, (uint32_t)i), 1e3 * o_.pull_timeout_s)) {
+      case pull::Step::kEncode:  // it came since the unit was looked at: the next pass runs it
+      case pull::Step::kPending:
+        r.pending = i;
+        return 2;
+      case pull::Step::kFailed:
+        f.err = err;
+        r.fail = true;
+        return -1;
+      case pull::Step::kCancelled:
+        r.cancelled = true;
+        return -1;
+      case pull::Step::kTimedOut: {
+        char why[160];
+        std::snprintf(why, sizeof why, "image %d's pixels did not arrive within %.0f s (--pull-timeout-s)", i + 1, o_.pull_timeout_s);
+        std::printf("serve: req %llu: %s; the request ends in an error\n", (unsigned long long)req, why);
+        f.err = why;
+        r.fail = true;
+        return -1;
+      }
+    }
+    return -1;
+  }
+  // A pulling read's rows grow as its images are encoded, as a line grows by a chunk: before unit u, the rows through
+  // the span of its last image are taken, counted first as any growth is (room_for: free and unreserved numbers, then what eviction of
+  // conversations no running request uses gives; never a running request's own). A unit whose images do not all fit is cut to those that
+  // do. 0: the unit may run; 2: not even its first image fits: the read waits for room (r.pending, r.room; nothing ran, nothing is owed),
+  // asked again from r.room_retry on, never refused.
+  int img_grow(Reader& r, vitsched::Unit& u) {
+    Flight& f = *r.f;
+    const uint64_t sid = f.rq.h.session_id, base = bk(f.rq.h, f.fac);
+    const PromptRef pref{&r.prompt(), &f.rq.spans};
+    static const std::set<uint64_t> none;
+    for (int c = u.count; c >= 1; --c) {
+      size_t want = 0;  // the flight's rows through the span of image u.first + c - 1, numbered from img_first
+      for (int j = f.img_first; j <= u.first + c - 1; ++j) want += f.rq.spans[(size_t)j].rows;
+      if (want <= f.img_held) return 0;  // held already (the image between its blocks)
+      const int64_t add = (int64_t)model::imgrows::numbers_for(want) - (int64_t)model::imgrows::numbers_for(f.img_held);
+      const int64_t ask = pull::grow_ask(add, f.img_resv);  // beyond what its slot has reserved for its rows
+      if (ask > 0) {
+        img_ask_.note(sid, f.rq.h.req_id, ask);
+        if (!room_for(r.s, f.upto, none, sid, base, pref)) {
+          img_ask_.taken(sid);
+          continue;
+        }
+      }
+      // what stays reserved after the take: none once its last image is taken
+      size_t rest = 0;
+      for (size_t j = (size_t)f.img_first; j < f.rq.spans.size(); ++j) rest += f.rq.spans[j].rows;
+      const int64_t resv = want >= rest ? 0 : pull::resv_after_take(f.img_resv, add);
+      std::vector<StateOp> v;
+      for (const int h : pins(sid, base)) v.push_back({kStPin, h, 0, 0});
+      if (add > 0) v.push_back({kStReserve, (int32_t)add, r.s, f.upto});  // the slot's reservation as its begin made it, and these numbers
+      v.push_back({kStImgTake, f.img.key, (int32_t)want, r.s});            // (the take ends the slot's reservation for rows)
+      if (resv > 0) v.push_back({kStReserve, (int32_t)resv, r.s, f.upto});  // the allowance's rest, reserved again
+      state(v);
+      img_ask_.taken(sid);
+      f.img_resv = resv;
+      f.img_held = want;
+      u.count = c;
+      wait_end(f.rq, "its image rows have their room");
+      return 0;
+    }
+    r.pending = u.first, r.room = true, r.room_retry = now_s() + 0.05;
+    wait_say(f.rq, fe::kWaitPool, "the store has no room for image " + std::to_string(u.first + 1) + "'s rows yet: its read waits for it");
+    if (g_log_detail && room_said_ != f.rq.h.req_id)
+      std::printf("serve: req %llu: no room for image %d's rows now: its read waits for the store (%lld numbers free and unreserved)\n",
+                  (unsigned long long)f.rq.h.req_id, u.first + 1, (long long)m_.slot_spare());
+    room_said_ = f.rq.h.req_id;
+    return 2;
+  }
+  uint64_t room_said_ = 0;  // the request whose wait for room was said last
+  // A pulling read at `pos`: the numbers holding only rows of spans that end at or before it go back (kStImgTrim; img_rows.h trim). A
+  // span's rows are read only by the pieces that reach its positions, so once the read is past a span nothing reads its rows again.
+  void img_trim(Flight& f, int pos, int slot) {
+    size_t below = 0;  // the flight's rows (numbered from img_first) of the spans wholly behind pos
+    for (size_t j = (size_t)f.img_first; j < f.rq.spans.size() && (int64_t)f.rq.spans[j].start + f.rq.spans[j].rows <= pos; ++j) below += f.rq.spans[j].rows;
+    const size_t whole = std::min(below, f.img_held) / model::imgrows::kPerNumber;
+    if (whole <= f.img_freed) return;
+    // the numbers given back refill its allowance's reservation, while images are left to take
+    size_t rest = 0;
+    for (size_t j = (size_t)f.img_first; j < f.rq.spans.size(); ++j) rest += f.rq.spans[j].rows;
+    const int64_t resv = f.img_held >= rest ? 0 : pull::resv_after_trim(f.img_resv, (int64_t)(whole - f.img_freed), f.img_allow);
+    std::vector<StateOp> v{{kStImgTrim, f.img.key, (int32_t)below, 0}};
+    if (resv != f.img_resv) v.push_back({kStReserve, (int32_t)resv, slot, f.upto});
+    state(v);
+    f.img_resv = resv;
+    f.img_freed = whole;
+  }
+
+  // How a request whose scheduler wants it read whole (`whole`) or not is read (pull::read_of): whole, in pieces, or (a
+  // pulling request whose read from the restart that leaves `rows` rows to compute reaches an image not here) its images encoded ahead,
+  // then whole. Interleaving on or off: a whole read never waits for pixels.
+  pull::Read read_of(const Flight& f, int rows, bool whole, bool resume = false) const {
+    bool here = true;
+    if (f.rq.pulling && whole) {
+      const int q = (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows;
+      const uint64_t req = f.rq.h.req_id;
+      const pull::Slots& sl = f.rq.conn->pulls;
+      here = pull::all_here(vit_imgs(f), q, [&](int k) { return sl.ready(req, (uint32_t)k); });
+    }
+    return pull::read_of(f.rq.pulling, whole, here);
+  }
   // One range of blocks [b0, b1) of image i of the pixel request: the command, its time, the mark. 0: done; <0: the request ended in an
   // error (r.fail, Flight::err).
   int vit_encode(Reader& r, int i, int b0, int b1) {
@@ -2410,44 +3016,145 @@ class Server {
     const vit::Grid g = vit::make_grid(pg.n_h, pg.n_w);
     if (!enc_mark_.may_run(req, i, b0)) die("serve: BUG: request %llu image %d blocks [%d, %d) while image %d of request %llu is between its blocks (next %d)",
                                           (unsigned long long)req, i, b0, b1, enc_mark_.image, (unsigned long long)enc_mark_.req, enc_mark_.next);
+    // the flight's rows hold its spans from Flight::img_first on (a pulling read's from its restart, images()): the image's place among them
+    if (i < f.img_first) die("serve: BUG: request %llu image %d is before the first span its rows hold (%d)", (unsigned long long)req, i + 1, f.img_first + 1);
     size_t row0 = 0;
-    for (int k = 0; k < i; ++k) row0 += f.rq.spans[(size_t)k].rows;
+    for (int k = f.img_first; k < i; ++k) row0 += f.rq.spans[(size_t)k].rows;
     Cmd c{};
     c.op = kCmdVit;
-    c.vit_key = f.img.key, c.vit_span = i, c.vit_row0 = (int32_t)row0, c.vit_nh = pg.n_h, c.vit_nw = pg.n_w, c.vit_b0 = b0, c.vit_b1 = b1;
+    c.vit_key = f.img.key, c.vit_span = i - f.img_first, c.vit_row0 = (int32_t)row0, c.vit_nh = pg.n_h, c.vit_nw = pg.n_w, c.vit_b0 = b0, c.vit_b1 = b1;
+    // a pulling request's first block reads its slot (vit_step found it here); a later block needs no pixels (they went with the first).
+    // Checked before the command goes to the other ranks: a stop here leaves no rank inside an image command
+    const uint8_t* px = f.rq.pulling && b0 > 0 ? nullptr : pixels_of(f, i);
+    if (f.rq.pulling && b0 == 0 && !px) die("serve: BUG: request %llu image %d's first block with its pixels not here", (unsigned long long)req, i + 1);
     issue(c);
     const double t0 = now_s();
     wd_.started = t0;
-    const int st = run_vit(m_, c, reinterpret_cast<const uint8_t*>(f.rq.pix.data()) + f.rq.px.off[(size_t)i]);
+    const int st = run_vit(m_, c, px);
     wd_.started = 0;
+    if (f.rq.pulling && b0 == 0) f.rq.conn->pulls.consumed(req, (uint32_t)i);  // copied into the staging buffer: the slot's bytes go
     const double ms = 1e3 * (now_s() - t0);
+    encode_us_total_ += (uint64_t)(1e3 * ms), encode_images_total_ += b1 >= vitsched::kBlocks;  // STATS: the encoder's own time
+    enc_gap_us_ += (uint64_t)(1e3 * ms), encode_gap_max_us_ = std::max(encode_gap_max_us_, enc_gap_us_);  // since the last decode step
     enc_cost_.observe(ms, g.patches(), b1 - b0);
     if (st != model::Model::kVitOk) {
       enc_mark_.clear();
-      f.err = "the image encoder's four ranks disagree on the rows of image " + std::to_string(i + 1) + " of this request";
+      f.err = "the image encoder's four ranks disagree on image " + std::to_string(i + 1) + " of this request (its merger's output)";
       r.fail = true;
       return -1;
     }
     enc_mark_.ran(req, i, b1);
     if (b1 >= vitsched::kBlocks) {
       f.enc[(size_t)i] = 1;
+      if (f.rq.pulling) f.rq.conn->pulls.done(req, (uint32_t)i);
       if (g_log_detail)
         std::printf("serve: req %llu image %d of %zu encoded: %d patches, %d rows in %.1f ms (blocks [%d, %d) the last)\n", (unsigned long long)req, i + 1,
                   f.rq.spans.size(), g.patches(), g.rows(), ms, b0, b1);
     }
     return 0;
   }
-  // The encode unit due before the rows piece [r.pos, r.pos + R) of a pixel request, if one is: 0 none (the rows go on), 1 a unit ran, -1
-  // the request ended (cancelled between two commands, or an error). The budget of a unit is the gap less one decode step while sessions
-  // decode, unless the prompt is prefilled in one run (go(): read_whole counted the encode in its time).
+  // Images [first, first + count) of the pixel request, whole, two in flight in one command (kCmdVitUnit, Model::vision_unit): the
+  // unit's records go to the other ranks as the command's payload, rank 0 passes their pixels. 0: done; <0: the request ended in an
+  // error (r.fail, Flight::err: the vote named the image).
+  int vit_encode_unit(Reader& r, int first, int count) {
+    static_assert(model::Model::kVitUnitMax == vitsched::kUnitMax, "a unit's images: the scheduler's cap is the command's");
+    Flight& f = *r.f;
+    const uint64_t req = f.rq.h.req_id;
+    if (enc_mark_.active())
+      die("serve: BUG: request %llu: an image unit while image %d of request %llu is between its blocks (next %d)", (unsigned long long)req,
+          enc_mark_.image, (unsigned long long)enc_mark_.req, enc_mark_.next);
+    if (count < 2 || count > model::Model::kVitUnitMax || first < f.img_first || first + count > (int)f.rq.spans.size())
+      die("serve: BUG: request %llu: an image unit of images [%d, %d) (its rows hold spans from %d, %zu spans)", (unsigned long long)req, first + 1,
+          first + count + 1, f.img_first + 1, f.rq.spans.size());
+    std::vector<model::Model::VitUnitImage> u((size_t)count);
+    std::vector<const uint8_t*> px((size_t)count);
+    size_t row0 = 0;
+    for (int k = f.img_first; k < first; ++k) row0 += f.rq.spans[(size_t)k].rows;
+    double fit = 0;  // the images one after the other, by the cost
+    int patches = 0;
+    for (int k = 0; k < count; ++k) {
+      const int i = first + k;
+      const pixels::Grid& pg = f.rq.px.grids[(size_t)i];
+      u[(size_t)k] = {i - f.img_first, (int32_t)row0, (int32_t)pg.n_h, (int32_t)pg.n_w};
+      row0 += f.rq.spans[(size_t)i].rows;
+      px[(size_t)k] = pixels_of(f, i);
+      // checked before the command goes to the other ranks: a stop here leaves no rank inside an image command
+      if (!px[(size_t)k]) die("serve: BUG: request %llu image %d's unit with its pixels not here", (unsigned long long)req, i + 1);
+      fit += enc_cost_.image_ms(pg.n_h * pg.n_w), patches += pg.n_h * pg.n_w;
+    }
+    Cmd c{};
+    c.op = kCmdVitUnit;
+    c.vit_key = f.img.key, c.n = count;
+    issue(c);
+    bcast_payload(ring_, u.data(), u.size() * sizeof(u[0]), 0);
+    const double t0 = now_s();
+    wd_.started = t0;
+    int bad = -1;
+    const int st = run_vit_unit(m_, c, u.data(), px.data(), &bad);
+    wd_.started = 0;
+    if (f.rq.pulling)
+      for (int k = 0; k < count; ++k) f.rq.conn->pulls.consumed(req, (uint32_t)(first + k));  // copied into the staging buffers: the slots' bytes go
+    const double ms = 1e3 * (now_s() - t0);
+    encode_us_total_ += (uint64_t)(1e3 * ms), encode_images_total_ += (uint64_t)count;  // STATS: the encoder's own time
+    enc_gap_us_ += (uint64_t)(1e3 * ms), encode_gap_max_us_ = std::max(encode_gap_max_us_, enc_gap_us_);  // since the last decode step
+    enc_cost_.observe_unit(ms, fit);
+    if (st != model::Model::kVitOk) {
+      f.err = "the image encoder's four ranks disagree on image " + std::to_string(first + (bad >= 0 ? bad : 0) + 1) + " of this request (its merger's output)";
+      r.fail = true;
+      return -1;
+    }
+    for (int k = 0; k < count; ++k) {
+      f.enc[(size_t)(first + k)] = 1;
+      if (f.rq.pulling) f.rq.conn->pulls.done(req, (uint32_t)(first + k));
+    }
+    if (g_log_detail)
+      std::printf("serve: req %llu: images %d-%d of %zu encoded as one overlapped unit: %d patches in %.1f ms (%.0f %% of them one after the other, kov %.2f)\n",
+                  (unsigned long long)req, first + 1, first + count, f.rq.spans.size(), patches, ms, fit > 0 ? 100.0 * ms / fit : 0.0, enc_cost_.kov);
+    return 0;
+  }
+  // The encode unit due before the rows piece [r.pos, r.pos + R) of a pixel request, if one is: 0 none (the rows go on), 1 a unit ran, 2 a
+  // pulling read's unit waits for its first image's pixels (r.pending: nothing ran, nothing is owed or measured; pull_pending), -1 the
+  // request ended (cancelled between two commands, or an error). The budget of a unit is the gap less the run's edge while sessions decode,
+  // unless the prompt is prefilled in one run (go(): read_whole counted the encode in its time). A pulling request asks for the next images
+  // ahead (pull_window); its unit is sized only once its first image is here, and runs the images from it that are here
+  // (pull::pulled_unit). The engine never waits for pixels.
   int vit_step(Reader& r, int R) {
     Flight& f = *r.f;
+    r.pending = -1, r.room = false, r.enc_wait = false, r.slot_wait = false;
+    // an encode with the work areas not held ends the request, never a die on every rank (an admitted request holds them to its end,
+    // so this is the guard, not a path)
+    if (m_.vision_state() != 1) {
+      f.err = "the image encoder's work areas are not held: its images cannot be read";
+      r.fail = true;
+      return -1;
+    }
+    // the encoder beside decode: while sessions decode, a read in pieces queues its images whole on the
+    // encoder's own SMs and reads its rows once they are written; the decoders never stop for it. Otherwise the images queued beside
+    // decode end first and the encode runs in place, in units
+    const bool beside = m_.vision_beside_sms() > 0 && il_.on && !rot_.empty() && !r.whole && !enc_mark_.active();
+    if (beside_settle(f, !beside) < 0) {
+      r.fail = true;
+      return -1;
+    }
+    if (beside) return vit_beside(r, R);
     double budget = std::numeric_limits<double>::max();
     if (!r.whole && il_.on && !rot_.empty()) budget = std::max(1.0, (double)il_.gap_ms - edge_.value(step_ms()));
 #ifdef DSGB10_TEST_FAULTS
     if (const char* b = std::getenv("DSGB10_VIT_BUDGET_MS")) budget = std::atof(b);  // tests: the encode cut as finely as asked (0.001: a block at a time)
 #endif
-    const vitsched::Unit u = vitsched::next_unit(vit_imgs(f), r.pos, R, budget, enc_cost_, enc_mark_, f.rq.h.req_id);
+    vitsched::Unit u;
+    if (f.rq.pulling) {
+      if (pull_window(r) < 0) return -1;
+      const uint64_t req = f.rq.h.req_id;
+      const pull::Slots& sl = f.rq.conn->pulls;
+      const pull::Next nx = pull::pulled_unit(vit_imgs(f), r.pos, R, budget, enc_cost_, enc_mark_, req, [&](int k) { return sl.ready(req, (uint32_t)k); });
+      if (nx.pending) return pull_pending(r, nx.u.first);
+      u = nx.u;
+      if (f.img_grow && u.kind == vitsched::Unit::Encode)
+        if (const int e = img_grow(r, u)) return e;  // no room for its first image's rows: the read waits for room
+    } else {
+      u = vitsched::next_unit(vit_imgs(f), r.pos, R, budget, enc_cost_, enc_mark_, f.rq.h.req_id);
+    }
     if (u.kind == vitsched::Unit::Rows) return 0;
     if (u.kind == vitsched::Unit::Hold)
       die("serve: BUG: request %llu would encode while image %d of request %llu is between its blocks", (unsigned long long)f.rq.h.req_id,
@@ -2458,25 +3165,201 @@ class Server {
       (void)vit_encode(r, u.first, 0, 1);
       Cmd c{};
       c.op = kCmdVit;
-      c.vit_key = f.img.key, c.vit_span = u.first + 1, c.vit_nh = f.rq.px.grids[(size_t)u.first + 1].n_h, c.vit_nw = f.rq.px.grids[(size_t)u.first + 1].n_w;
+      c.vit_key = f.img.key, c.vit_span = u.first + 1 - f.img_first, c.vit_nh = f.rq.px.grids[(size_t)u.first + 1].n_h, c.vit_nw = f.rq.px.grids[(size_t)u.first + 1].n_w;
       c.vit_b0 = 0, c.vit_b1 = 1;
       issue(c);
-      (void)run_vit(m_, c, reinterpret_cast<const uint8_t*>(f.rq.pix.data()) + f.rq.px.off[(size_t)u.first + 1]);
+      (void)run_vit(m_, c, pixels_of(f, u.first + 1));
     }
+    if (f.rq.pulling)  // image_ab_test's control: a wait inside a unit on the main thread (what the engine must never do), which that test must see
+      if (const char* w = std::getenv("DSGB10_PULL_STALL_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(w)));
 #endif
     const double t_unit = now_s();
+    if (u.count >= 2) {  // whole images, two in flight, in one command (vit_encode_unit)
+      if (Io::cancelled(f.rq)) {  // a cancel is taken between commands, never inside one
+        r.cancelled = true;
+        return -1;
+      }
+      if (vit_encode_unit(r, u.first, u.count) < 0) return -1;
+      if (f.rq.pulling && pull_window(r) < 0) return -1;  // refilled once the unit's images are encoded
+      if (!r.whole) note_unit(f.rq.h.req_id, 0, 1e3 * (now_s() - t_unit));
+      return 1;
+    }
     for (int k = 0; k < u.count; ++k) {
       if (Io::cancelled(f.rq)) {  // a cancel is taken between commands, never inside one
         r.cancelled = true;
         return -1;
       }
       if (vit_encode(r, u.first + k, u.count == 1 ? u.b0 : 0, u.count == 1 ? u.b1 : vitsched::kBlocks) < 0) return -1;
+      if (f.rq.pulling && pull_window(r) < 0) return -1;  // refilled as each image is encoded
     }
     if (!r.whole) note_unit(f.rq.h.req_id, 0, 1e3 * (now_s() - t_unit));
     return 1;
   }
+  // The image rows among a request's prompt positions [pos, pos + rows) (its spans: what a piece there reads as image rows)
+  int img_rows_in(const Flight& f, int pos, int rows) const {
+    int n = 0;
+    for (const fe::ImageSpan& sp : f.rq.spans) {
+      const int a = std::max(pos, (int)sp.start), b = std::min(pos + rows, (int)(sp.start + sp.rows));
+      if (b > a) n += b - a;
+    }
+    return n;
+  }
+  // Flight f's images queued beside decode (Flight::enc 2) that the worker finished: written (enc 1; the slot is told) or failed (the
+  // request ends in an error). `wait`: the ones still running are waited for (the encode is about to run in place, or the read whole),
+  // after the done ones were copied out; the worker never waits for a copy (a job is queued only into a free slot: model/vit_slots.h), so
+  // the drain ends. -1: one failed.
+  int beside_settle(Flight& f, bool wait) {
+    if (beside_copy(f, false) < 0) return -1;
+    bool any = false;
+    for (const char e : f.enc) any = any || e == 2;
+    if (!wait || !any) return 0;
+    m_.vision_drain(f.img.key);
+    return beside_copy(f, false);
+  }
+  // Every reader's done jobs copied out of their slots at every interleaved pass: a slot is free again only
+  // once its job was copied, and a reader that waits (for its image, for a slot) runs no vit_step of its own. A failed job's slot is freed
+  // too; its request ends at its own reader's next step.
+  void beside_sweep() {
+    for (const std::unique_ptr<Long>& L : pfq_)
+      if (L->begun && !L->f.enc.empty() && beside_copy(L->f, true) < 0) die("serve: BUG: beside_copy failed in a sweep");
+  }
+  // beside_settle's copies: each done job's rows from its output slot into the store, every rank in order, ahead of any read of them,
+  // once a job, at its first image (a unit's images end together). `sweep`: a failed image's job is copied out (nothing written; its slot
+  // freed) but left for its reader, which ends the request; else -1 for it.
+  int beside_copy(Flight& f, bool sweep) {
+    const uint64_t req = f.rq.h.req_id;
+    for (size_t i = 0; i < f.enc.size(); ++i) {
+      if (f.enc[i] != 2) continue;
+      double ms = 0;
+      const int st = m_.vision_span_state(f.img.key, (int)i - f.img_first, &ms);
+      if (st == 0) continue;
+      if (i < f.enc_job.size() && f.enc_job[i] == (int)i) {
+        Cmd c{};
+        c.op = kCmdVitCopy;
+        c.vit_key = f.img.key, c.vit_span = (int32_t)i - f.img_first;
+        issue(c);
+        m_.vision_copy(c.vit_key, c.vit_span);
+        f.enc_job[i] = Flight::kJobCopied;
+      }
+      if (st < 0) {
+        if (sweep) continue;
+        f.err = "the image encoder's four ranks disagree on image " + std::to_string(i + 1) + " of this request (its merger's output)";
+        return -1;
+      }
+      f.enc[i] = 1;
+      encode_beside_us_total_ += (uint64_t)(1e3 * ms), ++encode_images_total_;  // STATS: beside decode, apart from the in-place time
+      // ... and what the same image costs in place, by the encoder's cost model (learned from the in-place encodes: vitsched::EncCost)
+      encode_equiv_us_total_ += (uint64_t)(1e3 * enc_cost_.image_ms((int)f.rq.px.grids[i].n_h * (int)f.rq.px.grids[i].n_w));
+      if (f.rq.pulling) f.rq.conn->pulls.done(req, (uint32_t)i);
+      if (g_log_detail)
+        std::printf("serve: req %llu image %zu of %zu encoded beside decode in %.1f ms\n", (unsigned long long)req, i + 1, f.rq.spans.size(), ms);
+    }
+    return 0;
+  }
+  // The read in pieces of a pixel request beside decoding sessions: every image from the read's place whose pixels are here is queued
+  // whole for the encoder beside decode (kCmdVit with vit_beside: every rank goes on at once), in order, its rows taken first when they
+  // grow image by image; then the piece [r.pos, r.pos + R) reads its rows only once every image it reaches is written. 0: the rows go
+  // on; 2: nothing ran (r.pending: its image's pixels are not here, its rows have no room, it is being encoded: r.enc_wait, or it waits
+  // for an output slot: r.slot_wait); -1:
+  // the request ended.
+  int vit_beside(Reader& r, int R) {
+    Flight& f = *r.f;
+    const uint64_t req = f.rq.h.req_id;
+    if (f.rq.pulling && pull_window(r) < 0) return -1;
+    // from the first image of its place not queued: the ones whose pixels are here, as one unit of up to pull::kBesideUnitMax (two in
+    // flight) or one image, in order, their rows taken first when they grow; then the next, until an image is not here
+    const int nimg = (int)f.enc.size();
+    int no_slot = -1;  // the image whose job found no free output slot (the queue stops at it)
+    for (int i = f.img_first; i < nimg;) {
+      const fe::ImageSpan& sp = f.rq.spans[(size_t)i];
+      if (f.enc[(size_t)i] != 0 || (int)(sp.start + sp.rows) <= r.pos) {  // written, queued, or behind the read
+        ++i;
+        continue;
+      }
+      vitsched::Unit u;
+      u.kind = vitsched::Unit::Encode, u.first = i;
+      u.count = pull::beside_unit(i, nimg, [&](int k) { return f.enc[(size_t)k] == 0 && pixels_of(f, k) != nullptr; });
+      if (u.count < 1) break;  // its pixels are not here: the ones after it wait (the queue keeps their order)
+      // a job only into a free output slot (model/vit_slots.h): none free, the read waits for the last
+      // image it has queued (their copies free the slots) or, with none of its own queued, for a slot (slot_wait); the done jobs are
+      // copied out at every pass (beside_sweep), so one comes
+      if (m_.vision_out_free() == 0) {
+        no_slot = i;
+        break;
+      }
+      if (f.img_grow && img_grow(r, u)) break;  // no room for its first image's rows now: the read waits for it below (u.count: what fits)
+      if (Io::cancelled(f.rq)) {
+        r.cancelled = true;
+        return -1;
+      }
+#ifdef DSGB10_TEST_FAULTS
+      if (f.rq.pulling)  // the A/B's control beside decode too: a wait on the main thread as images are queued, which the tests must see
+        if (const char* w = std::getenv("DSGB10_PULL_STALL_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(w)));
+#endif
+      size_t row0 = 0;
+      for (int k = f.img_first; k < i; ++k) row0 += f.rq.spans[(size_t)k].rows;
+      if (u.count >= 2) {  // a unit (kCmdVitUnit beside decode): the records as the payload, as vit_encode_unit sends them
+        std::vector<model::Model::VitUnitImage> im((size_t)u.count);
+        std::vector<const uint8_t*> px((size_t)u.count);
+        for (int k = 0; k < u.count; ++k) {
+          const pixels::Grid& pg = f.rq.px.grids[(size_t)(i + k)];
+          im[(size_t)k] = {i + k - f.img_first, (int32_t)row0, (int32_t)pg.n_h, (int32_t)pg.n_w};
+          row0 += f.rq.spans[(size_t)(i + k)].rows;
+          px[(size_t)k] = pixels_of(f, i + k);
+        }
+        Cmd c{};
+        c.op = kCmdVitUnit;
+        c.vit_key = f.img.key, c.n = u.count, c.vit_beside = 1;
+        issue(c);
+        bcast_payload(ring_, im.data(), im.size() * sizeof(im[0]), 0);
+        int bad = -1;
+        (void)run_vit_unit(m_, c, im.data(), px.data(), &bad);  // queued: their pixels are copied
+      } else {
+        const pixels::Grid& pg = f.rq.px.grids[(size_t)i];
+        Cmd c{};
+        c.op = kCmdVit;
+        c.vit_key = f.img.key, c.vit_span = i - f.img_first, c.vit_row0 = (int32_t)row0, c.vit_nh = pg.n_h, c.vit_nw = pg.n_w;
+        c.vit_b0 = 0, c.vit_b1 = vitsched::kBlocks, c.vit_beside = 1;
+        issue(c);
+        (void)run_vit(m_, c, pixels_of(f, i));  // queued: its pixels are copied
+      }
+      if (f.enc_job.size() != f.enc.size()) f.enc_job.assign(f.enc.size(), -1);
+      for (int k = 0; k < u.count; ++k) {
+        if (f.rq.pulling) f.rq.conn->pulls.consumed(req, (uint32_t)(i + k));
+        f.enc[(size_t)(i + k)] = 2;
+        f.enc_job[(size_t)(i + k)] = i;
+      }
+      i += u.count;
+      if (f.rq.pulling && pull_window(r) < 0) return -1;  // the next ones asked for as these are queued
+    }
+    if (beside_settle(f, false) < 0) {
+      r.fail = true;
+      return -1;
+    }
+    // what the piece waits for (pull::beside_wait): an image not queued first, else the last queued one it reaches, so the decoders'
+    // run given meanwhile (pull_run_) ends once the piece can be read, not at every image. An image that found no output slot waits
+    // for the last image this read has queued, whose pass frees the slots, not for itself
+    std::vector<int> st0(f.enc.size()), ln0(f.enc.size());
+    for (size_t i = 0; i < f.enc.size(); ++i) st0[i] = (int)f.rq.spans[i].start, ln0[i] = (int)f.rq.spans[i].rows;
+    const pull::BesideWait w = pull::beside_wait(f.enc, st0, ln0, f.img_first, r.pos, R, no_slot);
+    if (w.image < 0) return 0;
+    r.pending = w.image;
+    if (w.queued) {
+      r.enc_wait = true;
+      return 2;
+    }
+    if (w.image == no_slot) {  // no output slot for its next job and none of its own queued: it waits for one (pull_waits)
+      r.slot_wait = true;
+      return 2;
+    }
+    if (r.room) return 2;                                      // img_grow found no room for its rows
+    if (f.rq.pulling) return pull_pending(r, w.image);        // its pixels are not here yet
+    die("serve: BUG: request %llu image %d is neither queued nor waiting for its pixels or its rows", (unsigned long long)req, w.image + 1);
+  }
+  uint64_t encode_beside_us_total_ = 0;  // STATS encode_beside_us_total: the worker's time for the images encoded beside decode
+  uint64_t encode_equiv_us_total_ = 0;   // STATS encode_equiv_us_total: those images' in-place time by the cost model
   // A pixel request that may not start or resume now (vitsched::may_start): an image of another request is between its blocks.
-  bool vit_gated(const Request& rq) const { return !rq.pix.empty() && !vitsched::may_start(enc_mark_, true, rq.h.req_id); }
+  bool vit_gated(const Request& rq) const { return rq.pixel && !vitsched::may_start(enc_mark_, true, rq.h.req_id); }
   // The waiting queue's front is the next to start: a gated pixel request does not hold the ones behind it (a text request is never held by it).
   void vit_rotate_wait() {
     for (size_t i = 0; i < wait_.size() && vit_gated(wait_.front()); ++i) {
@@ -2484,7 +3367,14 @@ class Server {
       wait_.pop_front();
     }
   }
-  vitsched::EncCost enc_cost_;
+  // the encoder's two work areas run every unit of two or more whole images two in flight (vit_encode_unit): kov from the start
+  vitsched::EncCost enc_cost_ = [] {
+    vitsched::EncCost c;
+    c.kov = vitsched::kOverlapStart;
+    return c;
+  }();
+  uint64_t encode_us_total_ = 0, encode_images_total_ = 0;  // STATS encode_us_total, encode_images_total (vit_encode)
+  uint64_t enc_gap_us_ = 0, encode_gap_max_us_ = 0;          // the encoder's own time since the last decode step (step_hook), and STATS's most
   vitsched::Mark enc_mark_;  // the one image between its blocks, across requests
 #ifdef DSGB10_TEST_FAULTS
   bool vit_midtest_done_ = false;
@@ -2503,11 +3393,25 @@ class Server {
   // go() gives the same answers: Began after the prompt is prefilled and its first token sent, Ended when that token (or a cancel) ended it.
   Begin go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}) {
     Reader r;
-    r.whole = true;
+    r.whole = true;  // pf_begin takes a pulling read's rows at once for a whole read (it cannot wait for room halfway)
     if (const Begin b = pf_begin(f, resume, keep, r); b != Begin::Began) return b;
-    while (r.pos < r.n)
+    return whole_rest(r) ? Begin::Began : Begin::Ended;
+  }
+  // The rest of a begun read in one run, go()'s pieces and its end: from pf_begin (go()) or after a pulling read's images were encoded
+  // ahead (il_pass), the same pieces either way. False when its first token (or a cancel, or an error) ended the request.
+  bool whole_rest(Reader& r) {
+    r.whole = true;
+    while (r.pos < r.n) {
       if (!pf_piece(r, std::min(r.cap, r.n - r.pos), r.cap)) break;
-    return pf_end(r) ? Begin::Began : Begin::Ended;
+      if (r.pending >= 0) {  // a pulling request is read whole only with every image it encodes here (read_of): never reached
+        std::printf("serve: BUG: req %llu read whole met image %d with its pixels not here; the request ends\n", (unsigned long long)r.f->rq.h.req_id,
+                    r.pending + 1);
+        r.f->err = "the engine read the request whole before its images were here";
+        r.fail = true;
+        break;
+      }
+    }
+    return pf_end(r);
   }
 
   // The prompt's setup: the slot, where the state comes from, the restart point q, the state operations and the
@@ -2546,6 +3450,11 @@ class Server {
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find_at(h.base_session_id, fac, &src_id);
     if (src && src->factor != fac) die("serve: req %llu: a state of factor %d would continue a run of factor %d", (unsigned long long)h.req_id, src->factor, fac);
+    // A pulling request whose read reaches no image from the restart its history offers (lcp at or past every span's end) is counted for
+    // no image rows from the first count of its room on (mem_ok below, room_for): its ask goes now. Should the restart chosen below be
+    // lower and reach an image, the ask is made anew there and its room counted (img_go).
+    if (f.rq.pulling && f.img.key == 0 && !pull::reaches_images(f.rq.spans, src ? std::min(lcp_img(*src, prompt, f.rq.spans), n - 1) : 0))
+      img_ask_.taken(h.session_id);
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
@@ -2577,6 +3486,37 @@ class Server {
     Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     if (src && join_incomplete_ && pl.how != kLive && pl.how != kCold && m_.state_info(src->h).slots > 0) pl = Plan{};  // a bookmark that may still be a quarter slot is not read
     const int q = pl.q;
+    // A pulling request takes its image rows only for a read that reaches an image (pull::reaches_images), and only the rows of the spans
+    // that read reaches, from its restart q on (pull::take_rows: a follow-up turn whose restart is past all but its newest
+    // image takes that image's). A whole read asks for them here, as admission asks for a request's room: note_image_ask, then room_for,
+    // then kStReserve and the take below; a read that reaches none takes none, and its ask goes.
+    const bool img_go = !f.rq.spans.empty() && (!f.rq.pulling || f.img.key != 0 || pull::reaches_images(f.rq.spans, q));
+    // A read in pieces (or one whose images are encoded ahead) takes none at its begin: its rows grow image by image as they are encoded
+    // (img_grow) and go back behind it (pf_piece). A whole read (go()) takes them here, as it cannot wait for room halfway.
+    f.img_allow = 0;
+    if (f.rq.pulling && f.img.key == 0) {
+      f.img_first = (int)pull::reached_from(f.rq.spans, q);
+      f.img_grow = !r.whole;
+      if (img_go && f.img_grow) {
+        // its rows' allowance is reserved with its line, counted first as admission counts a request's room: a read
+        // that waits for room later has rows to read or finds them in its own reservation, never held by decoders that wait to grow. A
+        // read whose images are encoded ahead reserves every row: it reads none before all are written (it waits unbegun until they fit)
+        size_t span_max = 0;
+        for (size_t j = (size_t)f.img_first; j < f.rq.spans.size(); ++j) span_max = std::max<size_t>(span_max, f.rq.spans[j].rows);
+        // the cap of the larger set either way: the set is chosen at the begin's end, after a fork's copy may have sent the lent set back
+        // (the choice stays at the begin's end, a text read's too)
+        const int cap = std::max(m_.prefill_rows_cap(0), m_.prefill_rows_cap(1));
+        f.img_allow = pull::read_allowance(pull::take_rows(f.rq.spans, q), (size_t)cap, span_max, r.ahead);
+        img_ask_.note(sid, h.req_id, f.img_allow);
+        if (!room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room for its image rows' allowance", s, need, keep, sid, base, pref);
+      } else if (!img_go || f.img_grow) {
+        img_ask_.taken(sid);
+      } else if (const int64_t want = (int64_t)model::imgrows::numbers_for(pull::take_rows(f.rq.spans, q)); img_extra(sid) != want) {
+        const bool more = img_extra(sid) < want;
+        note_image_ask(f.rq, q);
+        if (more && !room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room for its image rows", s, need, keep, sid, base, pref);
+      }
+    }
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
     if (!resume) {
       f.q = q, f.pl = pl;
@@ -2630,12 +3570,15 @@ class Server {
     // the request's prompt and a horizon of response are committed (growth), and the numbers its image rows will take
     v.push_back({kStReserve, (int32_t)img_extra(sid), s, need});
     f.upto = need;
+    f.img_resv = f.img_allow;
+    if (f.img_allow > 0) img_ask_.taken(sid);  // reserved now: its later room counts ask only beyond it (img_grow)
     v.insert(v.end(), pv.begin(), pv.end());
     if (!S) {
       Session ns;
       ns.h = next_h_++;
       ns.factor = fac;
       ns.ep.value = new_epoch();
+      ++sess_gen_;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
       if (resume && g_log_detail)
         std::printf("serve: req %llu factor %d (window %d): a new session for its %d positions, read again (%s)\n",
@@ -2734,7 +3677,7 @@ class Server {
         std::printf("serve: req %llu pmirror: slot %d, prompt %d, restart %d: tokens sent from %d (%d ids) in %.3f ms%s\n",
                     (unsigned long long)h.req_id, s, n, q, tf.from, n - tf.from, 1e3 * ((tf.audit ? t_aud : now_s()) - t_tok),
                     c.mir_base && !tf.agreed ? "; a rank's record of the slot differed" : c.mir_audit ? "; the audit" : "");
-      if (!f.rq.spans.empty()) images(f, s, sid, base);
+      if (img_go) images(f, s, sid, base);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
@@ -2787,85 +3730,88 @@ class Server {
   // One line on rank 0 whenever the loan's reason changes (the start, then every transition), so that a loan that is not held, or not
   // given back, says why: the free groups against the ones the policy needs, the readers it waits for.
   rowsloan::Why loan_why_ = rowsloan::Why::Off;
+  rowsloan::Cool loan_cool_;     // the cool-off after a consumer took the set back
+  rowsloan::AskPeak ask_peak_;   // the largest ask of give_back in the last ten minutes (what a take must leave)
+  int64_t loan_high_ = 0;        // the store's high mark, numbers (max(256 MiB, 1/16 of the store)), in every mode
+  bool loan_was_held_ = false;
   bool loan_why_said_ = false, loan_busy_said_ = false;
   int loan_readers() const {
     int n = 0;
     for (const auto& q : pfq_) n += q->begun && q->r.rows_set == 1;
     return n;
   }
-  void loan_say(const rowsloan::State& s) {
+  void loan_say(const rowsloan::State& s, double t) {
     const rowsloan::Why w = rowsloan::why(s);
     if (loan_why_said_ && w == loan_why_) return;
     loan_why_said_ = true, loan_why_ = w;
     using W = rowsloan::Why;
+    const long long ready = (long long)s.ready, set = (long long)s.set, keep = (long long)s.keep;
     switch (w) {
       case W::Off: return;
       case W::Changing: return;  // the change's own lines follow
-      case W::HeldPlenty: std::printf("serve: prefill rows: held (%d groups), the pool has %d groups free (goes back under %d)\n", s.held, s.free_groups, s.marks.low_free); break;
-      case W::HeldReading: std::printf("serve: prefill rows: the pool has %d groups free (under %d): waiting for %d prompt(s) reading on the second set before it goes back\n", s.free_groups, s.marks.low_free, loan_readers()); break;
-      case W::HeldShort: std::printf("serve: prefill rows: the pool has %d groups free (under %d) and nothing reads on the second set: it goes back\n", s.free_groups, s.marks.low_free); break;
+      case W::Held: std::printf("serve: prefill rows: held (%d groups); it goes back last, when a consumer of the pool is still short after the cache, the idle lines, the windows nobody needs and the Engram cache\n", s.held); break;
+      case W::HeldGoing: std::printf("serve: prefill rows: asked back by a consumer: waiting for %d prompt(s) reading on the second set\n", loan_readers()); break;
       case W::WaitBackoff: std::printf("serve: prefill rows: not held; the last ask failed and is not repeated yet\n"); break;
-      case W::WaitTopBusy: std::printf("serve: prefill rows: not held; a number in the pool's top %d groups is in use (a take would evict): not asked\n", s.loan); break;
-      case W::WaitFewFree: std::printf("serve: prefill rows: not held; the pool has %d groups free, %d needed (the set's %d plus %d): not asked\n", s.free_groups, s.loan + s.marks.high_extra, s.loan, s.marks.high_extra); break;
-      case W::CanAsk: std::printf("serve: prefill rows: not held; %d groups free and the top %d groups unused: asked for\n", s.free_groups, s.loan); break;
+      case W::WaitCool: std::printf("serve: prefill rows: not held; a consumer took it back: not asked for another %.0f s (a cool-off of %.0f s)\n", loan_cool_.until - t, loan_cool_.len); break;
+      case W::WaitRoom: std::printf("serve: prefill rows: not held; ready %lld numbers, %lld needed (the set's %lld plus %lld to leave): not asked\n", ready, set + keep, set, keep); break;
+      case W::WaitCut: std::printf("serve: prefill rows: not held; ready %lld numbers of %lld needed, but the take's cut cannot be cleared (a quarter number in the pool's top %d groups): not asked\n", ready, set + keep, loan_groups_); break;
+      case W::WaitRun: std::printf("serve: prefill rows: not held; ready %lld numbers of %lld needed (the set's %lld plus %lld to leave): asked for when no request is in flight\n", ready, set + keep, set, keep); break;
+      case W::CanAsk: std::printf("serve: prefill rows: not held; ready %lld numbers, the set's %lld plus %lld to leave: asked for\n", ready, set, keep); break;
     }
     std::fflush(stdout);
   }
+  // What a take of the set may count on: the spare numbers (free less every line's reservation) and what the stored conversations no line
+  // holds give, copied to the SSD or not (Lender::take's own room: it detaches no line, and the store copies on the spot what has no copy)
+  int64_t loan_ready() const { return m_.slot_spare() + (int64_t)m_.state_giveable_all_joint(pins(0, 0, nullptr, true), {}); }
 
-  // Once a second at most: what the policy says now, and the goal it sets. The pool's questions are read only.
+  // Once a second at most: what the policy says now, and the goal it sets (rows_loan.h). The set is kept; only a consumer sends it back
+  // (loan_give_way). The pool's questions are read only.
   void loan_policy(double t) {
     if (!loan_enabled() || t < loan_check_) return;
     loan_check_ = t + 1.0;
     m_.tenant_mark_idle(model::lend::kTenantPrefill, !loan_in_use());
+    const bool held = loan_held();
+    if (held && !loan_was_held_) loan_cool_.taken(t);
+    if (!held) loan_forced_ = false;
+    loan_was_held_ = held;
     if (m_.tenant_active()) return;
     rowsloan::State s;
-    s.enabled = true, s.loan = loan_groups_;
-    s.marks.low_free = o_.loan_low_groups, s.marks.high_extra = o_.loan_high_extra;
+    s.enabled = true, s.set = (int64_t)loan_groups_ * model::lend::kGroupNums;
     s.held = m_.tenant_group_count(model::lend::kTenantPrefill);
     s.in_use = loan_in_use();
-    s.going_back = s.held > 0 && loan_goal_ == 0;  // asked back: the state is sticky (rows_loan.h)
-    s.free_groups = (int)(m_.pool_free_numbers() / model::lend::kGroupNums);
-    s.top_free = s.held == 0 && m_.pool_top_free(loan_groups_);
+    s.going_back = held && loan_goal_ == 0;
+    s.run_in_flight = !flying_.empty() || !rot_.empty() || !pfq_.empty();
+    s.ready = held ? 0 : loan_ready();
+    s.keep = rowsloan::keep_of(loan_high_, ask_peak_.peak(t));
+    s.cut_free = !held && m_.pool_top_free(loan_groups_);
 #ifdef DSGB10_TEST_FAULTS
-    if (test_loan_gate_ == 1) s.top_free = false;  // the loan is not asked for
-    else if (test_loan_gate_ == 2) s.top_free = s.held == 0 && m_.pool_top_clear(loan_groups_);  // the old gate: a taken number in the top refuses
+    if (test_loan_gate_ == 1) s.cut_free = false;  // the loan is not asked for
+    else if (test_loan_gate_ == 2) s.cut_free = !held && m_.pool_top_clear(loan_groups_);  // the old gate: a taken number in the top refuses
 #endif
     s.backoff = loan_backoff_.blocked((uint64_t)loan_mib_, t, loan_gen_);
-    loan_say(s);
-    switch (rowsloan::decide(s)) {
-      case rowsloan::Act::Ask:
-        std::printf("serve: the pool has %d groups free and none of its top %d in use: the prefill's second set of row buffers is asked for\n",
-                    s.free_groups, loan_groups_);
-        loan_goal_ = 1, loan_next_ = 0;
-        break;
-      case rowsloan::Act::GiveBack:
-        if (loan_goal_ != 0) {
-          std::printf("serve: the pool has %d groups free (under %d): the prefill's second set of row buffers is going back%s\n", s.free_groups,
-                      s.marks.low_free, s.in_use ? " (when the prompt reading on it has ended)" : "");
-          loan_goal_ = 0, loan_next_ = 0, loan_backoff_ = model::lend::Backoff();
-        }
-        break;
-      case rowsloan::Act::Withdraw:
-        if (!loan_forced_) {
-          std::printf("serve: the pool has %d groups free again (the set's %d plus %d): the prefill's second set stays\n", s.free_groups, s.loan,
-                      s.marks.high_extra);
-          loan_goal_ = 1;
-        }
-        break;
-      case rowsloan::Act::Keep:  // an ask whose conditions went is withdrawn; a held loan keeps its goal
-        if (s.held == 0) loan_goal_ = 0, loan_forced_ = false;
-        else if (loan_goal_ < 0) loan_goal_ = 1;
-        break;
+    s.cooling = loan_cool_.cooling(t);
+    loan_say(s, t);
+    if (rowsloan::decide(s) == rowsloan::Act::Ask) {
+      loan_goal_ = 1, loan_next_ = 0;
+    } else if (!held) {
+      loan_goal_ = 0;  // an ask whose conditions went is withdrawn
+    } else if (loan_goal_ < 0) {
+      loan_goal_ = 1;
     }
   }
-  // Tier 0 of give_back: a consumer is short and the second set is held and unused: it goes back before any line is detached or any
-  // conversation evicted. True when its return is under way (the consumer waits for the groups and asks again).
-  bool loan_give_way(double t) {
+  // A consumer (`who`) is short after the cache, the idle lines, the windows nobody needs and the Engram cache gave what they had
+  // (rowsloan::give_order): the second set, held and unused, goes back, and is
+  // not asked for again before the cool-off. True when its return is under way (the consumer waits for the groups and asks again).
+  bool loan_give_way(double t, const char* who) {
     if (!loan_enabled() || !loan_held() || loan_in_use()) return false;
     if (m_.tenant_active()) return m_.tenant_change_id() == model::lend::kTenantPrefill;
     if (loan_backoff_.blocked(0, t, loan_gen_)) return false;
-    std::printf("serve: a request needs the pool's memory: the prefill's second set of row buffers goes back first\n");
-    loan_goal_ = 0, loan_next_ = 0, loan_forced_ = true;
+    if (loan_goal_ != 0) {
+      loan_cool_.forced(t);
+      std::printf("serve: %s needs the pool's memory (spare %lld numbers) and the cache, the idle lines, the unused windows and the Engram cache gave what they had: the prefill's second set of row buffers "
+                  "goes back; not asked for again for %.0f s\n", who, (long long)m_.slot_spare(), loan_cool_.len);
+      loan_goal_ = 0, loan_next_ = 0, loan_forced_ = true, loan_why_said_ = false;
+    }
     return true;
   }
 
@@ -2886,8 +3832,11 @@ class Server {
       r.cancelled = true;
       return false;
     }
-    if (!f.rq.pix.empty())  // vision: an image the piece reaches is encoded first, as a unit of its own
+    if (f.rq.pixel)  // vision: an image the piece reaches is encoded first, as a unit of its own (2: its pixels are pending, r.pending)
       if (const int e = vit_step(r, R)) return e > 0;
+    // vision: a request read whole since this read's last piece set its own view of the images (images()) and cleared it: this flight's
+    // spans go to every rank again before its rows are read
+    if (f.img.key != 0 && view_key_ != f.img.key) images(f, s, 0, 0);
     const bool last = pos + R == n;
     if (R > r.cap) die("serve: a piece of %d rows on a set of %d (req %llu)", R, r.cap, (unsigned long long)h.req_id);
     Cmd c{};
@@ -2951,6 +3900,7 @@ class Server {
     wd_.started = 0;
     S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
     pos += R;
+    if (f.img_grow && f.img.key != 0) img_trim(f, pos, s);  // a pulling read's rows wholly behind it go back
     if (!resume) {  // the dashboard: this request's prompt tokens computed, of those it computes (after the reuse)
       const fe::Progress pr{h.req_id, (uint32_t)(pos - q), (uint32_t)(n - q)};
       io_.send(f.rq.conn, Frame(fe::kProgress).add(&pr).take());
@@ -3015,7 +3965,8 @@ class Server {
       c.slot = s;
       c.n = 0;
       issue(c);
-      m_.set_images(0, nullptr, nullptr, 0);  // the view only: the rows stay in the store until the request ends
+      m_.set_images(0, nullptr, nullptr, 0);  // the view only: the rows stay in the store until the request ends (a pulling one's: below)
+      view_key_ = 0;
     }
     const double t_first = now_s();
     if (resume) f.resume_s += t_first - t0;
@@ -3041,6 +3992,9 @@ class Server {
     tu.ops_gpu_ms = m_.mark_ms(0, 1);
     if (tu.pending) tu.add_split(m_);  // the last chunk's
     tu.tail_ms = 1e3 * (now_s() - t_first);
+    // a pulling request's image rows go at its read's end, not at the request's end: its decode never reads them, and a large request would
+    // hold them through minutes of it. A read again (a resume whose state was lost) reserves, takes and pulls anew what it reaches (pf_begin).
+    if (f.rq.pulling) release_read_images(f);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
     // not what was generated after it (an agent dropping the reasoning, say) restarts there
     const resend::Point rp = resume ? resend::Point{} : resend_point(f, r, *S, n);
@@ -3068,26 +4022,35 @@ class Server {
     const double t0 = now_s();
     Request& rq = f.rq;
     const imghold::Go g = imghold::on_go(f.img);
+    // the spans the rows hold: every span, or a pulling read's from Flight::img_first on (the ones its restart reaches): the
+    // ranks number them from 0 (the encoder's span, the prefill's view)
+    const size_t k0 = (size_t)f.img_first, ns = rq.spans.size() - k0;
+    size_t rows = 0;
+    for (size_t i = k0; i < rq.spans.size(); ++i) rows += rq.spans[i].rows;
     Cmd c{};
     c.op = kCmdImages;
     c.slot = s;
-    c.n = (int)rq.spans.size();
+    c.n = (int)ns;
+    // a pulling read in pieces takes none now: its key is registered and its rows grow image by image (img_grow)
+    const bool take = g.take && !f.img_grow;
     if (g.take) {
       f.img.key = next_img_++;
-      for (const int h : pins(sid, base)) c.ops[c.n_ops++] = {kStPin, h, 0, 0};
-      c.ops[c.n_ops++] = {kStImgTake, f.img.key, (int32_t)f.img.rows, s};
+      if (take) {
+        for (const int h : pins(sid, base)) c.ops[c.n_ops++] = {kStPin, h, 0, 0};
+        c.ops[c.n_ops++] = {kStImgTake, f.img.key, (int32_t)rows, s};
+      }
+      f.img_held = take ? rows : 0, f.img_freed = 0;
       img_ask_.taken(sid);
     }
-    const bool px = !rq.pix.empty();  // pixels: the rows are written by the encoder, one image at a time (vit_step), not sent
+    const bool px = rq.pixel;  // pixels: the rows are written by the encoder, one image at a time (vit_step), not sent
     c.rows = g.fill && !px ? 1 : 0;
     c.pos0 = f.img.key;
     c.vit_reg = g.take && px ? 1 : 0;
     issue(c);
     if (g.take && px) m_.vision_register(f.img.key, c.n), f.enc.assign(rq.spans.size(), 0);
-    if (g.take) digest("image take");
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    if (take) digest("image take");
+    std::vector<int32_t> lh(2 * ns);
+    for (size_t i = 0; i < ns; ++i) lh[i] = (int32_t)rq.spans[k0 + i].start, lh[ns + i] = (int32_t)(rq.spans[k0 + i].start + rq.spans[k0 + i].rows);
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
     if (g.fill && !px) {
       const size_t total = rq.img.size() / fe::kImageDim;
@@ -3100,11 +4063,16 @@ class Server {
       std::vector<uint16_t>().swap(rq.img);  // rank 0 keeps no copy: the store has the rows
     }
     m_.set_images(c.n, lh.data(), lh.data() + c.n, f.img.key);
+    view_key_ = f.img.key;
     if (g_log_detail)
-      std::printf("serve: req %llu images: %d spans, %zu rows, %s in %.1f ms (%zu image numbers held)\n",
-                (unsigned long long)rq.h.req_id, c.n, f.img.rows, g.fill ? (px ? "taken, to be encoded here" : "taken and sent to every rank") : "held", 1e3 * (now_s() - t0),
-                m_.image_numbers());
+      std::printf("serve: req %llu images: %d spans%s, %zu rows, %s in %.1f ms (%zu image numbers held)\n", (unsigned long long)rq.h.req_id, c.n,
+                  k0 ? (" (from image " + std::to_string(k0 + 1) + ": its restart is past the others)").c_str() : "", rows,
+                  g.fill ? (px ? (take ? "taken, to be encoded here" : "to be taken image by image as they are encoded") : "taken and sent to every rank") : "held", 1e3 * (now_s() - t0), m_.image_numbers());
   }
+  // The flight whose spans the prefill's view holds (images(); 0: none, pf_end). A request read whole between the pieces of another
+  // image request (an arrival admitted while that read's pixels are pending, or a long prompt's) sets its own view and clears it at its
+  // end: the reader's next piece sets its view again (pf_piece), so a piece never meets another flight's spans or none.
+  int view_key_ = 0;
   int next_img_ = 1;  // the keys the ranks hold flights' image rows under
 
   bool ended(Flight& f, uint32_t why) {
@@ -3227,10 +4195,14 @@ class Server {
   }
   // The numbers a request's image rows will take at its first go, counted in its want like a restore: admission and room_for
   // find them before the request is let in, and kStReserve reserves them until kStImgTake takes them.
-  void note_image_ask(const Request& rq) {
+  // The numbers a request's image rows will take, noted for admission and room_for (imghold::Asks): every span's rows, or a pulling read's
+  // from its restart q on (pull::take_rows)
+  void note_image_ask(const Request& rq, int q = 0) {
     if (rq.spans.empty()) return;
     size_t rows = 0;
-    for (const fe::ImageSpan& sp : rq.spans) rows += sp.rows;
+    if (rq.pulling) rows = pull::take_rows(rq.spans, q);
+    else
+      for (const fe::ImageSpan& sp : rq.spans) rows += sp.rows;
     imghold::Hold h;
     h.rows = rows;
     img_ask_.note(rq.h.session_id, rq.h.req_id, imghold::admission_numbers(h));
@@ -3293,7 +4265,8 @@ class Server {
         const auto it = sess_.find(slot_[t]);
         if (it != sess_.end()) lines.push_back(it->second.h);
       }
-    return model::rules::pool_have(have, reservations, (int64_t)m_.state_giveable_joint(pins(sid, base, &keep, false, paused_too), lines));
+    // the cache at rest counts whether it has its copy or not: what has none is copied in the consumer's own pause (give_back, rest_cache_copy)
+    return model::rules::pool_have(have, reservations, (int64_t)m_.state_giveable_all_joint(pins(sid, base, &keep, false, paused_too), lines));
   }
   // What the pool gives a read-back unit: the sum admission makes (free and unreserved numbers, the reservations of the lines the unit may
   // detach, the store those lines' conversations free), less the lines of paused requests: a unit never takes a request's line.
@@ -3344,8 +4317,8 @@ class Server {
       const int64_t u = m_.slot_spare();
       return u < w && u + giveable(keep, sid, base, true) < w;
     };
+    ask_peak_.note(now_s(), n + margin);
     if (!short_by(n + margin)) return true;
-    if (loan_give_way(now_s())) return false;  // tier 0: the second set of prefill row buffers goes back before any line or conversation does
     std::vector<reclaim::Line> lines;
     for (int t = 0; t < (int)slot_.size(); ++t) {
       if (!slot_[t]) continue;
@@ -3361,15 +4334,79 @@ class Server {
           persist_slot(t, true, holds(sid, base));
         });
     if (!short_by(n)) return true;
-    if (may_close && close_unused_window() && !short_by(n)) return true;
-    if (may_close) engram_give_way();  // the last tier: the answer is still no; the group arrives and the consumer asks again
+    // cache at rest that has no copy on the SSD yet: what the consumer still lacks of it is copied now, in this pause, and then taken by
+    // bookkeeping. Again while the consumer is short and the last pass copied something, so nothing below is touched while uncopied cache at
+    // rest is left to copy
+    while (rest_cache_copy(n, keep, sid, base, why, may_close))
+      if (!short_by(n)) return true;
+    // the cache and the idle lines gave what they had. For a consumer that would otherwise wait or fail (never for a bookmark's room or a
+    // read-back): a window no request needs is closed, then the Engram cache gives a group, and last the prefill's second set goes back
+    // (rowsloan::give_order). A group or the set arrives at its change's poll: the answer is still no, and the consumer asks again
+    if (!may_close) return false;
+    for (const rowsloan::Tier tier : rowsloan::give_order()) {
+      if (tier == rowsloan::Tier::Window) {
+        if (close_unused_window() && !short_by(n)) return true;
+      } else if (tier == rowsloan::Tier::Engram) {
+        if (engram_give_way()) return false;
+      } else if (loan_give_way(now_s(), why)) {
+        return false;
+      }
+    }
     return false;
+  }
+  // A grow of image staging or of the encoder's work areas lacks room, and a request waits on it: the same tiers give way, in the same order.
+  // (The Engram cache's own grow sends nothing away: it waits for room.)
+  void grow_give_way(double t) {
+    for (const rowsloan::Tier tier : rowsloan::give_order()) {
+      if (tier == rowsloan::Tier::Window ? close_unused_window() : tier == rowsloan::Tier::Engram ? engram_give_way() : loan_give_way(t, "a tenant's grow")) return;
+    }
+  }
+  // The numbers the conversations at rest (on no line) hold with no copy on the SSD yet: what a copy in this pause makes takeable
+  int64_t uncopied(const std::set<uint64_t>& keep, uint64_t sid, uint64_t base) const {
+    const std::vector<int> p = pins(sid, base, &keep, true);
+    return (int64_t)m_.state_giveable_all_joint(p, {}) - (int64_t)m_.state_giveable(p);
+  }
+  // The copy for a consumer that is short (reclaim::copy_need, kStClean): every rank images the least recently used cache at rest until that
+  // many numbers can be given back, and waits for its own image stream inside the command; the requests in flight are named, and so are the
+  // consumer's own conversation and its fork base (reclaim::copy_pins: they are not counted in its lack, so a copy of them gives it nothing).
+  // `waits`: the consumer would otherwise wait or fail; a bookmark's room (best effort) has a batch copied instead, so that its pause does not
+  // come before every run (reclaim::copy_batch). True when anything was copied. Counted for STATS.
+  uint64_t take_copies_ = 0, take_copy_units_ = 0, take_copy_ns_ = 0, take_copy_max_ns_ = 0;
+  bool rest_cache_copy(int64_t want, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, const char* why, bool waits = true) {
+    if (!o_.imager) return false;
+    const int64_t unc = uncopied(keep, sid, base);
+    const int64_t need = reclaim::copy_batch(reclaim::copy_need(want, m_.slot_spare(), giveable(keep, sid, base, true), unc), unc, waits);
+    if (need <= 0) return false;
+    const double t0 = now_s();
+    const uint64_t before = m_.split_stats().imaged;
+    Cmd c{};
+    c.op = kCmdState;
+    for (const int h : reclaim::copy_pins(holds(sid, base))) c.ops[c.n_ops++] = {kStPin, h, 0, 0};
+    c.ops[c.n_ops++] = {kStClean, 0, (int32_t)std::min<int64_t>(need, 1 << 20), 0};
+    if (!issue(c, true)) return false;
+    digest("take copy");
+    const uint64_t units = m_.split_stats().imaged - before;
+    if (!units) return false;
+    const uint64_t ns = (uint64_t)((now_s() - t0) * 1e9);
+    ++take_copies_, take_copy_units_ += units, take_copy_ns_ += ns, take_copy_max_ns_ = std::max(take_copy_max_ns_, ns);
+    std::printf("serve: %s lacks %lld numbers and the cache at rest that could give them has no copy on the SSD yet: %llu units written in %.2f ms\n", why, (long long)need,
+                (unsigned long long)units, ns / 1e6);
+    return true;
   }
   // A slot for a session that holds none, among those that hold `need` positions (with big slots, the small
   // ones first): a free one; else the least recently used one whose session no request uses (its state goes
   // to the store); else, with time-slicing, the slot of the paused request whose turn comes last. Never the
   // slot of a session in `keep`. -1: none. (sid, base: the request's session and its base, whose stored state the
   // store keeps.)
+  // Whether a line of `need` positions is there for a newcomer (pick_slot's lines, the memory not asked): one free, or one whose session
+  // no request is in flight on. False: a request waits for a line, not for the pool's numbers (a wait note says which)
+  bool line_free(int need, uint64_t sid, uint64_t base) const {
+    for (int s = 0; s < (int)slot_.size(); ++s)
+      if (fits(s, need) && (!slot_[s] || slot_[s] == sid || slot_[s] == base ||
+                            splitpace::slot_free_for_arrival(flying_.count(slot_[s]) > 0, run_ended_.count(slot_[s]) > 0)))
+        return true;
+    return false;
+  }
   int pick_slot(const std::set<uint64_t>& keep, int need = 0, uint64_t sid = 0, uint64_t base = 0,
                 PromptRef pr = {}) const {
     const int ns = (int)slot_.size();
@@ -3560,7 +4597,7 @@ class Server {
       if (live) ++holders;
       if (f.parked && !live) {  // parked on the SSD: back oldest first, when no holder waits to grow and the pool holds its whole need
         const bool holds = pick_slot(keep, need, f.rq.h.session_id, bkf(f), f_pref) >= 0;
-        if (f.t_parked != park_oldest || !reclaim::park_may_resume(ext_last_, holds)) {
+        if (f.t_parked != park_oldest || !reclaim::park_may_resume(ext_last_, holds, pf_room_waits())) {
           ++pool_waits;
           wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");
           later.push_back(std::move(f));
@@ -3610,20 +4647,25 @@ class Server {
       // a resume with more rows to read than a prompt read whole: read in pieces like a long prompt, between windows
       JoinAsk ja;
       pass_taken_ = (int)fl.size();  // the decoders this pass already holds count beside the resume (its join and its read)
-      const int rows = !live && il_.on ? rows_to_compute(f, true, &ja) : 0;
-      const bool resume_whole = !live && il_.on && !ja.deferred && whole_now(f, rows, true);
+      const int rows = !live && il_.on ? rows_to_compute(f, true, &ja) : !live && f.rq.pulling ? rows_to_compute(f, true) : 0;
+      const bool resume_whole = !live && (!il_.on || (!ja.deferred && whole_now(f, rows, true)));
+      // a pulling request's read again wanted whole whose images are not here: encoded ahead, then whole
+      const pull::Read how = live ? pull::Read::kWhole : read_of(f, rows, resume_whole, true);
       const size_t beside = decoders_now();
       pass_taken_ = 0;
-      if (!live && il_.on && (ja.deferred || !resume_whole)) {
-        std::printf("serve: req %llu resumes in pieces: %d rows to read again, judged beside %zu decoders (%zu of them taken this pass)\n",
-                    (unsigned long long)f.rq.h.req_id, rows, beside, fl.size());
+      if (how != pull::Read::kWhole) {
+        std::printf("serve: req %llu resumes %s: %d rows to read again, judged beside %zu decoders (%zu of them taken this pass)\n",
+                    (unsigned long long)f.rq.h.req_id, how == pull::Read::kAhead ? "whole once its images are encoded ahead" : "in pieces", rows,
+                    beside, fl.size());
         auto L = std::make_unique<Long>();
-        L->brief = il::brief_reader(il_, rows, f.img.rows > 0);
+        L->brief = il::brief_reader(il_, rows, f.img.rows > 0, m_.vision_beside_sms() > 0);
+        L->ahead = L->r.ahead = how == pull::Read::kAhead;
         L->f = std::move(f);
         L->resume = true;
         L->rows = rows;
         L->ja = ja;
         L->joining = ja.deferred;
+        note_read_allowance(*L);
         enqueue_long(std::move(L));
         pass_queued_ = true;  // this run, if it has no window, ends after its first step for it (splitpace::PauseIn::queued_here)
         continue;
@@ -3647,9 +4689,9 @@ class Server {
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
     ext_last_ = ext_waits;     // a parked flight comes back only after a pass in which no holder waited to grow
     pool_waits_ = pool_waits;  // read by the idle imager, its age and the rides (splitpace::rot_stalled, pool_waiter)
-    stalled_ = splitpace::rot_stalled((int)fl.size(), pool_waits, pf_reading());
+    stalled_ = splitpace::rot_stalled((int)fl.size(), pool_waits, pf_computing());
     // every flight of two passes in a row waited for an extension: nothing can end, pause or free what they wait for
-    // (--slice 0, whose flights are never paused, cannot break it; the production setting can)
+    // (--slice 0, whose flights are never paused, cannot break it; the served setting can)
 #ifdef PICO_OLD_RULES
     if (fl.empty() && ext_waits > 0 && (size_t)ext_waits == rot_.size() && ++ext_stall_ == 2)
       std::printf("serve: BUG: every flight waits for an extension (%d flights)\n", ext_waits);
@@ -3658,7 +4700,7 @@ class Server {
 #else
     (void)start_waits;
     {  // the standstill is a fact of the pass, not a count of passes; the line is the truth after 2 s; the loop rests whenever a pool wait took the whole pass
-      const bool standstill = reclaim::ext_standstill((int)fl.size(), holders, ext_waits, imager_work(), join_active(), pf_reading());
+      const bool standstill = reclaim::ext_standstill((int)fl.size(), holders, ext_waits, imager_work(), join_active(), pf_computing());
       const double tn = now_s();
       if (!standstill) ext_since_ = 0, ext_noted_ = false;
       else {
@@ -3679,15 +4721,21 @@ class Server {
             held.push_back((int)std::min<size_t>(bytes / nb, INT32_MAX)), numbers.push_back(bytes / nb), at.push_back(i);
           }
           for (;;) {
-            const int pick = reclaim::park_pick(held, m_.tier_stats().disk_cap > 0);
+            const int pick = reclaim::park_pick(held, m_.tier_stats().disk_cap > 0, pf_room_waits());
             if (pick < 0) break;
             ext_end_last_ = tn;
-            if (park_flight(rot_[at[(size_t)pick]], numbers[(size_t)pick])) break;
+            if (park_flight(rot_[at[(size_t)pick]], numbers[(size_t)pick])) {
+              for (auto& L : pfq_)
+                if (L->begun && L->r.room) L->r.room_retry = 0;  // a reader that waits for room asks again in the next pass, before the parked flight's numbers go elsewhere
+              break;
+            }
             held.erase(held.begin() + pick), numbers.erase(numbers.begin() + pick), at.erase(at.begin() + pick);  // not parked: the next pick
           }
         }
       }
-      if (fl.empty() && pool_waits > 0 && pfq_.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));  // nothing else flies: the pool is asked again shortly
+      // nothing else flies: the pool is asked again shortly. A reader that waits for room computes nothing either (else the loop
+      // would go from its Piece to this pass and back without a pause)
+      if (fl.empty() && pool_waits > 0 && (pfq_.empty() || (pf_room_waits() && !pf_computing()))) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 #endif
     if (fl.empty()) return;
@@ -3789,14 +4837,13 @@ class Server {
     c.spec_gate = o_.spec_gate;
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
-    room_for_bookmarks(reclaim::run_snaps(pos, c.max_new, o_.snap_every, dspark::draft_rows() + 2), {h.session_id}, h.session_id, bkf(f));
+    // the room for the bookmarks this run can cross (reclaim::run_reach), not for the whole reply's
+    room_for_bookmarks(reclaim::run_snaps(pos, reclaim::run_reach(c.max_new, 0, 1, o_.snap_every), o_.snap_every, dspark::draft_rows() + 2), {h.session_id}, h.session_id, bkf(f));
     const double t_dec = now_s();
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
-    uint64_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlWatch toggles for the watch, kCtlSplit for the imager's ride
-    RideWatch rw;
-    RideSplit rs;
+    uint64_t word = 0;  // rank 0's control word: bit 0 stops the response
     pause_why_ = lendpace::Why::None;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
@@ -3818,12 +4865,10 @@ class Server {
         m_.set_ctl(word |= 1);
         ctl = pause = true;
       }
-    }, [&] {  // once a step: the flips, the STATS frame and the reasons that pause a run (step_hook)
-      if (step_hook(rw, rs, word, ctl, 1u)) ctl = pause = true;
+    }, [&] {  // once a step: the STATS frame and the reasons that pause a run (step_hook)
+      if (step_hook(word, ctl, 1u)) ctl = pause = true;
     });
     if (word) m_.set_ctl(0);
-    ride_watch_end(rw);
-    ride_split_run_end(rs);
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
@@ -3898,11 +4943,12 @@ class Server {
       c.spec_gate = o_.spec_gate;
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     }
-    {  // the run's bookmarks (one at each multiple of snap_every it crosses) need their numbers before the command
+    {  // the run's bookmarks (one at each multiple of snap_every it can cross before it ends: reclaim::run_reach) need their numbers before the command
       int snaps = 0;
       std::set<uint64_t> run_ids;
       for (int k = 0; k < n; ++k) {
-        snaps += reclaim::run_snaps(e[k].pos0, e[k].max_new, o_.snap_every, dspark::draft_rows() + 2);
+        snaps += reclaim::run_snaps(e[k].pos0, reclaim::run_reach(e[k].max_new, c.turn_steps, drafts ? dspark::draft_rows() + 1 : 1, o_.snap_every), o_.snap_every,
+                                    dspark::draft_rows() + 2);
         run_ids.insert(fl[k].rq.h.session_id);
       }
       room_for_bookmarks(snaps, run_ids, 0, 0);
@@ -3912,8 +4958,6 @@ class Server {
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
     mirror_note(pm_, e);  // each entry's steps write its slot's copy mirror from its position on (pmirror.h)
     uint64_t ctl = 0;  // rank 0's control word (ctl_word.h): the entries' cancel bits are 32 + k, the pause and the rides are in the low half
-    RideWatch rw;
-    RideSplit rs;
     std::vector<std::vector<int32_t>> samples(n);
     pause_why_ = lendpace::Why::None;
     // ended: a request that ended in this run. Its DONE goes out at once, while the others go on: the front-end
@@ -3948,7 +4992,7 @@ class Server {
 #ifndef PICO_OLD_RULES
         ended[k] = 1;
         run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true;
+        f.done_sent = true, f.t_done = now_s();
         const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
         done(f.rq, fe::kCancelled, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", &tail);
         if (!(ctl & kCtlPause) && pause_wanted(true, true)) m_.set_ctl(ctl |= kCtlPause);
@@ -3970,7 +5014,7 @@ class Server {
 #ifndef PICO_OLD_RULES
         ended[k] = 1;
         run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true;
+        f.done_sent = true, f.t_done = now_s();
         const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
         done(f.rq, fe::kError, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err, &tail);
         if (!(ctl & kCtlPause) && pause_wanted(true, true)) m_.set_ctl(ctl |= kCtlPause);
@@ -3983,7 +5027,7 @@ class Server {
       if (ends) {
         ended[k] = 1;
         run_ended_.insert(f.rq.h.session_id);
-        f.done_sent = true;
+        f.done_sent = true, f.t_done = now_s();
         // the history ends with the last token fed: the prompt and the response but its last token (this run's ids join `hist` below)
         const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
         done(f.rq, stop ? fe::kStop : fe::kLength, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", &tail);
@@ -3991,8 +5035,8 @@ class Server {
       if (!(ctl & kCtlPause) && (pause_wanted(true, ends) || (ends && refill_due())))
         m_.set_ctl(ctl |= kCtlPause);
     };
-    const OnStep step = [&] {  // once a step: the flips, the STATS frame and the reasons that pause a run (step_hook)
-      step_hook(rw, rs, ctl, (ctl & kCtlPause) != 0, kCtlPause);
+    const OnStep step = [&] {  // once a step: the STATS frame and the reasons that pause a run (step_hook)
+      step_hook(ctl, (ctl & kCtlPause) != 0, kCtlPause);
       // A turn ends by the clock (turns::clock_end_due): after every step, with L this run's last step time and F a run's first step, the
       // run is paused when the request longest without a token in the turns would pass the bound waiting for the step that follows. The
       // step count of the command is only the plan. Every rank follows the pause through the control word, as for an arrival.
@@ -4020,8 +5064,6 @@ class Server {
       end = batch_loop(m_, c, e, wd_, cb, step);
     }
     if (ctl) m_.set_ctl(0);
-    ride_watch_end(rw);
-    ride_split_run_end(rs);
     const double dt = now_s() - t_dec;
     if (o_.turn_rule && o_.wait_bound_ms > 0 && worst_gap > (double)o_.wait_bound_ms)  // no rule holds a step far longer than all before it (a ride, a watch)
       std::printf("serve: a turn passed the bound by %.0f ms (req %llu, %.0f ms without a token, bound %d ms)\n", worst_gap - o_.wait_bound_ms,
@@ -4145,6 +5187,12 @@ class Server {
     {
       const MemWatchView mw = mem_watch_view();
       sf.store_numbers = o_.store_numbers, sf.mem_avail_min_bytes = mw.min_bytes, sf.mem_avail_low_count = mw.low_count;
+      sf.encode_us_total = encode_us_total_, sf.encode_images_total = encode_images_total_, sf.encode_gap_max_us = encode_gap_max_us_;
+      sf.encode_beside_us_total = encode_beside_us_total_, sf.encode_equiv_us_total = encode_equiv_us_total_;
+      sf.leases_open = table_.open(), sf.lease_bytes = table_.book().held_bytes(), sf.lease_asks_waiting = table_.book().waiting();
+      sf.lease_groups = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia);
+      sf.rest_copies_total = rest_copies_, sf.rest_copy_units_total = rest_units_, sf.rest_copy_us_total = rest_copy_ns_ / 1000, sf.rest_copy_max_us = rest_copy_max_ns_ / 1000;
+      sf.take_copies_total = take_copies_, sf.take_copy_units_total = take_copy_units_, sf.take_copy_us_total = take_copy_ns_ / 1000, sf.take_copy_max_us = take_copy_max_ns_ / 1000;
       sf.ids_host_bytes = ids_positions_bytes(), sf.ids_held_bytes = ids_bytes(), sf.ids_file_sessions = (uint64_t)std::max<int64_t>(0, ids_files_);
       for (int r = 0; r < 4; ++r) sf.mem_avail_bytes[r] = mw.avail[r];
     }
@@ -4197,6 +5245,7 @@ class Server {
     const double t = now_s();
     if (t - held_at_ < 60) return;
     held_at_ = t;
+    copies_line();
     const std::string line = m_.held_line();
     if (line.empty() || line == held_said_) return;
     held_said_ = line;
@@ -4204,6 +5253,17 @@ class Server {
   }
   double held_at_ = 0;
   std::string held_said_;
+  // The SSD copies made in pauses, once a minute when any was made since the last line: at requests' ends (rest_copy) and for consumers that were
+  // short (rest_cache_copy): how many, their units, and the pause each added (mean and longest).
+  uint64_t copies_said_ = 0;
+  void copies_line() {
+    const uint64_t n = rest_copies_ + take_copies_;
+    if (n == copies_said_) return;
+    copies_said_ = n;
+    std::printf("serve: SSD copies in pauses: %llu at requests' ends (%llu units, mean %.2f ms, longest %.2f ms); %llu for consumers that were short (%llu units, mean %.2f ms, "
+                "longest %.2f ms)\n", (unsigned long long)rest_copies_, (unsigned long long)rest_units_, rest_copies_ ? rest_copy_ns_ / 1e6 / rest_copies_ : 0.0, rest_copy_max_ns_ / 1e6,
+                (unsigned long long)take_copies_, (unsigned long long)take_copy_units_, take_copies_ ? take_copy_ns_ / 1e6 / take_copies_ : 0.0, take_copy_max_ns_ / 1e6);
+  }
   // DSGB10_STORE_CHECK=1: one line a reading that does not ride a decoding run, saying where it ran (tests/watch_rides_test.py prompt reads them)
   void watch_line(const char* where) {
     static const bool on = std::getenv("DSGB10_STORE_CHECK") && std::atoi(std::getenv("DSGB10_STORE_CHECK")) == 1;
@@ -4219,28 +5279,7 @@ class Server {
     }
     return over;
   }
-  // The watch riding a decoding run (mem_watch.h): from a step callback, when the watch is due and no pause is being asked, rank 0 flips
-  // kCtlWatch in its control word `word`; every rank reads the memory after the step that shows it, and the run goes on. The watch counts as
-  // done when rank 0's reading count moved: only then its time is set and the keeper decides on the reading. A flip no step read (the run
-  // ended first) leaves the watch due, for watch_tick.
-  struct RideWatch {
-    bool flipped = false;
-    uint64_t seq = 0;  // the reading count at the flip
-  };
-  void ride_watch(RideWatch& r, uint64_t& word, bool pausing, double t) {
-    if (!mem_watch_on()) return;
-    ride_watch_end(r, t);
-    if (!memwatch::ride_due(true, t, watch_at_, pausing, r.flipped)) return;
-    mem_watch_note(watch_over(), ids_bytes());
-    r.flipped = true, r.seq = mem_watch_view().seq;
-    word ^= kCtlWatch;
-    m_.set_ctl(word);
-  }
-  void ride_watch_end(RideWatch& r, double t = -1) {
-    if (!r.flipped || mem_watch_view().seq == r.seq) return;
-    r.flipped = false;
-    watch_at_ = t < 0 ? now_s() : t;
-  }
+  // The watch never rides a decoding run (mem_watch.h ride_due): it is read at the loop's top between runs (watch_tick) and on a prompt's chunk.
 
   void sweep() {
     // the requests that wait before they hold a slot (for one, for their session in flight, let go to run): a client that
@@ -4285,13 +5324,28 @@ class Server {
     return t;
   }
 
+  // A pulling request's read ended (pf_end): its image rows go back to the pool now, what it knew written with them (the next read encodes
+  // again what it reaches), and its slots (a frame still coming for it is dropped).
+  void release_read_images(Flight& f) {
+    if (imghold::free_at_end(f.img)) {
+      state({{kStImgFree, f.img.key, 0, 0}});
+      f.img.key = 0;
+    }
+    f.img_held = f.img_freed = 0;
+    f.img_allow = f.img_resv = 0;  // its last take ended the reservation already (img_grow); the slot's next reservation sets it anew
+    f.enc.clear();
+    f.rq.conn->pulls.drop(f.rq.h.req_id);
+  }
   // Every way a request ends (finish): its image rows go back to the pool, and an image it left between two block ranges is no longer
-  // mid-way, so the next request's image starts from its block 0.
+  // mid-way, so the next request's image starts from its block 0. A pulling request's slots go with it (and again at Io::forget).
   void end_images(Flight& f) {
     if (imghold::free_at_end(f.img)) {
       state({{kStImgFree, f.img.key, 0, 0}});
       f.img.key = 0;
     }
+    f.img_held = f.img_freed = 0;
+    f.img_allow = f.img_resv = 0;  // the slot's reservation ends with the request (slot_unreserve)
+    if (f.rq.pulling) f.rq.conn->pulls.drop(f.rq.h.req_id);
     enc_mark_.ended(f.rq.h.req_id);
     unit_line(f.rq.h.req_id);
     if (pend_.req == f.rq.h.req_id) pend_.kind = -1;
@@ -4321,18 +5375,30 @@ class Server {
     if (S) thin(*S);
     win_retry_at_ = 0;
     if (S && S->slot >= 0) {  // the turn saved where its line holds it: its full chunks get their images (write-behind)
-      const int saved = m_.state_info(S->h).saved, E = (int)S->hist.size();
+      const model::Model::StateInfo info0 = m_.state_info(S->h);
+      const int saved = info0.saved, E = (int)S->hist.size();
       Cmd c{};
       c.op = kCmdState;
       c.slot = S->slot;
       if (saved < E) c.ops[c.n_ops++] = {kStSave, S->h, saved, E};
-      // the line stays attached, but the request is over: its reservation was a reservation for it, and nothing else
-      if (reclaim::unreserve_at_finish()) c.ops[c.n_ops++] = {kStUnreserve, 0, S->slot, 0};
+      // the line stays attached, but the request is over: its reservation was a reservation for it, and nothing else. It is released before
+      // the end bookmark is taken, so the bookmark's take does not have to leave that dead reservation covered
+      const bool unres = reclaim::unreserve_at_finish(), unres_first = unres && reclaim::unreserve_before_end_bookmark();
+      if (unres_first) c.ops[c.n_ops++] = {kStUnreserve, 0, S->slot, 0};
+      // With an SSD tier the end bookmark (the line's state after the last reply) is taken now, while the conversation rests on its line, so
+      // the copy below writes it too (persist_ops' operation, the line kept). When the conversation later leaves memory, on a store however
+      // full, its return starts at its full length and not at an earlier bookmark with the last reply read again.
+      if (o_.imager && resend::save_moves_end(info0.end_pos, E, false)) {
+        c.ops[c.n_ops++] = {kStSnapEnd, S->h, E, 0};
+        S->end_lo = S->lo, S->end_clo = S->clo, S->end_w = S->w, S->end_dec_lo = S->dec_lo;
+      }
+      if (unres && !unres_first) c.ops[c.n_ops++] = {kStUnreserve, 0, S->slot, 0};
       if (c.n_ops > 0) {
         issue(c);
-        if (reclaim::unreserve_at_finish()) digest("unreserve");
+        if (unres) digest("unreserve");
       }
     }
+    if (S) rest_copy(S->h);  // the conversation came to rest: what it has no SSD copy of is written now, in this pause
     if (S) S->t_fin = now_s();  // its idle age counts from here
     if (S) split_note(S->h);  // its split is a command of its own, between runs (split_tick)
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
@@ -4358,8 +5424,8 @@ class Server {
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }
-    // the decode's time: from the first token to the end, less the time paused and resuming
-    const double t_dec = f.t_first > 0 ? std::max(0.0, t_end - f.t_first - f.paused_s - f.resume_s) : 0;
+    // the decode's time: from the first token to its DONE (sent inside the batch when it ended there), less the time paused and resuming
+    const double t_dec = f.t_first > 0 ? std::max(0.0, (f.done_sent && f.t_done > 0 ? f.t_done : t_end) - f.t_first - f.paused_s - f.resume_s) : 0;
     char gp[48] = "";  // its longest time without a token (the turn rule's bound is held when it stays under it)
     if (f.gap_max > 0) std::snprintf(gp, sizeof gp, "; longest gap %.2f s", f.gap_max / 1e3);
     char sl[128] = "";  // (a request waits a moment in the turns between its first token and its decode)
@@ -4460,6 +5526,7 @@ class Server {
     if (x.slot >= 0) slot_[x.slot] = k;
     alt_[{id, x.factor}] = k;
     node.key() = k;
+    ++sess_gen_;
     Session& y = sess_.insert(std::move(node)).position->second;
     // the conversation goes on at a larger factor (to): the copy it leaves is only for siblings under its window, so with
     // a disk tier it leaves the pool at once (every piece written, its numbers given back) and comes back if one asks
@@ -4485,6 +5552,7 @@ class Server {
     node.mapped().owner = 0;
     if (node.mapped().slot >= 0) slot_[node.mapped().slot] = id;
     node.key() = id;
+    ++sess_gen_;
     return &sess_.insert(std::move(node)).position->second;
   }
   // ---- the windows of factors 32 and 64 (Model::window_open): made out of the pool when a request first needs one,
@@ -4530,27 +5598,41 @@ class Server {
   // tenant 15) whose size is not its goal, not backed off and, for a grow, with room (lendpace::next_change). A grow with no room is passed
   // over: the next tenant's change is looked at (the loan's give-back may be what makes the room), and no run is paused for it.
   int lend_begin_id(double t) {
-    grow_short_ = false;
+    grow_short_ = grow_short_req_ = false;
     if (!m_.engram_lend_enabled() && !m_.tenant_other_enabled()) return -1;
     const int64_t cur = m_.engram_lend_enabled() ? (int64_t)m_.engram_lend_info().mib : engram_goal_mib_;
-    lendpace::Want w[3];
+    lendpace::Want w[5];
     w[0].id = model::lend::kTenantEngram;
     w[0].wanted = cur != engram_goal_mib_ && t >= engram_next_ && !engram_backoff_.blocked((uint64_t)engram_goal_mib_, t, engram_gen_);
     w[0].grow = engram_goal_mib_ > cur;
     loan_policy(t);
     w[1].id = model::lend::kTenantPrefill;
+    // a take begins only with no request in flight (it never ends a decoding run: rows_loan.h); a return a consumer asked for begins at once
     w[1].wanted = loan_enabled() && loan_goal_ >= 0 && (loan_goal_ == 1) != loan_held() && (loan_goal_ == 1 || !loan_in_use()) && t >= loan_next_ &&
+                  (loan_goal_ != 1 || (flying_.empty() && rot_.empty() && pfq_.empty())) &&
                   !loan_backoff_.blocked(loan_goal_ ? (uint64_t)loan_mib_ : 0, t, loan_gen_);
     w[1].grow = loan_goal_ == 1;
     w[2].id = 15;
     w[2].wanted = tenant_goal_mib_ >= 0 && tenant_size_mib(15) != tenant_goal_mib_ && t >= tenant_next_ &&
                   !tenant_backoff_.blocked((uint64_t)tenant_goal_mib_, t, tenant_gen_);
     w[2].grow = w[2].wanted && tenant_goal_mib_ > tenant_size_mib(15);
-    const int64_t goals[3] = {engram_goal_mib_, loan_mib_, tenant_goal_mib_};
-    for (int i = 0; i < 3; ++i)
+    // image staging (tenant 2): toward what the leases want (lease_tick); a grow without room is passed over and asked again in a second
+    // (never backed off for minutes: requests wait on it)
+    const int64_t media_cur = tenant_size_mib(model::lend::kTenantMedia);
+    w[3].id = model::lend::kTenantMedia;
+    w[3].wanted = o_.leases && media_goal_mib_ != media_cur && t >= media_next_;
+    w[3].grow = w[3].wanted && media_goal_mib_ > media_cur;
+    // the work areas (tenant 3) with --leases: taken at first use, given back after the linger (lease_tick); never backed off
+    const int64_t work_cur = tenant_size_mib(model::lend::kTenantWork);
+    w[4].id = model::lend::kTenantWork;
+    w[4].wanted = o_.leases && work_goal_mib_ >= 0 && work_goal_mib_ != work_cur && t >= work_next_;
+    w[4].grow = w[4].wanted && work_goal_mib_ > work_cur;
+    const int64_t goals[5] = {engram_goal_mib_, loan_mib_, tenant_goal_mib_, media_goal_mib_, work_goal_mib_};
+    for (int i = 0; i < 5; ++i)
       if (w[i].wanted && w[i].grow) {
         w[i].has_room = change_has_room(w[i].id, goals[i], t);
         grow_short_ = grow_short_ || !w[i].has_room;
+        grow_short_req_ = grow_short_req_ || (!w[i].has_room && (w[i].id == model::lend::kTenantMedia || w[i].id == model::lend::kTenantWork));
       }
     if (grow_short_ && !grow_said_) {
       grow_said_ = true, grow_wait_t0_ = t;
@@ -4559,7 +5641,7 @@ class Server {
       grow_said_ = false;
       std::printf("serve: the change's room is made (%.1f s); it is asked for now\n", t - grow_wait_t0_);
     }
-    return lendpace::next_change(w, 3);
+    return lendpace::next_change(w, 5);
   }
   // Whether a grow of tenant `id` to `mib` MiB has room for the groups its next command takes: no quarter number sits in the cut (a move leaves
   // those to their holders), and the pool has the numbers counted as give_back counts them: the free numbers beside the reservations, the
@@ -4594,6 +5676,7 @@ class Server {
   double room_at_[16] = {};        // change_has_room's answer by tenant, and until when it is kept
   bool room_ok_[16] = {};
   bool grow_short_ = false;        // the last lend_begin_id passed over a wanted grow for want of room (a waiter for the imager: splitpace::pool_waiter)
+  bool grow_short_req_ = false;    // ... and it was a grow a request waits on (image staging, the work areas)
   bool grow_said_ = false;         // the line "waits for room" was printed and its end not yet
   int64_t room_have_ = 0, room_need_ = 0;
   double grow_wait_t0_ = 0;
@@ -4790,7 +5873,7 @@ class Server {
     if (rot_.empty()) stalled_ = false, pool_waits_ = 0;  // nothing in the rotation: no stall, no flight waits for the pool
     if (pfq_.empty()) pf_waits_ = false;
     {  // one line per request that waits at its start while nothing in flight can step; the stall line keeps its text and its own flag
-      const bool aw = splitpace::all_wait(!rot_.empty(), stalled_, !pfq_.empty(), pf_reading(), pf_waits_);
+      const bool aw = splitpace::all_wait(!rot_.empty(), stalled_, !pfq_.empty(), pf_computing(), pf_waits_);
       if (aw && pf_waits_ && !pfq_.empty() && !join_active() && pf_wait_noted_ != pfq_.front()->f.rq.h.req_id) {
         pf_wait_noted_ = pfq_.front()->f.rq.h.req_id;
         size_t convs = 0;
@@ -4820,7 +5903,7 @@ class Server {
     }
     const auto idle = [&] {
       return splitpace::idle_ok(!flying_.empty(), !rot_.empty(), splitpace::pfq_busy(!pfq_.empty(), pf_reading(), pf_waits_), !ready_.empty(), !wait_.empty(), io_.submit_waiting(), true,
-                                splitpace::all_wait(!rot_.empty(), stalled_, !pfq_.empty(), pf_reading(), pf_waits_));
+                                splitpace::all_wait(!rot_.empty(), stalled_, !pfq_.empty(), pf_computing(), pf_waits_));
     };
     if (pfq_.empty()) reader_wait_noted_ = false;
     if (splitpace::reader_wait(!rot_.empty(), pf_reading(), !wait_.empty(), true) && !reader_wait_noted_) {  // a prompt read alone: no decoder in the rotation (flying_ holds the prompt itself)
@@ -4861,20 +5944,27 @@ class Server {
       }
     }
   }
-  // The ride: from a step callback, when one is due (splitpace::ride_due) and no pause is being asked, rank 0 asks for the request and flips
-  // kCtlSplit in its control word `word`; every rank runs split_ride after the step that shows it, and the run goes on. A flip no step read leaves
-  // the work pending for the next one.
-  struct RideSplit {
-    bool flipped = false;
-    uint64_t count = 0;                 // the ride count at the flip
-    uint64_t rides0 = 0, imaged0 = 0, marked0 = 0;  // at the run's start: the run's end line
-    bool started = false;
-  };
-  double split_ride_at_ = 0, split_check_at_ = 0;
+  // Nothing is done for the store during a decoding run (split_pace.h ride_due): the imager's ride is gone. A conversation is written when its
+  // request ends (finish), by the idle engine (imager_tick), and, when its memory is wanted first, in the consumer's own command.
   int pool_waits_ = 0;        // flights the last pass of run() put back for the pool
   bool pf_waits_ = false;     // the front of pfq_ has not begun and waits for the pool (splitpace::pf_start_waits)
   uint64_t pf_wait_noted_ = 0;  // the request whose `waits at its start ... nothing in flight can step` line was printed last
   // some queued long prompt is being prefilled: begun, or its return's units are in flight (a command, then the decoders' window)
+  // Whether a long prompt computes now (il::reads): a begun reader whose next unit does not wait for pixels or room, or a join whose unit
+  // reads. The rules that ask whether anything can move (the standstill, the stalled rotation, the imager's "every request waits") ask it,
+  // so a reader that waits does not keep a standstill from being declared
+  bool pf_computing() const {
+    for (const auto& L : pfq_)
+      if (il::reads(L->begun, L->joining && !il::join_waits(L->joining, L->jw), L->begun && L->r.pending >= 0)) return true;
+    return false;
+  }
+  // Whether a begun reader waits for the store's room for its next image's rows (img_grow): someone the standstill's park leaves room for,
+  // and a reason for a parked flight to stay parked
+  bool pf_room_waits() const {
+    for (const auto& L : pfq_)
+      if (L->begun && L->r.room && L->r.pending >= 0) return true;
+    return false;
+  }
   bool pf_reading() const {
     for (const auto& L : pfq_)
       if (L->begun || (L->joining && !il::join_waits(L->joining, L->jw))) return true;  // a join that waits for the pool reads nothing
@@ -4884,48 +5974,38 @@ class Server {
   bool stall_noted_ = false;
   uint64_t reader_waits_total_ = 0;
   bool reader_wait_noted_ = false;
-  void ride_split(RideSplit& r, uint64_t& word, bool pausing, double t) {
-    if (!o_.imager) return;
-    if (!r.started) {
-      const model::Model::SplitStats a = m_.split_stats();
-      r.rides0 = a.rides, r.imaged0 = a.imaged, r.marked0 = a.split_pieces, r.started = true;
+  // The copy at a request's end, and at an arrival's admission for what earlier ends left over (split_pace.h kRestUnits): one command that images, on every rank, at most the budget's units of the conversation
+  // that came to rest and waits for the rank's image stream before it ends, so nothing of it runs beside the next decoding run's steps; then,
+  // with what that conversation did not need, the same for the least recently used other conversation at rest that still has units without a
+  // copy. Counted for STATS (rest_copies_, rest_units_) with the pause it added (rest_copy_ns_, the longest in rest_copy_max_ns_).
+  // DSGB10_REST_UNITS (a test control): the budget; 0: no copy at a request's end.
+  int rest_units_budget_ = splitpace::kRestUnits;
+  uint64_t rest_copies_ = 0, rest_units_ = 0, rest_copy_ns_ = 0, rest_copy_max_ns_ = 0;
+  void rest_copy(int h) {
+    if (!o_.imager || rest_units_budget_ <= 0) return;
+    const double t0 = now_s();
+    const uint64_t done0 = m_.split_stats().imaged;
+    // h <= 0: an arrival's admission (no conversation came to rest): the budget goes to the conversation at rest that has waited longest
+    int budget = rest_units_budget_, target = h > 0 ? h : imager_pick();
+    for (int pass = h > 0 ? 0 : 1; pass < 2 && budget > 0 && target > 0; ++pass) {
+      if (m_.image_todo(target) > 0) {
+        const uint64_t before = m_.split_stats().imaged;
+        Cmd c{};
+        c.op = kCmdState;
+        c.n_ops = 1;
+        c.ops[0] = {kStImage, target, budget, 0};
+        if (!issue(c, true)) break;  // every request in flight, paused or not, is named live (more than a command can name: no copy now)
+        digest("rest copy");
+        budget = splitpace::rest_leftover(budget, (int)(m_.split_stats().imaged - before));
+      }
+      target = pass == 0 ? imager_pick() : -1;  // the least recently used conversation at rest with units to image (never one in flight)
+      if (target == h) target = -1;
     }
-    ride_split_end(r, t);
-    if (r.flipped || pausing || t - split_ride_at_ < o_.kv_split_ride_ms / 1e3 || t - split_check_at_ < 0.05) return;
-    split_check_at_ = t;  // imager_work and the readings below walk the store's records: at most every 50 ms, not every token row
-    if (!imager_work()) return;
-    RideReq q;
-    if (!imager_live(q.live)) return;
-    std::vector<int> live;
-    for (const int32_t h : q.live)
-      if (h > 0) live.push_back(h);
-    // the blocks that can be given back without a write: the spare numbers, and the clean pieces of the conversations no request runs on
-    const int64_t ready = m_.slot_spare() + (int64_t)m_.state_giveable(live);
-    const bool waiter = splitpace::pool_waiter(!wait_.empty(), pool_waits_, pf_waits_, grow_short_);
-    if (!splitpace::ride_due((splitpace::Mode)o_.kv_split_mode, ready, split_marks_, true, t, split_ride_at_, pausing, r.flipped, (double)o_.kv_split_ride_ms, waiter)) return;
-    q.h = imager_pick();
-    q.budget = splitpace::ride_pieces(ready, split_marks_, o_.kv_split_ride_pieces, waiter);
-    split_ride_set(q);
-    r.flipped = true, r.count = split_ride_count();
-    word ^= kCtlSplit;
-    m_.set_ctl(word);
-  }
-  void ride_split_end(RideSplit& r, double t = -1) {
-    if (!r.flipped || split_ride_count() == r.count) return;
-    r.flipped = false;
-    split_ride_at_ = t < 0 ? now_s() : t;
-  }
-  // the run's end: one line, when the run carried rides
-  void ride_split_run_end(RideSplit& r) {
-    if (!o_.imager || !r.started) return;
-    ride_split_end(r);
-    const model::Model::SplitStats b = m_.split_stats();
-    if (b.rides > r.rides0) {
-      uint64_t longest = 0;
-      split_ride_take_longest(&longest);
-      std::printf("serve: split rides in the run: %llu rides, %llu imaged, %llu marked, longest %.2f ms\n", (unsigned long long)(b.rides - r.rides0),
-                  (unsigned long long)(b.imaged - r.imaged0), (unsigned long long)(b.split_pieces - r.marked0), longest / 1e6);
-    }
+    const uint64_t units = m_.split_stats().imaged - done0;
+    if (!units) return;
+    const uint64_t ns = (uint64_t)((now_s() - t0) * 1e9);
+    ++rest_copies_, rest_units_ += units, rest_copy_ns_ += ns, rest_copy_max_ns_ = std::max(rest_copy_max_ns_, ns);
+    if (g_log_detail) std::printf("serve: a request's end: %llu units written for the conversations at rest in %.2f ms\n", (unsigned long long)units, ns / 1e6);
   }
   // A conversation holding quarter slots goes to the SSD: what `evict` does for its victim (a line it holds goes first, then kStSpill).
   void drop_l2(int h, int64_t spare_before) {
@@ -5053,7 +6133,9 @@ class Server {
     const double t = now < 0 ? now_s() : now;
     st.config_waiting = io_.config_pending();
     st.change_active = m_.tenant_active();
+    if (!st.change_active) lease_goals(t);  // a linger that ended during the run is a change wanted now
     st.begin_wanted = !st.change_active && lend_begin_id(t) >= 0;
+    st.lease_due = lease_due_now();  // an image request waiting for its lease's grant or its admission: the loop's lease_tick does both
     // the settle lend_tick would run: the same gate and interval (a pause that no tick answers would repeat)
     st.settle_due = (m_.engram_lend_enabled() || m_.tenant_other_enabled()) && m_.window_owed() > 0 && t - win_settled_ >= 5 && m_.window_may_run();
     st.watch_due = memwatch::due(mem_watch_on(), t, watch_at_);
@@ -5061,16 +6143,16 @@ class Server {
     if (why) *why = lendpace::pause_why(st);
     return lendpace::pause_due(st);  // no split or drop command ends a run: they go between runs (split_tick)
   }
-  // A decoding run's bookkeeping on rank 0, once a step: cmd.cpp calls it at the end of the loop's turn, after the next step was queued and the
-  // ride done, so it runs while the device computes that step and not in the token callback (which runs for every row). The flips of the watch
-  // and of the imager's ride, the STATS frame at its limit, and the reasons that pause the run (lend_pause_due); one clock read for all of them.
+  // A decoding run's bookkeeping on rank 0, once a step: cmd.cpp calls it at the end of the loop's turn, after the next step was queued, so it
+  // runs while the device computes that step and not in the token callback (which runs for every row). The STATS frame at its limit and the
+  // reasons that pause the run (lend_pause_due); one clock read for both. No exchange between the ranks and nothing for the store or the
+  // memory watch is done here.
   // `pausing`: a pause or cancel is already asked. `pause_bit`: the control word's bit this run pauses with (1 for a single run, kCtlPause for a
   // batch). True when it asked for the pause itself (a reason is kept for pause_note). The control word is read when a step's sample kernel runs,
   // so a bit set here, after the step was queued, is read by the step that is running or the next one.
-  bool step_hook(RideWatch& rw, RideSplit& rs, uint64_t& word, bool pausing, uint32_t pause_bit) {
+  bool step_hook(uint64_t& word, bool pausing, uint32_t pause_bit) {
     const double t = now_s();
-    ride_watch(rw, word, pausing, t);
-    ride_split(rs, word, pausing, t);
+    enc_gap_us_ = 0;  // a step ran: the encoder's time between two steps starts again (STATS encode_gap_max_us)
     publish(true, t);
     if (pausing) return false;
     lendpace::Why why = lendpace::Why::None;
@@ -5108,11 +6190,13 @@ class Server {
     const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill;
     int w = 1;  // under way, or about to begin
     if (!m_.tenant_active()) {
-      const model::lend::Backoff& bo = engram ? engram_backoff_ : loan ? loan_backoff_ : tenant_backoff_;
-      const int64_t goal = engram ? engram_goal_mib_ : loan ? (loan_goal_ == 1 ? loan_mib_ : 0) : tenant_goal_mib_;
+      const bool media = id == model::lend::kTenantMedia, areas = id == model::lend::kTenantWork;
+      const model::lend::Backoff none;
+      const model::lend::Backoff& bo = engram ? engram_backoff_ : loan ? loan_backoff_ : (media || areas) ? none : tenant_backoff_;
+      const int64_t goal = engram ? engram_goal_mib_ : loan ? (loan_goal_ == 1 ? loan_mib_ : 0) : media ? media_goal_mib_ : areas ? work_goal_mib_ : tenant_goal_mib_;
       const uint64_t gen = engram ? engram_gen_ : loan ? loan_gen_ : tenant_gen_;
       if (bo.blocked((uint64_t)goal, t, gen)) w = 3;
-      else if (busy_count_ > 0 && t < (engram ? engram_next_ : loan ? loan_next_ : tenant_next_)) w = 4;
+      else if (busy_count_ > 0 && t < (engram ? engram_next_ : loan ? loan_next_ : media ? media_next_ : areas ? work_next_ : tenant_next_)) w = 4;
       else if (grow_short_) w = 2;
     }
     *ms = (uint64_t)std::max(0.0, (t - change_since_) * 1000.0);
@@ -5134,23 +6218,28 @@ class Server {
     } else {
       id = lend_begin_id(t);
       if (id < 0) {
-        if (grow_short_) loan_give_way(t);  // a grow waits for room: the loan's second set, when held and unused, goes back first (its give-back is begun next)
+        if (grow_short_req_) grow_give_way(t);  // a grow a request waits on lacks room: a window, the Engram cache, then the loan's second set give way (the change is begun next)
         return;
       }
       c.rows = model::Model::kLendBegin;
-      c.pos0 = (int32_t)(id == model::lend::kTenantEngram ? engram_goal_mib_ : id == model::lend::kTenantPrefill ? (loan_goal_ == 1 ? loan_mib_ : 0) : tenant_goal_mib_);
-      // a grow takes its numbers from the pool's room: idle lines let their conversations go first (never a window or the Engram cache's own)
-      if (const int g = m_.tenant_step_groups(id, c.pos0); g > 0 && !give_back((int64_t)g * model::lend::kGroupNums, {}, 0, 0, -1, 0, model::lend::tenant_name(id), false)) {
+      c.pos0 = (int32_t)(id == model::lend::kTenantEngram ? engram_goal_mib_ : id == model::lend::kTenantPrefill ? (loan_goal_ == 1 ? loan_mib_ : 0)
+                         : id == model::lend::kTenantMedia ? media_goal_mib_ : id == model::lend::kTenantWork ? work_goal_mib_ : tenant_goal_mib_);
+      // a grow takes its numbers from the pool's room: idle lines let their conversations go first (never a window or the Engram cache's own).
+      // Image staging's grow does not: its room is counted first and a grow it does not cover waits
+      if (const int g = id == model::lend::kTenantMedia || id == model::lend::kTenantPrefill ? 0 : m_.tenant_step_groups(id, c.pos0);  // the row set's take detaches no line: its policy counted the room (loan_ready)
+          g > 0 && !give_back((int64_t)g * model::lend::kGroupNums, {}, 0, 0, -1, 0, model::lend::tenant_name(id), false)) {
         room_at_[id & 15] = t + 1.0, room_ok_[id & 15] = false;
         return;
       }
     }
     c.tenant = id;
-    const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill;
+    const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill, media = id == model::lend::kTenantMedia;
+    const bool areas = id == model::lend::kTenantWork;
     int64_t loan_goal_mib = loan_goal_ == 1 ? loan_mib_ : 0;
-    int64_t& goal = engram ? engram_goal_mib_ : loan ? loan_goal_mib : tenant_goal_mib_;
-    double& next = engram ? engram_next_ : loan ? loan_next_ : tenant_next_;
-    model::lend::Backoff& backoff = engram ? engram_backoff_ : loan ? loan_backoff_ : tenant_backoff_;
+    int64_t& goal = engram ? engram_goal_mib_ : loan ? loan_goal_mib : media ? media_goal_mib_ : areas ? work_goal_mib_ : tenant_goal_mib_;
+    double& next = engram ? engram_next_ : loan ? loan_next_ : media ? media_next_ : areas ? work_next_ : tenant_next_;
+    model::lend::Backoff media_backoff;  // image staging and the work areas are never backed off (requests wait on them): asked again in a second
+    model::lend::Backoff& backoff = engram ? engram_backoff_ : loan ? loan_backoff_ : (media || areas) ? media_backoff : tenant_backoff_;
     const uint64_t gen = engram ? engram_gen_ : loan ? loan_gen_ : tenant_gen_;
     wd_.started = now_s();
     if (!issue(c, reclaim::names_flights(true))) {  // more requests in flight than a command can name: asked again at the next pass
@@ -5181,6 +6270,11 @@ class Server {
       std::printf("serve: the %s's change answered busy though room was counted (a quarter number sits in the cut, or the room went); asked again in %.0f s (%s)\n",
                   model::lend::tenant_name(id), delay, m_.busy_why().c_str());
       next = now_s() + delay;
+    } else if (media && st == M::kLendNoRoom && !media_one_) {  // the sum of the asks has no room: the first ask alone is asked for now
+      media_one_ = true;
+      next = 0;
+    } else if ((media || areas) && (st == M::kLendSame || st == M::kLendNoRoom || st == M::kLendFailed)) {
+      next = now_s() + 1.0;  // the leases' asks (or the requests waiting for the areas) wait; the change is asked again in a second
     } else if (st == M::kLendSame || st == M::kLendNoRoom || st == M::kLendFailed) {
       backoff.fail((uint64_t)goal, now_s(), gen);
       if (st == M::kLendFailed) win_retry_at_ = 0;  // its groups are back in the pool, or owed
@@ -5198,7 +6292,8 @@ class Server {
   // A consumer is short, no line has anything left and no window can be closed: the Engram cache gives up one group, when its
   // floor (--engram-cache-min-mib) is below its size. The cache is smaller until the setting changes; what it gives arrives at
   // the change's poll, which wakes the consumer. With the floor at the set size (the default) the cache never gives way.
-  void engram_give_way() {
+  // True when a group is given or already on its way (the consumer waits for it and asks again); false: nothing more to give (at its floor)
+  bool engram_give_way() {
     // a tenant ahead of the Engram cache in the order of giving way (an idle work area, a test build's dummy block) gives its group first
     const int victim = m_.tenant_victim();
     if (victim == 15 && !m_.tenant_active() && tenant_goal_mib_ >= 0) {
@@ -5208,18 +6303,22 @@ class Server {
         tenant_goal_mib_ = cur - gb;
         tenant_next_ = 0;
         tenant_backoff_ = model::lend::Backoff();
-        return;
+        return true;
       }
     }
-    if (!m_.engram_lend_enabled() || o_.engram_min_mib < 0) return;
+    if (!m_.engram_lend_enabled() || o_.engram_min_mib < 0) return false;
     const model::Model::EngramLendInfo li = m_.engram_lend_info();
-    if (li.running || li.groups < 1 || (int64_t)li.mib <= o_.engram_min_mib) return;
+    if (li.running) return true;  // a change of it is in flight
+    if (engram_goal_mib_ < (int64_t)li.mib)  // a give already asked for: on its way unless its last try failed and is not repeated yet (then the next tier gives)
+      return !engram_backoff_.blocked((uint64_t)engram_goal_mib_, now_s(), engram_gen_);
+    if (li.groups < 1 || (int64_t)li.mib <= o_.engram_min_mib) return false;
     const int64_t to = std::max<int64_t>(o_.engram_min_mib, (int64_t)m_.engram_mib_for_groups((int)li.groups - 1));
-    if (to >= (int64_t)li.mib) return;
+    if (to >= (int64_t)li.mib) return false;
     std::printf("serve: a request needs the pool's memory: the Engram cache gives up a group, %llu -> %lld MiB\n", (unsigned long long)li.mib, (long long)to);
     engram_goal_mib_ = to;
     engram_next_ = 0;
     engram_backoff_ = model::lend::Backoff();
+    return true;
   }
   // The window to give back when a consumer is short and no line has anything left: the least recently used open one that
   // no request needs (a paused flight is in rot_, so its window is never closed under it). Closes it, settles what the
@@ -5471,6 +6570,7 @@ class Server {
     bool resume = false;  // a flight that lost its slot, re-reading its prompt and the tokens it sent
     int rows = 0;         // rows to compute when it was queued (the second reader: at most push_rows)
     bool brief = false;   // the gap rule: a text prompt of at most whole_rows rows, read in pieces only because sessions decode (il::brief_reader)
+    bool ahead = false;   // a pulling request read whole in two phases (pull::read_of): its images encoded ahead, then the whole read
     JoinAsk ja;           // the return of its conversation (or base) that its first units are
     bool joining = false; // the join commands are not all done: the prompt is not begun until they are
     il::JoinWait jw;      // a unit that found no number waits (the request holds nothing up meanwhile)
@@ -5503,6 +6603,36 @@ class Server {
   }
   // The positions a queued long prompt needs a slot for: a first run's prompt and horizon, a resume's from where it is
   int need_long(const Long& L) const { return L.resume ? need_now(L.f) : need_clamped(L.f.rq); }
+  // A pulling Long's rows' allowance noted when it is queued, from the restart its rows to compute leave: the counts
+  // before its first begin (pick_slot in il_pass, first_that_begins, queued_waits, can_begin_ask) see what pf_begin will ask, so a
+  // begin the count says fits does not wait for the allowance. pf_begin notes it again from the restart it chooses.
+  void note_read_allowance(const Long& L) {
+    const Flight& f = L.f;
+    if (!f.rq.pulling || f.img.key != 0) return;
+    const int q = (int)(f.rq.prompt.size() + (L.resume ? f.out.size() : 0)) - L.rows;
+    if (!pull::reaches_images(f.rq.spans, q)) return;
+    size_t span_max = 0;
+    for (size_t j = pull::reached_from(f.rq.spans, q); j < f.rq.spans.size(); ++j) span_max = std::max<size_t>(span_max, f.rq.spans[j].rows);
+    const int cap = std::max(m_.prefill_rows_cap(0), m_.prefill_rows_cap(1));
+    img_ask_.note(f.rq.h.session_id, f.rq.h.req_id, pull::read_allowance(pull::take_rows(f.rq.spans, q), (size_t)cap, span_max, L.ahead));
+  }
+  // Whether a reader of a pulling request waits for pixels now: its last unit found its first image not here (Reader::pending) and it is
+  // still not here, with nothing that ends the request (pull::ready_step's kPending). Such a reader reads nothing: il_pass gives the pass
+  // to an arrival, a second reader, the decoders or the loop's sleep (il::State::pending), and owes nobody anything for it.
+  bool pull_waits(const Long& X) const {
+    if (!X.begun || X.r.pending < 0) return false;
+    // an output slot for its next job: until one is free, or a job in a slot is done: then the decoders' run this decides ends and the
+    // next pass copies it out (beside_sweep). A wait for a free slot alone would never end while the decoders run: no pass, no copy
+    if (X.r.slot_wait) return pull::slot_waits(m_.vision_out_free(), m_.vision_out_due());
+    if (X.r.enc_wait)  // its image is being encoded beside decode: it waits until the worker is done with it
+      return m_.vision_span_state(X.f.img.key, X.r.pending - X.f.img_first) == 0;
+    if (X.r.room) return now_s() < X.r.room_retry;  // the store's room for its next image: asked again from then on (img_grow)
+    const Request& rq = X.f.rq;
+    const pull::Slots& sl = rq.conn->pulls;
+    const uint32_t i = (uint32_t)X.r.pending;
+    return pull::ready_step(sl.ready(rq.h.req_id, i), !sl.failed(rq.h.req_id).empty(), Io::cancelled(rq), sl.asked_ms(rq.h.req_id, i),
+                            1e3 * o_.pull_timeout_s) == pull::Step::kPending;
+  }
   uint64_t wait_logged_ = 0;  // the request whose "waits at its start" line was printed last (0 once a start succeeds)
   il::JoinWait start_wait_;   // a request that waited at its start is asked again after its retry time
   Long* push_ = nullptr;  // the second reader, a short long prompt read beside the front one, and first
@@ -5554,6 +6684,203 @@ class Server {
   uint64_t engram_gen_ = 1;                          // changes with the setting: a failed size is tried again
   double engram_poll_at_ = 0, engram_next_ = 0;
   model::lend::Backoff engram_backoff_;
+  // ---- image memory lent per request (protocol 9; lease_table.h) ----
+  // The leases are one lease::Table: its events come from the reader's kStage/kReconcile frames, the admissions, the reads'
+  // ends, the requests' ends, the dead connections and the clock; its effects (frames, the reader's E, a charge bug) are applied here only.
+  static uint64_t conn_key(const ConnP& c) { return (uint64_t)(uintptr_t)c.get(); }
+  void apply_lease_effects() {
+    for (const lease::Effect& e : table_.take_effects()) {
+      const auto it = lease_conns_.find(e.conn);
+      if (it == lease_conns_.end()) continue;  // a dead connection's: nothing to send
+      const ConnP& c = it->second;
+      switch (e.kind) {
+        case lease::Effect::kFrame:
+          if (std::vector<char> b = frames::staged_frame(c->version, e.st); !b.empty()) io_.send(c, std::move(b));
+          if (e.terminal && lease::refusal(e.why))
+            std::printf("serve: req %llu: its image memory lease is refused (%s)\n", (unsigned long long)e.req,
+                        e.why == lease::Why::Unavailable ? "the media workers' memory limits cannot be set: 503" : "over the largest lease: 413");
+          break;
+        case lease::Effect::kWaitNote:
+          if (std::vector<char> b = frames::wait_frame(c->version, e.req, fe::kWaitLease, 0, "its image memory is being lent"); !b.empty())
+            io_.send(c, std::move(b));
+          break;
+        case lease::Effect::kSetE:
+          io_.set_granted_e(c, e.req, e.e);  // what the reader may read for it (0: nothing)
+          break;
+        case lease::Effect::kChargeBug:  // a kStage after its SUBMIT grew it: the request ends with an error (a reading one at its next unit)
+          std::printf("serve: BUG: req %llu: image memory asked for after the request began (kStage after its SUBMIT)\n", (unsigned long long)e.req);
+          if (c->pulls.fail(e.req, "image memory asked for after the request began")) io_.wake();  // else it waits for admission: ended there
+          break;
+        case lease::Effect::kReconciled:
+          if (std::vector<char> b = frames::reconciled_frame(c->version, e.reqs); !b.empty()) io_.send(c, std::move(b));
+          break;
+      }
+    }
+  }
+  // A request's end (done): its lease ends with it
+  void lease_close(const ConnP& c, uint64_t req) {
+    if (!o_.leases) return;
+    table_.request_end(conn_key(c), req);
+    apply_lease_effects();
+  }
+
+  // The leases' goals by the clock: tenant 2's size (what the book wants, never under what it grants; unused groups linger, and a shrink
+  // waits for the borrowers' limits) and the work areas' (taken when a request may encode or waits for them, kept while one may and for
+  // the linger after, then given back). Set from the loop's lease_tick and from a decoding run's pause check (lend_pause_due), so a
+  // linger that ends during a run of long replies begins its change then, not when the run next ends.
+  void lease_goals(double t) {
+    if (!o_.leases) return;
+    const uint64_t gb = m_.group_bytes();
+    const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
+    if (table_.book().waiting() == 0) media_one_ = false;  // no ask waits: the sum is the goal again
+    // the asks and, while a younger lease's ask waits beside an oldest one that is not final, what that one may still grow by (the room
+    // the grant keeps for it, lease.h kept_room): with it held the younger is granted after this change, not after the oldest request's
+    // SUBMIT. When the store has no room for it the goal falls to the first ask alone (media_one_) and the kept room makes the younger wait
+    const uint64_t asks = media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes() + table_.book().reserve_want();
+    const uint64_t want_g = model::lend::media_plan(memlimit::tenant_want(asks, table_.book().fe_largest(), g_limiter != nullptr), 0, 0, 1 << 30, gb).groups * gb;
+    if (want_g >= have) media_low_since_ = 0;
+    else if (media_low_since_ == 0) media_low_since_ = t;
+    const bool linger = want_g < have && t - media_low_since_ < kLeaseLingerMs / 1e3;
+    const memlimit::MediaSteer steer = memlimit::media_steer(have, linger ? have : want_g, g_limiter != nullptr, limit_hold_);
+    media_goal_mib_ = steer.goal_mib, media_limit_mib_ = steer.limit_mib;
+    if (table_.any_may_encode()) areas_low_since_ = 0;
+    else if (areas_low_since_ == 0) areas_low_since_ = t;
+    const int64_t area_mib = (int64_t)model::Model::vision_area_mib(), area_cur = tenant_size_mib(model::lend::kTenantWork);
+    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty(), m_.vision_state() == 1, areas_low_since_, t, kLeaseLingerMs / 1e3)) {
+      case lease::Areas::Take: work_goal_mib_ = area_mib; break;
+      case lease::Areas::GiveBack: work_goal_mib_ = 0; break;
+      case lease::Areas::Keep: work_goal_mib_ = area_cur; break;
+    }
+  }
+  // Whether the loop's lease_tick would grant a waiting ask now, or admit a request waiting in lease_wait_ (its lease and the work areas
+  // held, a charge bug to end it with, or cancelled): a decoding run pauses for it as for an arrival (lend_pause_due);
+  // else an image request waits for both until the decoders' run ends, which can be 74 s.
+  bool lease_due_now() {
+    if (!o_.leases) return false;
+    const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * m_.group_bytes();
+    {  // a kStage not taken yet that grows a lease a request waits on: the run pauses as for an arrival, and the loop takes it (lease_stages)
+      std::vector<ConnP> conns;
+      const std::vector<fe::Stage> v = io_.stages_waiting(&conns);
+      for (size_t i = 0; i < v.size(); ++i)
+        if (table_.stage_due(conn_key(conns[i]), v[i].req_id, lease::Size{v[i].f_bytes, v[i].e_bytes, v[i].w_bytes})) return true;
+    }
+    if (table_.book().grantable(g_limiter ? std::min(have, limit_cover_) : have)) return true;
+    // an ask waiting only for a raised limit: the side thread raised it already; its read-back comes with the next kCmdLimits, issued from
+    // the loop once due: the run pauses for it then
+    if (g_limiter && now_s() >= limits_at_ && table_.book().grantable(have)) return true;
+    for (Request& rq : lease_wait_) {
+      if (Io::cancelled(rq)) return true;
+      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
+      if (a != lease::Admit::Wait) return true;  // !id ||: its lease went, a charge bug, or it may go: the loop answers it
+    }
+    return false;
+  }
+  // Once a pass: the kStage and kReconcile frames answered in order, the gone connections' leases ended, the clock's bound, the limits,
+  // the asks the tenant now holds granted (the oldest lease first), the goals, and the requests whose lease is held admitted.
+  // The kStage frames read so far: from lease_tick, and from an admission whose request has no lease yet (its connection's kStages before
+  // its SUBMIT were read first: they are taken here before the request is judged)
+  void lease_stages() {
+    const double t = now_s();
+    for (Io::LeaseEv& ev : io_.take_stages()) {
+      const uint64_t k = conn_key(ev.c);
+      lease_conns_[k] = ev.c;
+      if (ev.reconcile) table_.reconcile(k, ev.reqs, t);
+      else table_.stage(k, ev.st.req_id, lease::Size{ev.st.f_bytes, ev.st.e_bytes, ev.st.w_bytes}, (ev.st.flags & fe::kStageFinal) != 0, t);
+    }
+    apply_lease_effects();
+  }
+  void lease_tick() {
+    if (!o_.leases) return;
+    const double t = now_s();
+    lease_stages();
+    for (auto it = lease_conns_.begin(); it != lease_conns_.end();) {  // a gone front-end's leases end, no frame (their E goes)
+      if (it->second->dead) {
+        table_.conn_dead(it->first);
+        apply_lease_effects();
+        it = lease_conns_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    table_.tick(t);  // a lease whose SUBMIT has not come in lease::kNoRequestS ends
+    apply_lease_effects();
+    // what tenant 2 holds and what the book wants, in whole groups (the limits below; its goal: lease_goals)
+    const uint64_t gb = m_.group_bytes();
+    const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
+    // the borrowers' limits (memlimit_client.h): every rank's raised to what tenant 2 holds and lowered before it shrinks (the target is
+    // the smaller of held and tenant 2's goal, which keeps its linger), once a second while anything is lent; a grant
+    // waits for every rank's limit to cover it, and a shrink goes no lower than what any rank's limit still holds
+    if (memlimit::down_reread_due(limiter_down_, table_.book().waiting() > 0, t, down_reread_at_))  // read the helpers again: refuse no ask for one that recovered
+      limits_at_ = t, down_reread_at_ = t;
+    if (g_limiter && (table_.open() > 0 || have > 0) && t >= limits_at_) {
+      limits_at_ = t + 1.0;
+      Cmd c{};
+      c.op = kCmdLimits;
+      c.pos0 = (int32_t)media_limit_mib_;
+      if (issue(c)) {
+        uint64_t all[4];
+        const lease::Book& bk = table_.book();  // rank 0's slice S from these (memlimit::node1_split)
+        run_limits(ring_, c, memlimit::Fe{bk.fe_want(), bk.fe_held(), bk.held_bytes(), bk.fe_largest()}, all);
+        limit_cover_ = ~0ull, limit_hold_ = 0;
+        int down = -1;
+        bool silent = false;
+        for (int r = 0; r < 4; ++r) {
+          if (memlimit::is_down(all[r])) {
+            down = down < 0 ? r : down;
+            silent = silent || all[r] == memlimit::kDownSilent;
+            continue;
+          }
+          limit_cover_ = std::min(limit_cover_, all[r]);
+          if (all[r] != ~0ull) limit_hold_ = std::max(limit_hold_, all[r]);
+        }
+        if (down >= 0) limit_cover_ = 0;
+        down_clock_.reading(down >= 0, silent, t);
+        down_since_ = down_clock_.since;
+        if ((down >= 0) != limiter_down_) {
+          limiter_down_ = down >= 0;
+          if (limiter_down_)
+            std::printf("serve: the media workers' memory limits cannot be set on rank %d (pico-memlimit answers no read, or refused a raise): "
+                        "the image requests waiting for memory are refused until it answers\n", down);
+          else
+            std::printf("serve: the media workers' memory limits can be set again on every rank\n");
+        }
+      }
+    }
+    if (limiter_down_) table_.unavailable(t, down_since_);  // a down helper refuses what waits on it (503); no group is lent for it
+    const uint64_t lendable = g_limiter ? std::min(have, limit_cover_) : have;
+    table_.grant(lendable);
+    apply_lease_effects();
+    lease_goals(t);
+    m_.tenant_mark_idle(model::lend::kTenantWork, !table_.any_may_encode());
+    for (size_t i = 0; i < lease_wait_.size();) {  // a request whose lease and areas are held now goes to be admitted, or to end
+      Request& rq = lease_wait_[i];
+      const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
+      if (Io::cancelled(rq) || a != lease::Admit::Wait) {  // admitted, or ended at admission (no lease, a charge bug, E too small)
+        ready_.push_back(std::move(rq));
+        lease_wait_.erase(lease_wait_.begin() + (long)i);
+      } else {
+        wait_say(rq, fe::kWaitLease, "its image memory is being lent");
+        ++i;
+      }
+    }
+    m_.tenant_mark_idle(model::lend::kTenantMedia, table_.open() == 0);
+  }
+  double limits_at_ = 0;                          // the next kCmdLimits (at most one a second)
+  uint64_t limit_cover_ = ~0ull, limit_hold_ = 0;  // the tenant-2 bytes every rank's limit covers / the most any still holds
+  static constexpr uint32_t kLeaseLingerMs = 30000;  // unused lent groups stay this long for the next image request (Caps.linger_ms)
+  lease::Table table_{o_.lease_max_bytes};    // every lease, one state machine (lease_table.h)
+  std::map<uint64_t, ConnP> lease_conns_;      // the connections that staged: a key's ConnP for the table's effects; gone when dead
+  std::deque<Request> lease_wait_;  // pixel requests whose lease is not held yet (admit)
+  int64_t media_goal_mib_ = 0;      // tenant 2's size the server steers to (lend_tick)
+  int64_t media_limit_mib_ = 0;     // the borrowers' limits' target (kCmdLimits): tenant 2's size wanted, at most what it holds
+  bool media_one_ = false;          // the sum of the asks found no room: tenant 2 steers to the first waiting ask until none waits
+  bool limiter_down_ = false;       // a rank's pico-memlimit is down (memlimit::kDown): the waiting asks are refused
+  double down_since_ = 0;           // when it went down (the 503 counts from it as well as from the ask's wait): down_clock_.since
+  memlimit::DownClock down_clock_;  // the helpers' down time across the gathers of the limits
+  double down_reread_at_ = 0;       // the last forced gather of the limits while it is down
+  double media_low_since_ = 0, media_next_ = 0;
+  int64_t work_goal_mib_ = -1;      // tenant 3's size the server steers to with --leases (-1: not steered)
+  double areas_low_since_ = 0, work_next_ = 0;
   int64_t tenant_goal_mib_ = -1, tenant_set_groups_ = -1;  // a test build's dummy tenant 15: the size the server steers to (-1: none), and CONFIG's groups
   uint64_t tenant_gen_ = 1;
   double tenant_next_ = 0;
@@ -5602,11 +6929,17 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
     if (!idsfile::ensure_dir(o.ids_dir, &why)) die("serve: the ids directory: %s", why.c_str());
     std::printf("serve: ids files: %s (%s)\n", o.ids_dir.c_str(), adopted ? ("adopted from " + disk_dir + "/ids").c_str() : had ? "existing" : "new");
   }
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.frame_stage_bytes);
+  frames::LeaseCaps lc;  // protocol 9's Caps fields (all 0 with leases off: a front-end of 9 then stages nothing)
+  if (o.leases) {
+    lc.lease_max_bytes = o.lease_max_bytes, lc.lease_unit_bytes = m.pool_stats().number_bytes, lc.pull_window_bytes = pull::kWindowBytes;
+    lc.text_frame_max_bytes = lease::text_frame_max((uint64_t)o.max_ctx), lc.linger_ms = 30000;
+  }
+  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.frame_stage_bytes, o.max_image_rows, lc);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   Server s(m, ring, wd, o, io, budget);
   s.load_kept();
+  s.publish_held();
   s.sweep_ids();
   s.loop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());

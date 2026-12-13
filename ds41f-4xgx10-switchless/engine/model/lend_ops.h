@@ -15,6 +15,7 @@ struct Model::Impl::LendOps {
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   // The room is made first (the pool's own eviction of stored conversations), then what still sits in the cut is moved below it.
   bool vacate(size_t top) {
+    // no wait for the encoder beside decode: it writes only its own output slots, and the engine copies its rows in at a job's end
     const bool busy = m.core->vacate((uint32_t)top) != 0;
     if (busy) m.lend_line(false);
     return busy;

@@ -13,14 +13,13 @@
 #   engine/server/service.sh forget    # the kept sessions gone on every box, and dsfront's saved table
 #                                      # (not while it runs: stop --forget stops it first)
 # Settings, from the environment of start (written to run/settings, which status and stop read):
-#   DSGB10_ADDR, DSGB10_PORT  the front-end's addresses and port: 127.0.0.1 and 18893, a test port. One
-#                             or more IPv4 addresses, separated by spaces or commas ("127.0.0.1 <private
-#                             address>": loopback, and the box's address on a private network), each a
-#                             specific one, never 0.0.0.0 (HTTP stays off public interfaces). Port 8888 is
-#                             the production endpoint: only with
-#                             DSGB10_PROD=1
-#   DSGB10_KEY_FILE           the API key, which dsfront reads from this file (mode 600):
-#                             ~/dsgb10-data/dev-api-key. It is never on a command line
+#   DSGB10_ADDR, DSGB10_PORT  the front-end's addresses and port: 127.0.0.1 and 18893. One or more IPv4
+#                             addresses, separated by spaces or commas ("127.0.0.1 <private address>":
+#                             loopback, and the box's address on a private network), each a specific one,
+#                             never 0.0.0.0 (HTTP stays off public interfaces). Port 8888 needs
+#                             DSGB10_PROD=1, so a test instance never takes it by mistake
+#   DSGB10_KEY_FILE           the API key, which dsfront reads from this file (mode 600; default
+#                             ~/dsgb10-data/dev-api-key). It is never on a command line
 #   DSGB10_ENGINE_ARGS        the engine's arguments after --mode serve --socket <run/engine.sock>:
 #                             none by default: serve's defaults are the served configuration (server/served.h); name a
 #                             setting here only to change it (a smaller --max-ctx, another --pool-free-gib)
@@ -44,14 +43,14 @@
 # The boxes, from the environment of every command: FLEET, the fleet file (default fleet/homelab.conf;
 # ringlock.sh): the workers (RANK<r>_SSH), the service's directory (SERVICE_DIR), each rank's files; it is
 # installed beside the frozen engine as bin/fleet.conf on every box, where the engine reads it.
-# Files: SERVICE_DIR/{bin,logs} (~/dsgb10/service here) on every box; on rank 0 also run/ (mode 700: the
+# Files: SERVICE_DIR/{bin,logs} on every box; on rank 0 also run/ (mode 700: the
 # engine's socket, dsfront's admin socket, pids, state, settings). Logs: logs/service.log (the
 # supervisor), rank.0.log and front.log on rank 0, rank.<r>.log on each worker; rotated at every (re)start
 # and, on rank 0, once over LOG_MIB (64); KEEP (5). Kept sessions, mode 600 in directories of mode 700:
 # rank<r>.service.spill and .index in the engine's spill directory on every box (the fleet's
-# RANK<r>_SPILL: /data/dsgb10/spill on rank 0, ~/dsgb10/spill on the others), server.service.index (the
-# sessions' token histories) beside rank 0's; and run/front.table, dsfront's session table (the
-# conversations' text), saved at its stop; forget removes them.
+# RANK<r>_SPILL), server.service.index (the sessions' token histories) beside rank 0's; and
+# run/front.table, dsfront's session table (hashes and counts, no text), saved at its stop; forget
+# removes them.
 # A test instance, from the environment of every command: DSGB10_MOCK=1 runs dsfront's mock engine in
 # place of the four ranks, on rank 0 alone, and touches no rank, worker or page cache; it needs its own
 # DSGB10_HOME (in place of SERVICE_DIR), DSGB10_PORT and RING_LOCK (tests/yield_test.sh).

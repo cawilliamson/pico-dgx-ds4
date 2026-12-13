@@ -60,13 +60,14 @@ inline int ext_pick(const std::vector<int>& outs) {
 // The standstill's pick: the flight whose conversation holds the most numbers (`held` in rotation order, the flights that wait for an
 // extension); ties go to the last in the rotation; -1: none. A request alone, or no disk tier, parks nothing: one flight alone has
 // nobody to leave room for, and without a disk tier there is nowhere to put it. PICO_OLD_RULES: the rule before the park, the
-// largest of them whatever the count of flights and the tier.
-inline int park_pick(const std::vector<int>& held, bool disk_tier) {
+// largest of them whatever the count of flights and the tier. `reader_waits`: a begun prompt read waits for the store's room for its
+// image rows: it is someone to leave room for, so one waiter is enough (the reader itself cannot be parked halfway).
+inline int park_pick(const std::vector<int>& held, bool disk_tier, bool reader_waits = false) {
 #ifdef PICO_OLD_RULES
-  (void)disk_tier;
+  (void)disk_tier, (void)reader_waits;
   return ext_pick(held);
 #else
-  if (!disk_tier || held.size() < 2) return -1;
+  if (!disk_tier || held.size() < (reader_waits ? 1u : 2u)) return -1;
   int best = -1;
   for (int i = 0; i < (int)held.size(); ++i)
     if (best < 0 || held[i] >= held[best]) best = i;
@@ -75,13 +76,15 @@ inline int park_pick(const std::vector<int>& held, bool disk_tier) {
 }
 // Whether a parked flight may come back now: no flight that holds a line waited for an extension in the last pass (`ext_waiters`), and the
 // pool can hold the flight's whole need (`pool_holds`, the count admission uses). Without this a parked request would take back
-// its own freed numbers in the next pass and the standstill would return. PICO_OLD_RULES: always.
-inline bool park_may_resume(int ext_waiters, bool pool_holds) {
+// its own freed numbers in the next pass and the standstill would return. `reader_waits`: a begun prompt read waits for the store's room
+// for its image rows: the parked flight stays parked until it has it (else the numbers the park freed go back before the reader's
+// next try). PICO_OLD_RULES: always.
+inline bool park_may_resume(int ext_waiters, bool pool_holds, bool reader_waits = false) {
 #ifdef PICO_OLD_RULES
-  (void)ext_waiters, (void)pool_holds;
+  (void)ext_waiters, (void)pool_holds, (void)reader_waits;
   return true;
 #else
-  return ext_waiters == 0 && pool_holds;
+  return ext_waiters == 0 && !reader_waits && pool_holds;
 #endif
 }
 // Whether the standstill that has held for `held_s` parks a request now: it has held 2 s and none was parked in the last 2 s. (PICO_OLD_RULES: never.)
@@ -148,6 +151,19 @@ inline bool split_names_live(bool in_flight, bool paused) {
 inline bool unreserve_at_finish() {
 #ifdef PICO_OLD_RULES
   return false;  // without the rule: finish() issues kStSave only, and the reservation stays until the line is released
+#else
+  return true;
+#endif
+}
+
+// Whether finish() releases the line's reservation before it takes the end bookmark, in the same command. The end bookmark's take must
+// leave every unheld reservation covered, and the line's own is dead by then (its request is over): counted, it stands against the
+// bookmark's few numbers on a full store: the bookmark is refused (or the conversation's own window bookmarks leave memory for it), where
+// the reservation's numbers were free one operation later. park() releases first for the same reason.
+// PICO_OLD_RULES: the bookmark first.
+inline bool unreserve_before_end_bookmark() {
+#ifdef PICO_OLD_RULES
+  return false;
 #else
   return true;
 #endif
@@ -287,6 +303,64 @@ inline int run_snaps(int pos0, int max_new, int every, int slack) {
   const int64_t end = (int64_t)pos0 + max_new + slack;
   const int64_t n = end / every - (int64_t)pos0 / every;
   return n > 0 ? (int)n : 0;
+}
+
+// The numbers a consumer's command copies first, of the cache at rest that has no copy on the SSD yet: what the consumer still lacks after
+// the spare numbers and the cache that is already copied (`clean`), never more than there is (`uncopied`). 0: nothing to copy, or nothing
+// lacking. The copy is made in the consumer's own pause and the numbers are then taken by bookkeeping (Server::give_back). The older rule:
+// 0 always (uncopied cache was not counted: lines were detached and the prefill's second set sent back instead).
+inline int64_t copy_need(int64_t want, int64_t spare, int64_t clean, int64_t uncopied) {
+#ifdef PICO_OLD_RULES
+  (void)want, (void)spare, (void)clean, (void)uncopied;
+  return 0;
+#else
+  const int64_t lack = want - spare - clean;
+  return lack <= 0 || uncopied <= 0 ? 0 : std::min(lack, uncopied);
+#endif
+}
+
+// The sessions the copy's command names so that the store leaves them alone: the consumer's own conversation and its fork base. The
+// consumer's lack is counted without them, so a copy of their pieces would give it nothing (and they may well be the least recently used:
+// a conversation that returns after a pause). The older rule: none named, the copy took the least recently used of all.
+inline std::vector<int> copy_pins(const std::vector<int>& own) {
+#ifdef PICO_OLD_RULES
+  (void)own;
+  return {};
+#else
+  return own;
+#endif
+}
+
+// How much one copy command is asked to free. A consumer that would otherwise wait or fail (`waits`) has exactly its lack copied. A bookmark's
+// room is asked before every decoding run and is best effort: copying only its few numbers would put a copy's pause before every run on a
+// store of uncopied cache, so a batch of kBookmarkBatch numbers is copied (never more than there is) and the next runs find copied cache:
+// at most one such pause per kBookmarkBatch numbers of bookmark room taken. The older rule: the lack, every time.
+constexpr int64_t kBookmarkBatch = 32;
+inline int64_t copy_batch(int64_t need, int64_t uncopied, bool waits) {
+#ifdef PICO_OLD_RULES
+  (void)uncopied, (void)waits;
+  return need;
+#else
+  if (need <= 0 || waits) return need;
+  return std::min(uncopied, std::max(need, kBookmarkBatch));
+#endif
+}
+
+// The positions of an entry a decoding run can write before it ends, for the room its bookmarks are asked: with a step limit (the turn rule's
+// turn_steps) the steps times the most positions a step accepts; with none, kRunHorizonSnaps bookmarks' worth (a run that goes on past them takes
+// its later bookmarks from the numbers that are free then, as a run whose room was refused does). Never more than the entry's max_new.
+// The older rule: max_new itself, the whole reply's bookmarks asked again at every run (measured under an agent load: 357 idle lines detached for them, and the
+// prefill's second set sent back 898 times).
+constexpr int kRunHorizonSnaps = 2;
+inline int run_reach(int max_new, int turn_steps, int per_step, int every) {
+#ifdef PICO_OLD_RULES
+  (void)turn_steps, (void)per_step, (void)every;
+  return max_new;
+#else
+  if (max_new <= 0) return 0;
+  const int64_t r = turn_steps > 0 ? (int64_t)turn_steps * std::max(1, per_step) : (int64_t)kRunHorizonSnaps * std::max(1, every);
+  return (int)std::min<int64_t>(max_new, r);
+#endif
 }
 
 }  // namespace reclaim

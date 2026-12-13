@@ -148,12 +148,18 @@ do_install() {
   install -m 644 "$here/pico-engine.service" "$HOME/.config/systemd/user/pico-engine.service"
   install -m 644 "$here/pico-front.service" "$HOME/.config/systemd/user/pico-front.service"
   install -m 644 "$here/pico-media.service" "$HOME/.config/systemd/user/pico-media.service"
+  # the memory-limit helper (images: the engine moves the media worker's and dsfront's limits through it), and on this Spark,
+  # rank 0's, its config with dsfront's range; an existing config is kept
+  install -m 755 "$here/pico-memlimit/pico_memlimit.py" "$BIN/pico_memlimit.py"
+  install -m 644 "$here/pico-memlimit.service" "$HOME/.config/systemd/user/pico-memlimit.service"
+  # the socket in $HOME, where the engine's served --memlimit-socket (~/dsgb10/run/pico-memlimit.sock) looks
+  [ -r "$PICO/pico-memlimit.json" ] || sed "s|<home>|$HOME|g" "$here/pico-memlimit.rank0.json.example" > "$PICO/pico-memlimit.json"
   systemctl --user daemon-reload
   log "installed in $BIN and ~/.config/systemd/user (enabled: none, started: none)"
 }
 
 status() {
-  systemctl --user --no-pager status pico-engine.service pico-front.service pico-media.service | sed -n '1,40p'
+  systemctl --user --no-pager status pico-engine.service pico-front.service pico-media.service pico-memlimit.service | sed -n '1,40p'
 }
 
 case "${1:-}" in

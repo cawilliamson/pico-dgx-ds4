@@ -1,17 +1,19 @@
-# ~/.config/systemd/user/pico-media.service. The media worker: reads images and clips into pixels for the front-end.
-# No model, no GPU; host networking, read-only root, no capabilities, 512 MiB with no swap.
+# User unit, one per Spark. The media worker: decodes images and clips into pixels. No model, no GPU.
 [Unit]
 Description=pico media worker: images and clips read into pixels
 After=docker.service network-online.target
 
 [Service]
 Type=exec
-EnvironmentFile=%h/dsgb10/pico.env
-# the last run's container stays until this start (its logs and exit), then goes
+# defaults; pico.env overrides. MEDIA_IDLE_MIB is the memory between requests; pico-memlimit raises it per lease.
+Environment=MEDIA_HOST=127.0.0.1 MEDIA_IDLE_MIB=128 MEDIA_DECODES=3 MEDIA_PIXEL_DECODES=2 MEDIA_FETCHES=16 MEDIA_FETCHES_PER_REQUEST=2 MEDIA_ALLOW= MEDIA_CPUS=1-4 MEDIA_MAX_SIDE=8192
+# rank 0's settings (pico.env), then this Spark's own (media.env: MEDIA_HOST, MEDIA_ALLOW, MODEL_SNAPSHOT, MEDIA_IMAGE; written by
+# deploy/setup.sh on every Spark, read after, so it wins)
+EnvironmentFile=-%h/dsgb10/pico.env
+EnvironmentFile=-%h/dsgb10/media.env
 ExecStartPre=-/usr/bin/docker rm -f pico-media
-# --memory and --memory-swap are the engine's --media-mib (512); the only mount is the checkpoint's config.json, where the
-# worker reads its vision settings; the front-end reaches it at 127.0.0.1:18951 (--media-addr in FRONT_ARGS)
-ExecStart=/usr/bin/docker run --name pico-media --net=host --memory=512m --memory-swap=512m --read-only --tmpfs /tmp:rw,size=192m --cap-drop=ALL --security-opt=no-new-privileges -v ${MODEL_SNAPSHOT}/inference/config.json:/model/inference/config.json:ro ${MEDIA_IMAGE} --host 127.0.0.1 --port 18951 --max-images 100
+# memory starts at the idle line; private cgroup namespace; first to be OOM-killed
+ExecStart=/usr/bin/docker run --name pico-media --net=host --memory=${MEDIA_IDLE_MIB}m --memory-swap=${MEDIA_IDLE_MIB}m --cgroupns=private --oom-score-adj=1000 --cpuset-cpus=${MEDIA_CPUS} --read-only --tmpfs /tmp:rw,size=192m --cap-drop=ALL --security-opt=no-new-privileges -v ${MODEL_SNAPSHOT}/inference/config.json:/model/inference/config.json:ro ${MEDIA_IMAGE} --host ${MEDIA_HOST} --port 18951 --max-images 600 --decodes ${MEDIA_DECODES} --pixel-decodes ${MEDIA_PIXEL_DECODES} --fetches ${MEDIA_FETCHES} --fetches-per-request ${MEDIA_FETCHES_PER_REQUEST} --allow=${MEDIA_ALLOW} --max-side ${MEDIA_MAX_SIDE} --idle-mib ${MEDIA_IDLE_MIB}
 ExecStop=/usr/bin/docker stop -t 10 pico-media
 Restart=always
 RestartSec=10s

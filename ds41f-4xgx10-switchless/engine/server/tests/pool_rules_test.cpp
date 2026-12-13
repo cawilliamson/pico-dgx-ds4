@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "../../model/lend.h"
 #include "../../model/pool_rules.h"
 
 namespace {
@@ -253,6 +254,59 @@ int main() {
   {
     const uint64_t need = rules::need_min_numbers(1280, 14, 38, 15);
     check(need == 1280 + 29 * 64 + 38, "one conversation of 4M positions, 14 Engram groups, one image request and a 15-group window");
+    // the image encoder's work areas (two groups, 356 MiB of 2.78 MiB numbers) are in the floor: they leave the pool after the check
+    const uint64_t nb = 2916352;
+    check(rules::work_groups(356ull << 20, nb) == 2 && rules::work_groups(0, nb) == 0 && rules::work_groups(1, nb) == 1,
+          "the work area's groups: 356 MiB is two groups of 64 numbers of 2.78 MiB");
+    check(rules::need_min_numbers(42, 0, 135, 0, 2) == 42 + 135 + 2 * 64,
+          "start floor: the encoder's two work-area groups are counted (one --max-ctx line, one image request, the work area)");
+    // every tenant leaves one conversation and, with vision weights, one largest image request's rows
+    check(rules::lend_keep(42, 135, true) == 42 + 135 && rules::lend_keep(42, 135, false) == 42,
+          "start floor: the pool's tenants leave the image term too when vision weights are loaded (not without)");
+    // --engram-cache-mib 0 beside a display reservation: no wrap-round
+    check(rules::engram_ordinary_bytes(0, 1792ull << 20) == 0 && rules::engram_ordinary_bytes(4096, 1792ull << 20) == (4096ull - 1792) << 20,
+          "start floor: the Engram cache's ordinary bytes never go below 0 (--engram-cache-mib 0 with a display reservation)");
+    // the required groups as the pool lends them (lend::max_total_groups: the store's whole groups, a guard of 2 numbers). A store of 224
+    // numbers (--pool-tokens), 85 every tenant leaves (one 128K conversation, 40, and 45 of image rows), a two-group work area:
+    // need_min_numbers alone reads 42 + 128 + 45 = 215 and passes, yet the lend gives one group (status 4, no image encoder)
+    check(model::lend::max_total_groups(224, 85) == 1 && rules::need_min_numbers(42, 0, 45, 0, 2) <= 224,
+          "premise: the lend gives one group of a 224-number store beside 85, and the numbers' floor passes it");
+    check(rules::tenant_floor_numbers(85, 2) > 224,
+          "start floor: a store of 224 numbers is under the floor of a two-group work area beside 85 numbers");
+    // the image set's maxima K: the work areas and one largest lease, each in whole groups
+    {
+      const uint64_t gb = 64 * nb;  // 178 MiB
+      check(rules::image_keep_groups(392ull << 20, 1434ull << 20, nb) == 3 + 9,
+            "K = the work areas' 3 groups (392 MiB) + one largest lease's 9 groups (1,434 MiB)");
+      check(rules::image_keep_groups(392ull << 20, 0, nb) == 3 && rules::image_keep_groups(0, 0, nb) == 0 && rules::image_keep_groups(0, gb, nb) == 1,
+            "K's parts in whole groups: no lease, no vision weights, a lease of exactly one group");
+      check(rules::engram_start_groups(40, 100, 12) == 40 && rules::engram_start_groups(200, 100, 12) == 88 && rules::engram_start_groups(200, 10, 12) == 0,
+            "the Engram cache's start size is its setting cut to the room less K, never below 0");
+      rules::FloorTerms t;
+      t.store = 300, t.need = 1100, t.max_ctx = 131072, t.conversation = 42, t.engram_groups = 1, t.image_numbers = 45, t.work_groups = 3, t.lease_groups = 9,
+      t.room_whole = 87;
+      const std::string why = rules::floor_refusal(t);
+      check(why.find("the image set's maxima (12 groups: the encoder's work areas 3 and one largest lease 9)") != std::string::npos,
+            ("the refusal names the image set's maxima K and its two parts [" + why + "]").c_str());
+      check(why.find("--lease-max-mib") != std::string::npos, "and says which setting lowers the lease part");
+      check(why.rfind("the start is refused: the store of 300 numbers", 0) == 0 && why.find("(1100 numbers") != std::string::npos,
+            "the refusal begins with the store and names the floor");
+      // the floor with K: one conversation, the rows, the Engram cache, the windows and K as the pool lends them
+      check(rules::need_min_numbers(42, 1, 45, 0, 12) == 42 + 45 + 13 * 64 && rules::tenant_floor_numbers(87, 12) == (87 + 2 + 12 * 64 + 63) / 64 * 64,
+            "the floor counts K as required groups (need_min_numbers and tenant_floor_numbers with K in the work areas' place)");
+    }
+    bool same = true;
+    uint64_t bad_store = 0, bad_room = 0, bad_g = 0;
+    for (uint64_t room : {40ull, 85ull, 177ull, 1415ull})
+      for (uint64_t g = 0; g <= 4; ++g)
+        for (uint64_t st = 0; st <= 2200; ++st) {
+          const bool floor_ok = st >= rules::tenant_floor_numbers(room, g);
+          const bool lend_ok = g == 0 || (uint64_t)model::lend::max_total_groups(st, room) >= g;
+          if (floor_ok != lend_ok && same) same = false, bad_store = st, bad_room = room, bad_g = g;
+        }
+    check(same, ("start floor: the floor and the lend agree on every store 0-2200 for 0-4 groups beside 40, 85, 177, 1415 numbers"
+                 " (first difference: store " + std::to_string(bad_store) + ", room " + std::to_string(bad_room) + ", groups " +
+                 std::to_string(bad_g) + ")").c_str());
     rules::Ledger A[4];
     caps(A, 0, 0);
     const rules::StoreCheck ok = rules::store_check(A, need + 1, need);
@@ -308,6 +362,11 @@ int main() {
     {
       check(rules::image_process_cap(true, 1260, 512) == 512 * MiB, "red: with vision weights the image-process line is the media worker's cap (--media-mib)");
       check(rules::image_process_cap(false, 1260, 512) == 1260 * MiB, "without vision weights the line is the encoder container's cap");
+      // with leases and the helper the worker holds only its idle line outside the store; each request's share W is lent from the store
+      // with its lease (tenant 2), and the helper raises the worker's limit by what tenant 2 lends
+      check(rules::image_process_cap(true, 1260, 2048, 128) == 128 * MiB, "red: with leases and the helper the media worker's line is its idle line, not its container's cap");
+      check(rules::image_process_cap(true, 1260, 2048, 0) == 2048 * MiB, "red: without leases it is its container's cap (--media-mib)");
+      check(rules::image_process_cap(false, 1260, 2048, 128) == 1260 * MiB, "without vision weights the encoder container's cap, whatever the leases");
       rules::Ledger zero[4], media[4];
       for (int r = 0; r < 4; ++r) zero[r] = media[r] = skew[r];
       zero[0].set(kEncoder, rules::image_process_cap(true, 1260, 0), 0, false);

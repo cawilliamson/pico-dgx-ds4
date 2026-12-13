@@ -13,7 +13,7 @@ import numpy as np
 
 
 def load_tokenizer():
-    """Return the /models tokenizer, or None when it isn't available."""
+    """Load the tokenizer for token-level comparisons, or None if it can't be loaded."""
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained("/models")

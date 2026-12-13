@@ -1,5 +1,5 @@
 //! Video content parts become timestamped image parts before the normal chat encoding.
-use crate::vision::{exchange, MAX_IMAGES};
+use crate::vision::{exchange, MAX_CLIP_FRAMES, MAX_IMAGES};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -22,8 +22,8 @@ fn record(p: &Value) -> Result<Value, String> {
         return Err(invalid("video part needs a URL or base64 data"));
     }
     if let Some(n) = r.get("max_frames").or_else(|| p.get("max_frames")).cloned() {
-        if !n.as_u64().map_or(false, |n| (1..=MAX_IMAGES as u64).contains(&n)) {
-            return Err(invalid("max_frames must be an integer between 1 and 100"));
+        if !n.as_u64().map_or(false, |n| (1..=MAX_CLIP_FRAMES as u64).contains(&n)) {
+            return Err(invalid(&format!("max_frames must be an integer between 1 and {MAX_CLIP_FRAMES}")));
         }
         r["max_frames"] = n;
     }
@@ -93,7 +93,30 @@ fn replace(content: &mut Value, parts: &mut std::vec::IntoIter<Vec<Value>>) {
     }
 }
 
-pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
+/// The longest side of a clip's frame (tools/vision/video_frames.py: `thumbnail((768, 768))`).
+pub const FRAME_SIDE: usize = 768;
+/// The most JSON a clip call's answer may carry: its frames are data URLs inside it, MAX_CLIP_FRAMES of them, each a JPEG of at most
+/// FRAME_SIDE x FRAME_SIDE, never larger than its raw RGB (q85: far smaller), in base64, with room for its timestamp.
+pub const MAX_CLIP_REPLY: usize = MAX_CLIP_FRAMES * (FRAME_SIDE * FRAME_SIDE * 4 + 1024); // raw RGB s*s*3 bytes = s*s*4 in base64
+
+/// A clip call as the workers take it: the request's key first.
+#[derive(serde::Serialize)]
+struct VideosCall<'a> {
+    req: u64,
+    videos: &'a [Value],
+    frame_budget: usize,
+    /// protocol 9: the request's lease and the clip call's charge (charge.rs CLIP: the worker charges a clip call by it)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease: Option<crate::vision::LeaseField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    charge: Option<u64>,
+}
+
+/// The request's video clips decoded into frames, each an image part in its clip's place. `max_images`: the images and frames the
+/// request may carry on its path (server.rs `image_limit`: 100 on the whole-frame paths, up to 600 when the engine pulls them).
+/// Under protocol 9 (`lease`) the clip call goes under the request's lease: W grown to a clip's charge before it goes (a worker at its
+/// idle line has no room for an unleased decode), and F for its answer (MAX_CLIP_REPLY while it comes, then what came).
+pub async fn expand(req: &mut Value, addr: Option<&str>, max_images: usize, workers: Option<&std::sync::Arc<crate::vision::Workers>>, lease: Option<&std::sync::Arc<crate::lease::Lease>>) -> Result<(), String> {
     let Some(messages) = req.get("messages").and_then(Value::as_array) else { return Ok(()) };
     let (mut videos, mut images) = (Vec::new(), 0);
     for m in messages {
@@ -106,12 +129,39 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
-    let budget = MAX_IMAGES.saturating_sub(images);
+    // a request's clips give at most MAX_CLIP_FRAMES frames (ours; DeepSeek takes no video), and its images and frames together are at
+    // most its path's own limit (DeepSeek's 600 when the engine pulls them, the whole frame's 100 otherwise)
+    let max_images = max_images.min(MAX_IMAGES);
+    let budget = MAX_CLIP_FRAMES.min(max_images.saturating_sub(images));
     if videos.len() > budget {
-        return Err(invalid("at most 100 images and video frames combined per request"));
+        return Err(invalid(&format!("at most {max_images} images and video frames combined per request, {MAX_CLIP_FRAMES} of them video frames")));
     }
     let timeout = Duration::from_secs(90 + 80 * videos.len() as u64);
-    let (reply, _) = exchange(addr, &json!({"videos": videos, "frame_budget": budget}), timeout, 0).await?;
+    // with media workers, the clips go to them like any image call (named by their request, spread, a worker that does not answer
+    // skipped); else to the one address (the encoder container)
+    let (reply, _) = match workers.filter(|w| !w.is_empty()) {
+        Some(w) => {
+            let load = w.load();
+            let (lease_field, charge) = match lease {
+                Some(l) => {
+                    l.reaches(w);
+                    l.add_f(MAX_CLIP_REPLY as i64).await?;
+                    l.need_w(crate::charge::CLIP).await?;
+                    (Some(crate::vision::LeaseField { id: l.req_id, w: l.w() }), Some(crate::charge::CLIP))
+                }
+                None => (None, None),
+            };
+            let call = VideosCall { req: load.id(), videos: &videos, frame_budget: budget, lease: lease_field, charge };
+            let got = w.call_with(&load, &call, crate::vision::RawPart::None, timeout, MAX_CLIP_REPLY, 0).await;
+            if let Some(l) = lease {
+                // F holds what came (the answer's JSON until its frames are the request's records), not the most it could be
+                let came = got.as_ref().map_or(0, |(v, d)| v.to_string().len() + d.len());
+                l.add_f(came as i64 - MAX_CLIP_REPLY as i64).await?;
+            }
+            got?
+        }
+        None => exchange(addr, &json!({"videos": videos, "frame_budget": budget}), timeout, 0).await?,
+    };
     let mut parts = replacements(&reply, videos.len(), budget)?.into_iter();
     for m in req["messages"].as_array_mut().unwrap() {
         replace(&mut m["content"], &mut parts);
@@ -127,7 +177,7 @@ mod tests {
     fn sources_and_limits() {
         assert_eq!(record(&json!({"type":"video_url","video_url":"https://example.com/a.mp4"})).unwrap()["url"], "https://example.com/a.mp4");
         assert_eq!(record(&json!({"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA","max_frames":3}})).unwrap()["max_frames"], 3);
-        for n in [json!(0), json!(101), json!(true), json!(1.5)] {
+        for n in [json!(0), json!(101), json!(true), json!(1.5)] {  // a clip's frames: 1 to MAX_CLIP_FRAMES (100)
             assert!(record(&json!({"type":"video_url","video_url":{"url":"x","max_frames":n}})).is_err());
         }
         assert!(record(&json!({"type":"video_url"})).is_err());
@@ -146,11 +196,11 @@ mod tests {
         assert!(replacements(&reply, 1, 1).is_err());
     }
 
-    /// A clip's frames are held against the rows in flight (--max-image-rows-in-flight) like still
-    /// images, 1100 rows a frame until the encoder has said what they take; text is not counted.
+    /// A clip's frames are image records like still images: a request of them is taken with no cap of rows or requests in flight
+    /// (DeepSeek's limits bound it, the engine's admission decides when it runs; nothing refuses it), and text holds no image share.
     #[test]
-    fn video_frames_count_against_the_rows_in_flight() {
-        use crate::server::hold_image_rows;
+    fn video_frames_are_held_like_images_with_no_cap_of_rows_in_flight() {
+        use crate::server::hold_images;
         use crate::server::tests::{chat_images, prepared};
         let frames: Vec<Value> = (0..8).map(|i| json!({"timestamp": i as f64, "url": "data:image/jpeg;base64,AA"})).collect();
         let reply = json!({"ok": true, "videos": [{"duration": 8.0, "frames": frames}]});
@@ -160,22 +210,75 @@ mod tests {
         replace(&mut content, &mut parts);
         let mut cfg = crate::server::tests::cfg();
         cfg.vision_addr = Some("127.0.0.1:18950".into());
-        let budget = crate::vision::RowsInFlight::new(2 * 9 * 1100);
+        let mem = crate::vision::ImageMemory::new();
         let request = json!({"messages": [{"role": "user", "content": content}]});
         // the chat route renders the frames and the still as nine image records, held like any request's images
         let images = chat_images(&cfg, &request).unwrap();
         assert_eq!(images.len(), 9, "8 frames and the still");
-        let mut a = prepared(images.len());
-        assert!(hold_image_rows(&cfg, &budget, &mut a).is_ok());
-        assert_eq!(budget.in_flight(), 9 * 1100);
-        let mut b = prepared(images.len());
-        assert!(hold_image_rows(&cfg, &budget, &mut b).is_ok());
-        // a third clip does not fit while the two are in flight: 429 with the frames named
-        let mut c = prepared(images.len());
-        let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
-        assert!(refusal.contains("9 images and video frames may take up to 9900"), "{refusal}");
-        drop(a);
-        assert!(hold_image_rows(&cfg, &budget, &mut c).is_ok());
+        let held: Vec<_> = (0..20)
+            .map(|_| {
+                let mut a = prepared(images.len());
+                hold_images(&mem, &mut a);
+                assert!(a.image_held.is_some(), "no cap of rows in flight: twenty such requests are all taken");
+                a
+            })
+            .collect();
+        let mut text = prepared(0);
+        hold_images(&mem, &mut text);
+        assert!(text.image_held.is_none(), "text holds no image share");
+        drop(held);
+    }
+
+    /// A clip's answer carries its frames in its JSON (up to 100 frames of up to 768 px as data URLs): a clip of 100
+    /// large frames (about 20 MB of JSON) is taken through the workers, as it was by the one address.
+    #[tokio::test]
+    async fn a_clip_of_100_large_frames_is_taken_through_the_workers() {
+        let frames: Vec<Value> = (0..100).map(|i| json!({"timestamp": i as f64, "url": format!("data:image/jpeg;base64,{}", "A".repeat(200_000))})).collect();
+        let reply = json!({"ok": true, "videos": [{"duration": 100.0, "frames": frames}]}).to_string().into_bytes();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut n4 = [0u8; 4];
+            s.read_exact(&mut n4).await.unwrap();
+            let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            let mut out = (reply.len() as u32).to_le_bytes().to_vec();
+            out.extend(&reply);
+            out.extend(0u64.to_le_bytes());
+            let _ = s.write_all(&out).await;
+        });
+        let w = std::sync::Arc::new(crate::vision::Workers::new(Some(&addr)));
+        let mut r = json!({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]}]});
+        expand(&mut r, Some(&addr), MAX_IMAGES, Some(&w), None).await.expect("a clip of 100 frames of 768 px is taken");
+        let n = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").count();
+        assert_eq!(n, 100);
+    }
+
+    /// DeepSeek's 600 images a request, video frames included, and at most 100 frames of clips a request: a request of 500 images may still
+    /// take a clip of 100 frames; one of 520 images takes 80 of it; 600 images leave no frame.
+    #[tokio::test]
+    async fn a_clip_of_100_frames_beside_500_images() {
+        use crate::vision::tests::fake_encoder;
+        let t = |n_images: usize| {
+            let still = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+            let mut content = vec![json!({"type": "video_url", "video_url": "https://example.com/a.mp4"})];
+            content.extend(vec![still; n_images]);
+            json!({"messages": [{"role": "user", "content": content}]})
+        };
+        for (n, budget) in [(500usize, 100u64), (520, 80), (30, 100)] {
+            let frames: Vec<Value> = (0..budget).map(|i| json!({"timestamp": i as f64, "url": "data:image/jpeg;base64,AA"})).collect();
+            let (addr, enc) = fake_encoder(json!({"ok": true, "videos": [{"duration": budget as f64, "frames": frames}]}), true).await;
+            let mut r = t(n);
+            expand(&mut r, Some(&addr), MAX_IMAGES, None, None).await.unwrap();
+            assert_eq!(enc.await.unwrap()["frame_budget"], budget, "{n} images");
+            let records = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").count();
+            assert_eq!(records as u64, n as u64 + budget);
+            assert!(records <= crate::vision::MAX_IMAGES);
+        }
+        let mut r = t(600);
+        assert!(expand(&mut r, Some("127.0.0.1:1"), MAX_IMAGES, None, None).await.unwrap_err().contains("at most 600 images and video frames"), "no room left for a frame");
     }
 
     /// A clip's frames become image parts, so they count against the cap on a request's image rows
@@ -193,8 +296,8 @@ mod tests {
         content.extend(vec![still; 30]);
         content.push(json!({"type": "text", "text": "what happens?"}));
         let mut r = json!({"messages": [{"role": "user", "content": content}]});
-        expand(&mut r, Some(&addr)).await.unwrap();
-        assert_eq!(enc.await.unwrap()["frame_budget"], 70, "the clip may use the images the request has not used");
+        expand(&mut r, Some(&addr), MAX_IMAGES, None, None).await.unwrap();
+        assert_eq!(enc.await.unwrap()["frame_budget"], 100, "the clip may use its 100 frames: the request has room for 570 more images");
         // every frame is an image part now, in the request's order: 32 frames, then the 30 images
         let records: Vec<Value> = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").map(|p| p["image_url"].clone()).collect();
         assert_eq!(records.len(), 62);
@@ -217,9 +320,9 @@ mod tests {
     async fn text_unchanged_and_video_requires_encoder() {
         let mut r = json!({"messages":[{"role":"user","content":"hello"}]});
         let old = r.clone();
-        expand(&mut r, None).await.unwrap();
+        expand(&mut r, None, MAX_IMAGES, None, None).await.unwrap();
         assert_eq!(r, old);
         r["messages"][0]["content"] = json!([{"type":"video_url","video_url":"https://example.com/a.mp4"}]);
-        assert!(expand(&mut r, None).await.unwrap_err().contains("--vision-addr"));
+        assert!(expand(&mut r, None, MAX_IMAGES, None, None).await.unwrap_err().contains("--vision-addr"));
     }
 }

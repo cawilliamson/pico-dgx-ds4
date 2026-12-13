@@ -205,17 +205,18 @@ piece, made in the background on a second stream and never waited for: a decode 
 no stream with it. A piece is plain (no image), clean (its quarter image is on the SSD and its chunk still holds the same
 bytes) or, for `tiered` and `max`, a ghost: the conversation says "on the SSD", the chunk is free and its bytes are intact. A
 return takes a ghost back with no read when nobody used it; a ghost something took is read from the four SSDs and exchanged
-(about 0.46 ms a piece, measured on a test build of the split cache). An eviction never writes: it takes clean pieces only,
-and admission counts only chunks whose images exist. Images are queued by an idle command when nothing is in flight, and inside
-a decoding run by rides (a bit of the step's control word, bit 29, one host all-gather and the store's bookkeeping between
-two steps). The modes, options, log lines and STATS fields are in [split.md](split.md).
+(about 0.46 ms a piece, measured on a test build of the split cache). An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
+consumer that is still short has what it lacks imaged in its own pause, then takes it. A conversation is imaged when its request
+ends, in the pause that end makes (at most 32 units; the rest at the following ends and arrivals), and by an idle command when
+nothing is in flight. Nothing is done for the store during a decoding run. The modes, options, log lines and STATS fields are in [split.md](split.md).
 
 ## Long prompts
 
 A long prompt is processed 16,384 rows at a pass with `--prefill-rows-max 16384` (as served), on a second set of row buffers that
-the store lends while it is free; the set goes back first when the store needs the room (`--prefill-loan-low-groups`, 2), and
-is asked for again only when the set's groups plus `--prefill-loan-high-groups` (8) are free. Without it a pass processes 8,192
-rows (`--prefill-rows`). The rules and the measurements: README, [Long prompts processed 16,384 rows at a time](../README.md#long-prompts-processed-16384-rows-at-a-time).
+the store lends: taken at the start and kept. It goes back only when a request would otherwise wait for memory after the cache
+and the idle lines gave what they had, and is asked for again after a cool-off (60 s, doubling to 15 min) once the store has its
+numbers and room beside them and no request is in flight. Without it a pass processes 8,192
+rows (`--prefill-rows`). The rules and the measurements: README, [Long prompts](../README.md#long-prompts).
 A prompt with more rows to compute than `--interleave-whole-rows` is processed in pieces between the decoding sessions' steps
 ([interleave.md](interleave.md)).
 
@@ -307,7 +308,7 @@ than 16 rows scans whole. The decision reads only the option, the step's factor 
 same collectives in the same order. Cost: 0.94 MiB of candidate buffers a rank. Measured on an idle GPU, one rank's part plus
 the merge against the whole scan: layer 20 at 1M 349 to 130 us and at 4M 1,440 to 410 us (one row); in the engine, rank 0's
 step time at 1M, 3 % shorter at 2 rows a step and equal at 6 rows; the picks equal in 72 of 72 cases, tokens and log-probabilities equal to the whole scan
-in 8 of 8 turns (README, [Kernels](../README.md#kernels)).
+in 8 of 8 turns (README, [Weights and kernels](../README.md#weights-and-kernels)).
 
 ## The Engram row cache in the display reservation
 

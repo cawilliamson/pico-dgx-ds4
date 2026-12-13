@@ -779,16 +779,32 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     comm::alltoall_rows(ch, &es, 1, p.rq, st);
     ops::embed_pick(p.rs->mid, p.rq, p.rs->tok + p.r0, p.n, p.rs->x, p.rs->pm, st);
   }
-  if (!img_span.empty() && p.n > 0)
-    img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
+  // vision: each rank holds its quarter of every image row (img_rows.h), and a row is injected on the rank whose row of the
+  // piece it is. As the embedding's rows go to their ranks: every rank packs its quarter of each image row of the piece at that row's
+  // place (part, [M][1280]: rank d's block is rows [d rq, d rq + rq)), one all-to-all gives each rank the four quarters of its own rows
+  // (mid: rank k's at k rq rows), and inject_quarters writes them whole into x's 4 hc copies: a byte copy, the bytes a whole row held.
+  // Every rank takes part when any row of the piece is an image's (the view and the piece are the same on every rank).
+  bool reach = false;
+  img_runs(a, M, [&](size_t, int, int) { reach = true; });
+  if (reach) {
+    uint8_t* const pack = reinterpret_cast<uint8_t*>(p.rs->part);
+    img_runs(a, M, [&](size_t k, int i0, int i1) {
       // an image encoded in the engine is encoded before the first chunk that reaches its span (serve.cpp): a span reached with its rows
       // unwritten is a bug in that rule, and the engine stops
       if (!vit_span_written(img_key, k)) die("model: the prefill at position %d reached image %zu of flight %d before its rows were written", a, k, img_key);
-      const size_t row = img_row0[k] + (size_t)(a + p.r0 + i0 - img_span[k].first);
-      imgrows::runs(row, row + (size_t)(i1 - i0), [&](size_t r, size_t cnt) {  // the rows sit 204 to a number
-        ops::inject_rows(reinterpret_cast<const bf16*>(img_row(img_key, r)), (int)cnt, p.rs->x + (size_t)(i0 + (r - row)) * kHcDim, st);
+      const size_t row = img_row0[k] + (size_t)(a + i0 - img_span[k].first);
+      imgrows::runs(row, row + (size_t)(i1 - i0), [&](size_t r, size_t cnt) {  // the quarters sit 819 to a number
+        CUDA_CHECK(cudaMemcpyAsync(pack + (size_t)(i0 + (r - row)) * imgrows::kQuarterBytes, img_row(img_key, r), cnt * imgrows::kQuarterBytes,
+                                   cudaMemcpyDeviceToDevice, st));
       });
     });
+    const comm::A2aSeg is{p.rs->part, imgrows::kQuarterBytes, p.rs->mid, imgrows::kQuarterBytes, imgrows::kQuarterBytes};
+    comm::alltoall_rows(ch, &is, 1, p.rq, st);
+    if (p.n > 0)
+      img_runs(a + p.r0, p.n, [&](size_t, int i0, int i1) {
+        ops::inject_quarters(p.rs->mid, p.rq, i0, i1 - i0, p.rs->x + (size_t)i0 * kHcDim, st);
+      });
+  }
   if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
   p.ced_end = ced ? a + M : -1;
 #ifdef DSGB10_NVTX

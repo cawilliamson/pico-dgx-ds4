@@ -169,7 +169,7 @@ def final_batches(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--users', type=int, default=32)
     ap.add_argument('--max-new', type=int, default=512)
     ap.add_argument('--bound-ms', type=float, default=2000, help="the server's --wait-bound-ms")

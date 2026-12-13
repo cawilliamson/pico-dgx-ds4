@@ -58,7 +58,7 @@ def overlap(e, rids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--slots', type=int, default=4, help="the server's --slots")
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)

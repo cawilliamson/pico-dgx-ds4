@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Many lines on the shared pool (docs/engine.md, "The chunk pool" and "Scheduling: time-slicing and batching"): 32 sessions
-live at once, each in a slot of its own, and more requests decoding than one batch step takes (16 entries) all get tokens.
+live at once, each in a slot of its own, and every request decoding together gets tokens (a batch step takes up to 32 entries; past that,
+requests take turns).
 (a) every session's first turn; (b) second turns resume from their slots with nothing going through the store; (c) --decode
 sessions decode together and each reaches --tokens-each tokens before --limit seconds, then all cancel cleanly.
 
@@ -82,11 +83,11 @@ MOVES = ('back from disk', 'spilled to disk')
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--log', default='', help="the engine's stdout, written to a file (rank 0); required")
     ap.add_argument('--lines', type=int, default=32, help="the server's --slots: sessions live at once")
     ap.add_argument('--n', type=int, default=65536, help='positions of a session\'s first turn')
-    ap.add_argument('--decode', type=int, default=24, help='requests decoding together in (c); more than 16')
+    ap.add_argument('--decode', type=int, default=24, help='requests decoding together in (c); more than 32 makes them take turns')
     ap.add_argument('--tokens-each', type=int, default=64, help='tokens every request of (c) must reach')
     ap.add_argument('--limit', type=int, default=600, help='seconds a phase may take before it is a failure')
     ap.add_argument('--tolerance', type=int, default=128, help='positions a resume may fall short of the history')

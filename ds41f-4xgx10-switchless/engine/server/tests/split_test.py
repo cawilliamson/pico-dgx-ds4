@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
-"""The cache conversation split (--kv-split cache), from outside, on the four Sparks. The engine is started by
+"""Nothing is imaged inside a decoding run (server/split_pace.h): a conversation is written at its request's end (the journal's "SSD
+copies in pauses" line, STATS rest_copies_total) and for a consumer that is short (take_copies_total); server/tests/churn_test.py is a load
+that exercises it. The rows whose premise is imaging inside a run (`imager` a2n and g, and the wait rows that count `ride digest` lines)
+test the earlier rule and end at their premise (exit 2) on this engine.
+
+The cache conversation split (--kv-split cache), from outside, on the four Sparks. The engine is started by
 the caller (rank 0's socket; dsfront stopped). Every check prints ok / FAIL; exit 0 only when all hold, 2 when the arm did not
 reach the path it is there for (the premise is proven from rank 0's log and STATS before anything is judged: a run that did not
 reach it proves nothing).
 
-  load     G-K3 (gate 8). Today's read-back beside decoders, the control of the SSD rows below. It runs on a build WITHOUT the split:
-           the head's binary, --kv-split absent. A conversation of --size positions is made (keep), pushed to the SSD tier by a
+  load     The read-back beside decoders, the control of the SSD rows below, with the split off (--kv-split off). A conversation of --size positions is made (keep), pushed to the SSD tier by a
            second conversation of the same size (the pool holds one of them and the decoders, not two), then --sessions requests
            decode; a control window of --window s with the same STATS polling, then the conversation's next turn (it reads the
            whole conversation back, one command); the longest gap between a decoding session's tokens in the control window and in
            the window of the return, the engine's "back from disk" line (MiB, ms, GB/s) and the return turn's time to its first
-           token. No pass line: it is the record `off` leaves, and says whether today's one-command read-back already breaks the
-           gap setting (E: 0.9 s at 4M). Settings (the caller's; MAXCTX >= --size + 2,048):
+           token. No pass line: it records the read-back with the split off, and whether a one-command read-back passes the
+           gap setting. Settings (the caller's; MAXCTX >= --size + 2,048):
              MAXCTX=4200000 engine-test.sh BIN "--slots 12 --big-slots 0 --disk-gib 600 --pool-tokens P" split_test.py --arm load ...
            with P = --size + (--sessions x (4,096 + --decode-new)) + 65,536, so that two conversations of --size do not fit.
              split_test.py --arm load --socket S --tokens T.npy --log ~/dsgb10/logs/engine-split_test.log --size 1000000 [--sessions 8]
              (run again with --size 4000000)
-  gap      Item 8's rows (cache build, --kv-split cache), each beside --sessions decoders: --event NAME is one of
+  gap      the split cache's rows (--kv-split cache), each beside --sessions decoders: --event NAME is one of
              split      a conversation of --size positions finishes (its request ends) and is split by the server's commands
              back       the same conversation returns 2 s later (every ghost taken back)
              exchange   it returns after a filler took the ghosts (the Sparks exchange quarters); --size 131072, 1000000, 4000000
-             ssd        it returns from the SSD (its quarters were evicted to the disk tier as images, K4, then read back through the exchange;
+             ssd        it returns from the SSD (its quarters were evicted to the disk tier as images, then read back through the exchange;
                       needs the disk tier: --disk-gib; the premise is STATS conv_on_disk and join_bytes_total rising on the return)
              grow       the decoders keep growing on a pool full of split cache (the step time against the same run with --kv-split off)
            For each: the longest gap between a decoding neighbour's tokens in a window with the event, at most the control window's
            longest + --gap-slack-ms (250: the tenants' line); the control runs the same probe, and the STATS inside the
-           run (join_ns_total, join_max_ns, split_pieces_total) are printed. A row over the line: J, the budget or the pace is lowered
-           and the row run again; still over at J = 8 goes back to the reader.
+           run (join_ns_total, join_max_ns, split_pieces_total) are printed. A row over the line is run again with a smaller
+           return command (--kv-join-pieces), budget or pace.
              split_test.py --arm gap --event split --socket S --tokens T.npy --log L --size 1000000 [--sessions 8]
            ssd also needs --log (rank 0's engine log) and judges, besides the gap: the return's first token within --ttft-max (30 s), the
            server's read-back line of the conversation `restart point R of R` (R above 0), and no piece crossed the ring twice (the bytes
@@ -47,17 +51,17 @@ reach it proves nothing).
            the begin; the RED build (-DPICO_RETURN_WAIT_V1, no bound) waits the fault's 60 s: FAIL.
              DSGB10_JOIN_SHORT_MS=60000 ... --kv-split cache --kv-join-whole-ms 0 --disk-gib D
              split_test.py --arm gap --event ssd --join-wait --join-bound-ms 3000 --socket S --tokens T.npy --log L --size 1000000 --sessions 4 --decode-new 70000
-  tiers    Row L of `--kv-split tiered` (needs --log; the start sets --kv-split-after-s 20 and marks so that A and B of --tier-size fit above
+  tiers    `--kv-split tiered`'s levels (needs --log; the start sets --kv-split-after-s 20 and marks so that A and B of --tier-size fit above
            the high mark, C lands between the marks and the fillers reach under the low mark): A and B idle 25 s split nothing at level 0;
            after C one conversation (A) is demoted, level 1, pressure above 0; C returns with no join, A with one; fillers until level 2: the
            first line is `dropped from L2`, before any `split:`, the dropped conversation reads back whole. Prints the pool and the level
            at each step. `--arm gap` after the DONE of a conversation beside decoders sends one 1-token request without keep when the split
            has not started 2 s later (a finished flight finishes at the run's end or the next request) and prints that it did.
              split_test.py --arm tiers --socket S --tokens T.npy --log L --after-s 20
-  tokens   the added row: the decoders' tokens per second while a 1M-position conversation's backlog is split at the 500 ms pace,
+  tokens   the decoders' tokens per second while a 1M-position conversation's backlog is split at the 500 ms pace,
            against the same window without it (--kv-split off, or no backlog). Over 10 % lost FAILS: the pace is raised.
              split_test.py --arm tokens --socket S --tokens T.npy --size 1000000 --window 120
-  equal    8.5's reference = off: the same turns on two servers (--out FILE per server) compared (--compare A B): tokens, logprobs,
+  equal    the reference is --kv-split off: the same turns on two servers (--out FILE per server) compared (--compare A B): tokens, logprobs,
            `cached` and restart point equal, every second turn: return after 2 s, after a filler took the ghosts, 1M positions, a fork
            of a split base, a fork whose base runs, a half-split base, a regenerate inside a shared piece, a request between two
            split commands. The store never short; conversations <= --slots.
@@ -72,7 +76,7 @@ reach it proves nothing).
              split_test.py --arm forkrun --socket S --tokens T.npy --log L --out cache.json   (engine with --kv-split cache)
              split_test.py --arm forkrun --socket S --tokens T.npy --out off.json             (engine without it)
              split_test.py --arm forkrun --compare cache.json off.json
-  long     P-scan's row (PS-4; `--pscan ext` against `--pscan off`, one binary): what the decode index scan split over the ranks must
+  long     the split index scan (`--pscan ext` against `--pscan off`, one binary): what the decode index scan split over the ranks must
            leave unchanged. For each size of --sizes (default 1200000,2500000: the 2M and 4M windows), for each count of --sessions
            (default 1,4): N conversations of that size with DIFFERENT prompts (offsets), each greedy for --long-new (24) tokens with
            logprobs kept; then every conversation's return turn (its history + 16 new prompt tokens + --long-new tokens), all N
@@ -83,18 +87,18 @@ reach it proves nothing).
            N > 1 overlapped (every session's first token before any session's last), else exit 2 (the path was not reached).
            Settings (the engine's): --max-ctx 4194304, the serving pool (--pool-tokens or the default), --slots >= max(--sessions) + 1,
            --pscan ext, then the same binary and settings with --pscan off; both need rank 0's startup line for the split (the
-           caller greps it). Expected run time (E from M: prefill 2,946 tok/s at 1M): about 1.75 h an arm: 1 + 4 conversations a size,
+           caller greps it). Expected run time (estimated from a prefill of 2,946 tok/s at 1M): about 1.75 h an arm: 1 + 4 conversations a size,
            5 x 1.2M + 5 x 2.5M = 18.5M positions, ~6,300 s of prefill; the turns' decode is minutes).
              split_test.py --arm long --socket S --tokens T.npy --sizes 1200000,2500000 --sessions 1,4 --out ext.json   (--pscan ext)
              split_test.py --arm long --socket S --tokens T.npy --sizes 1200000,2500000 --sessions 1,4 --out off.json   (--pscan off)
              split_test.py --arm long --compare off.json ext.json
-  imager   the imager's GPU rows A2n, G, B and Q (written, not run: for the first window after the build). --event NAME:
-             a2n   (--kv-split max --kv-split-after-s 2, the pool of WR5 A2, --slots 8): the conversation of --size FIRST with no decoder, then the
+  imager   the imager's GPU rows a2n, g, b and q. --event NAME:
+             a2n   (--kv-split max --kv-split-after-s 2, --slots 8, a pool that holds the conversation and the decoders): the conversation of --size FIRST with no decoder, then the
                    --sessions decoders at once (--decode-new 70000); the log mark is taken after their first token. PREMISE (exit 2): split_rides_total
                    rose and ghost_numbers reached 300 with NO `serve: batch of` line and no pause line since the mark. Then --ssd-fillers conversations
                    push it out and the return: restart point N of N, no BUG, image_waits_total 0, returns_read_total up, ids equal --ref (the
                    reference start's --out: the same two turns on a start that is never short).
-             back / exchange / ssd   (--kv-split max): the returns of the corrected design (STATS has no quarter_slots or joins_total any more):
+             back / exchange / ssd   (--kv-split max): the returns (STATS rows revives_total and returns_read_total):
                    back: 2 s later, revives_total up by the pieces, returns_read_total unchanged, no `back from disk` line with bytes; exchange: --filler
                    conversations took the ghosts (premise: ghost_numbers fell), returns_read_total up; ssd: fillers until conv_on_disk >= 1. Ids equal --ref.
              g     the gap: --sessions decoders beside a conversation of --size being imaged and marked for --window s with work pending: the
@@ -103,10 +107,10 @@ reach it proves nothing).
              b     the bytes: a conversation of --size made and left idle until the images are settled: spill_bytes_total rose by
                    (lists + window bookmarks) x 786,432 + 1,572,864 on rank 0 (the units from split_wanted and the log's window snapshots), STATS
                    image_waits_total 0, and no whole-image line in the log. Run once per mode (--kv-split off, tiered, max); the caller compares
-                   with the standing build's recorded run of the same arm (27.0 % of its bytes).
+                   the modes' bytes.
              q     the queue (a small pool, --kv-split-after-s 30 so that idle conversations stay plain): --fillers conversations of --size
                    fill the pool, then a request of --size that needs their blocks: premise printed (image_pending and clean_numbers at its
-                   arrival), judged: image_waits_total 0, the decoders' longest gap inside the standing line, its first token printed.
+                   arrival), judged: image_waits_total 0, the decoders' longest gap inside the control window's, its first token printed.
              split_test.py --arm imager --event a2n --socket S --tokens T.npy --log L --size 1000000 --sessions 8 --decode-new 70000
   nolog    no rank 0 log line says a split conversation was joined inside an operation: the server joins by kStJoin first.
              split_test.py --arm nolog --log L
@@ -358,7 +362,7 @@ def wait_split_quiet(d, seconds=120, rise_from=None, kick=None):
         if s is not None and s['split_pieces_total'] > rise_from:
             break
         # imaged, never marked: a conversation on its line is not marked (store_core.cpp mark_conv), and on a pool with room the finished
-        # conversation keeps its line, so the count waited for cannot rise (B1 12-09: 346 imaged, 0 marked on 8512 numbers). Imaging is
+        # conversation keeps its line, so the count waited for cannot rise (measured: 346 imaged, 0 marked on 8512 numbers). Imaging is
         # over when the clean numbers stay put 5 s with no image job pending (rides add some every few hundred ms while it runs).
         if s is not None and s['clean_numbers'] != clean:
             clean, clean_at = s['clean_numbers'], time.time()
@@ -1084,9 +1088,15 @@ def ext_run(e, T, k, hist, tail, new, n_top=1, session=None):
 
 
 def cmd_ext(a, e, T, log):
-    """Row ext (a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 2883584 --disk-gib 256
-    --kv-split off --grow-ahead 256 --max-ctx 1048576` (880 numbers, of which the Engram cache takes 1 group and the vision work area 2 at the
-    start, leaving the row's 688 for conversations; the pool is never smaller than one whole conversation of --max-ctx) with
+    """Row ext (a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 3093300 --disk-gib 256
+    --kv-split off --grow-ahead 256 --max-ctx 1048576 --max-image-rows 8000 --engram-cache-mib 1` (944 numbers, of
+    which the Engram cache takes 1 group and the vision work area 3 (two areas: two images in flight) at the start, leaving the row's 688 for
+    conversations; the pool is never smaller than one whole conversation of --max-ctx). The row sends no image, but engine-test.sh
+    starts from the served settings, which load the vision weights,
+    and the start floor holds one largest image request and the work area: with the default --max-image-rows (614,400 rows, 751 numbers)
+    the floor is 322 + 751 + 192 > 944 and the start is refused;
+    8,000 rows (10 numbers) leave it 322 + 10 + 4 x 64 = 588. The Engram cache takes every group the pool lends beyond the requests' room
+    unless held to one (--engram-cache-mib 1): the row's 688 need exactly one) with
     DSGB10_LOG_DETAIL=1 (the premise reads `serve: req N pool:`, a detail-log line). ON THE ENGINE'S SOCKET, dsfront stopped: the row needs the exact token ids and the log-probability bits of every
     reply, which dsfront's HTTP API does not carry.
     Phase 0 (the references): each of the four second turns ALONE, reusing its own kept first turn as phase 2 reuses phase 1's (then not kept; the prompt is the history of the conversation the phase 1 makes and the
@@ -1204,7 +1214,7 @@ def cmd_imager(a):
         hist = tokens_of(T, a.size, 0) + list(o0['ids'])
     d = Decoders(e, T, a.sessions, a.decode_new)
     given_back = 0  # the decoders' lines given back to the pool during the row (set below where the row expects none)
-    if a.sessions > 0:  # every row with decoders fails (never "not reached") when tokens stop for 10 s: the window's script then takes the capture
+    if a.sessions > 0:  # every row with decoders fails (never "not reached") when tokens stop for 10 s: the caller can then take a capture
         d.pump(time.time() + 60, lambda: all(t is not None for t in d.last.values()))
         d.stall_guard, d.guard_mark = (10.0, log), log.mark()
     ctrl = 0.0
@@ -1826,7 +1836,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--arm', choices=['load', 'gap', 'tokens', 'equal', 'nolog', 'forkrun', 'long', 'tiers', 'imager'], default='load')
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--log')
     ap.add_argument('--size', type=int, default=1000000)
     ap.add_argument('--sessions', default='8', help='the decoders (load, gap, tokens); long: a comma list of session counts, e.g. 1,4')

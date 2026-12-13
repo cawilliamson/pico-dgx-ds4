@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A request that waits for memory says so and is never ended for it (B2), through dsfront's HTTP API, on a fault build.
+"""A request that waits for memory says so and is never ended for it, through dsfront's HTTP API, on a fault build.
 
 What it proves, on one start whose factor-32 window is not open yet (factor_test.py's e2 setup: B read cold, 1,048,300 positions, reply
 800, so B's reply crosses 1M about 276 tokens in) with DSGB10_VACATE_BUSY=1 (every cut answers busy, kind no_name), so the window B needs

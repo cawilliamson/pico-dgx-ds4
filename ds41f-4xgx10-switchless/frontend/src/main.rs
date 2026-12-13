@@ -2,7 +2,16 @@ use dsfront::tokenizer::Tokenizer;
 use std::io::BufRead;
 use std::time::Instant;
 
-const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
+/// The tokenizer a command reads without --tokenizer: the checkpoint's, in the model folder deploy/setup.sh makes (~/dsgb10/model).
+const DEFAULT_TOKENIZER: &str = "~/dsgb10/model/tokenizer.json";
+
+/// DEFAULT_TOKENIZER with its leading ~/ as $HOME (as it stands when HOME is unset).
+fn default_tokenizer() -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => format!("{home}/{}", &DEFAULT_TOKENIZER[2..]),
+        _ => DEFAULT_TOKENIZER.to_string(),
+    }
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -44,17 +53,13 @@ fn usage() -> ! {
                                 request path
       --table-days N            sessions unused for longer are not kept: 7
       --front-table-mib N       the most memory the session table may hold, counted by what its buffers allocate:
-                                0 = from --front-mib (the cap / 1.1, less 107 and --front-image-mib; the default),
+                                0 = from --front-mib (the cap / 1.1, less 107; the default),
                                 or no limit when --front-mib is 0; the oldest idle sessions go first, beside the
                                 engine's position limit
       --front-mib N             the most memory this process may hold as the kernel counts it, read every 10 s:
                                 840 by default, the same number as the engine's --front-mib; 0 = not watched; over it, idle sessions go, oldest first (not
                                 below half of what the table held when it went over, and not at all while the
-                                memory does not fall as they go), and image requests are answered 429 with
-                                Retry-After: 5 until it is under
-      --front-image-mib N       the most the image requests in flight count for against --front-table-mib: 400 (their rows, or
-                                with --vision engine the pixels they hold, counted as the media worker's frames arrive;
-                                one request over it is refused, 413)
+                                memory does not fall as they go); image requests are never refused for it
       --node-stats HOST:PORT,... each rank's sampler, in rank order (docs/dashboard.md): the dashboard at
                                 /dashboard polls them while it is open; without them its NODE HEALTH is empty
       --dashboard-host NAME     a host name the dashboard also answers (repeat it), e.g. a proxy's; it always
@@ -64,29 +69,42 @@ fn usage() -> ! {
       --vision-addr HOST:PORT   with --vision container: the image encoder (tools/vision) that turns images into
                                 embedding rows (docs/vision.md); without it, under that flag, images are refused
       --vision engine|container where images are encoded: container (the rollback) asks the encoder at --vision-addr for
-                                embedding rows and sends them in the request; engine asks the media worker at --media-addr
-                                for each image's padded pixels and sends those, and the engine encodes them (docs/vision.md)
-      --media-addr HOST:PORT    the media worker (tools/vision/media_worker.py), which reads and pads
-                                the images and decodes video, and holds no model; required with an explicit --vision engine; without --media-addr images are refused
-      --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
-                                413. Raise it for requests that carry many large images or video
+                                embedding rows and sends them in the request; engine asks the media workers at --media-addr
+                                for each image's padded pixels, and the engine encodes them: an engine of protocol version 8
+                                pulls each image as it reaches it (DeepSeek's limits: 600 images a request, 8192 pixels a side
+                                or 4096 at 15 images or more, 32 MiB an image, 64 MiB of images a request, the engine's own
+                                image rows), an older one gets them all in the request (100 images) (docs/vision.md)
+      --media-addr HOST:PORT[,HOST:PORT...]
+                                the media workers (tools/vision/media_worker.py, one on each Spark), which read and pad
+                                the images and decode video, and hold no model; each image's calls go to the least busy one,
+                                and one that does not answer is skipped; the first takes a whole request's images and video;
+                                required with an explicit --vision engine; without --media-addr images are refused
+      --max-body-mb N           the largest request body taken, in MiB: 48 (DeepSeek's); a larger one is
+                                answered 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
                                 request is prepared (docs/vision.md)
-      --max-image-rows N        the most image tokens (embedding rows) the images of one request may
-                                take together: 40000; more is answered 400. Memory on rank 0's box
-                                follows rows, not the number of images (docs/vision.md); at most 110000
+      --body-idle-s N           with image leases (protocol 9), how long any request body may send nothing: 30;
+                                past it the request is answered 408 (its lease, if any, closes)
+      --body-min-kib-s N        with image leases, the least any request body must send a second, measured over
+                                each --body-idle-s (a wait for a lease's grant not counted): 16 (0: no minimum);
+                                under it, 408 (its lease, if any, closes)
+      --max-image-rows N        the whole-frame paths only (an engine of protocol version 7, or --vision
+                                container): the most image tokens (embedding rows) the images of one request
+                                sent whole may take together: 40000; more is answered 400 (docs/vision.md); at
+                                most 110000. Not the engine's --max-image-rows (the rows a pulled request may
+                                take there, which a version-8 engine says in its CAPS; the front-end keeps none)
       --max-image-rows-in-flight N
-                                the most image tokens the image requests being answered may take
-                                together: 80000 (two full requests). A request with images that does
-                                not fit is answered 429 with Retry-After: 5 at once; text requests are
-                                never counted. Not below --max-image-rows
+                                the whole-frame paths only: the most image tokens their requests being answered
+                                may hold together: 80000 (two full requests). One that does not fit waits for
+                                room, first come first served; pulled requests and text are never counted. Not
+                                below --max-image-rows
   dsfront admin --socket PATH <command>               one command to a server's admin socket; prints
                                                       the answer (docs/engine.md, \"Launch and stop\")
   dsfront mock-engine [options]                       a rank-0 stand-in (docs/protocol.md)
       --socket PATH             /tmp/dsgb10-engine.sock
       --delay-ms N              per generated token: 5
       --prefill-tps N           simulated prefill tokens/s: 20000
-      --mock-version N          the newest protocol version it speaks (4, 5, 6 or 7): 7
+      --mock-version N          the newest protocol version it speaks (4 to 9): 7
       --max-context N           1048576
   dsfront mock-node-stats --port P --rank R           a rank's sampler stand-in on 127.0.0.1:P (docs/dashboard.md)
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
@@ -200,11 +218,12 @@ fn serve(args: &[String]) {
         media_addr: opt(args, "--media-addr"),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
+        body_idle: std::time::Duration::from_secs(parse_opt(args, "--body-idle-s", dsfront::server::BODY_IDLE_S).max(1)),
+        body_min_rate: parse_opt(args, "--body-min-kib-s", dsfront::server::BODY_MIN_KIB_S) << 10,
         max_image_rows_in_flight: max_image_rows_in_flight(args),
         fan_tool: opt(args, "--fan-tool").map(Into::into),
         front_table_mib: parse_opt(args, "--front-table-mib", dsfront::server::DEFAULT_FRONT_TABLE_MIB),
         front_mib: parse_opt(args, "--front-mib", dsfront::served::FRONT_MIB),
-        front_image_mib: parse_opt(args, "--front-image-mib", dsfront::server::DEFAULT_FRONT_IMAGE_MIB),
     };
     if let Err(e) = dsfront::served::check_sampling(cfg.default_temperature, cfg.default_top_p) {
         eprintln!("{e}");
@@ -212,7 +231,7 @@ fn serve(args: &[String]) {
     }
     // the one memory cap bounds the table too, unless the table's own bound is given
     if cfg.front_table_mib == 0 {
-        cfg.front_table_mib = dsfront::server::table_mib_from_front(cfg.front_mib, cfg.front_image_mib);
+        cfg.front_table_mib = dsfront::server::table_mib_from_front(cfg.front_mib);
     }
     let node_stats: Vec<String> = opt(args, "--node-stats").map_or(Vec::new(), |v| v.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect());
     let admin = opt(args, "--admin-socket");
@@ -339,6 +358,7 @@ fn mock_engine(args: &[String]) {
         max_context: parse_opt(args, "--max-context", 1048576u32),
         version: parse_opt(args, "--mock-version", dsfront::protocol::VERSION_REFUSE),
         seen: None,
+        lease_max: dsfront::mock::MOCK_LEASES,
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {
         eprintln!("mock engine: {e}");
@@ -363,7 +383,7 @@ fn opts(args: &[String], name: &str) -> Vec<String> {
     args.iter().enumerate().filter(|(_, a)| *a == name).filter_map(|(i, _)| args.get(i + 1).cloned()).collect()
 }
 
-/// --max-body-mb: the body limit in bytes (64 MiB unless raised).
+/// --max-body-mb: the body limit in bytes (DeepSeek's 48 MiB unless raised).
 fn max_body_bytes(args: &[String]) -> usize {
     let default_mb = dsfront::server::DEFAULT_MAX_BODY_BYTES >> 20;
     let mb = parse_opt(args, "--max-body-mb", default_mb);
@@ -399,7 +419,7 @@ fn max_image_rows(args: &[String]) -> usize {
     n
 }
 
-/// --max-image-rows-in-flight: from --max-image-rows (below it a full request could never run) up.
+/// --max-image-rows-in-flight: from --max-image-rows (below it a full whole request could never run) up.
 fn max_image_rows_in_flight(args: &[String]) -> usize {
     let one = max_image_rows(args);
     let n = parse_opt(args, "--max-image-rows-in-flight", dsfront::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT.max(one));
@@ -420,15 +440,13 @@ mod limit_tests {
 
     #[test]
     fn request_limits() {
-        assert_eq!(max_body_bytes(&args("dsfront serve")), 64 << 20, "the body limit is 64 MiB unless raised");
+        assert_eq!(max_body_bytes(&args("dsfront serve")), 48 << 20, "the body limit is DeepSeek's 48 MiB unless raised");
         assert_eq!(max_body_bytes(&args("dsfront serve --max-body-mb 256")), 256 << 20);
         assert_eq!(max_image_rows(&args("dsfront serve")), 40_000);
         assert_eq!(max_image_rows(&args("dsfront serve --max-image-rows 99400")), 99_400);
-        assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full requests unless set");
-        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 40000")), 40_000);
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full whole requests unless set");
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 200000")), 200_000);
-        // a raised request cap raises the default with it: one full request always fits
-        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows 99400")), 99_400);
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows 99400")), 99_400, "one full request always fits");
     }
 
     #[test]
@@ -444,10 +462,10 @@ mod limit_tests {
 }
 
 fn load_tokenizer(args: &[String]) -> Tokenizer {
-    let path = opt(args, "--tokenizer").unwrap_or_else(|| DEFAULT_TOKENIZER.to_string());
+    let path = opt(args, "--tokenizer").unwrap_or_else(default_tokenizer);
     let t0 = Instant::now();
     let tok = Tokenizer::from_file(&path).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        eprintln!("{e} (--tokenizer PATH names the checkpoint's tokenizer.json)");
         std::process::exit(1)
     });
     eprintln!("tokenizer loaded in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
@@ -632,6 +650,7 @@ fn enccheck(args: &[String]) {
 }
 
 fn main() {
+    dsfront::memory::fix_mmap_threshold();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("tokcheck") => tokcheck(&args),

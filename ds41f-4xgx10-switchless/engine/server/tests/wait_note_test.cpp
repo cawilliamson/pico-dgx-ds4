@@ -88,8 +88,9 @@ int main() {
 
   // ---- the versions
   check(frames::version_ok(fe::kVersion) && frames::version_ok(fe::kVersionPrefix) && frames::version_ok(fe::kVersionWait) &&
-            frames::version_ok(fe::kVersionRefuse) && !frames::version_ok(8) && !frames::version_ok(3),
-        "the engine accepts versions 4 to 7 at HELLO");
+            frames::version_ok(fe::kVersionRefuse) && frames::version_ok(fe::kVersionPull) && frames::version_ok(fe::kVersionLease) &&
+            !frames::version_ok(10) && !frames::version_ok(3),
+        "the engine accepts versions 4 to 9 at HELLO");
   {  // a connection of version 6 sends kFlagPrefix and gets the DoneTail as one of version 5 does
     fe::SubmitHeader h{};
     h.flags = fe::kFlagPrefix, h.n_prompt = 3;

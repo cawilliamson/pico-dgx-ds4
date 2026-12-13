@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "attn/launch.h"
+#include "comm/grid_blocks.h"
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "model/ops.h"
@@ -102,6 +103,8 @@ __device__ __forceinline__ int bin_of(float m, float l) {
 // resident on the GPU's 48 SMs, as a kernel that waits needs.
 template <int RB>
 constexpr int sample_grid() { return RB < 16 ? RB : RB <= 96 ? 16 : 32; }
+// a post+wait grid: within the SMs beside decode leaves (comm/grid_blocks.h)
+static_assert(sample_grid<kMaxRows>() <= comm::kMainFixedGrid, "sample grid within the static SM budget");
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint64_t* ctl, SampleOut* outs,

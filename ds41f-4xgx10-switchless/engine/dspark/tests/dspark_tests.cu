@@ -24,7 +24,7 @@
 //   D4  a batch pass of 3 entries, mixed: Gumbel-path, greedy, sampled without the bit. The entries off the Gumbel path equal the
 //       same pass with every entry off it, byte for byte, and every entry's ids and confidence equal its own draft(.., entry)
 //       (the pass computes what draft() computes for each row). The one-pass drafter (6 or more entries, draft_batch_wide)
-//       needs the whole router (Weights::gate_all), which this test's weights do not carry: it is covered on the engine (G1).
+//       needs the whole router (Weights::gate_all), which this test's weights do not carry: it is covered on the engine (gsample_gates.sh g1).
 //   A1  (--accept-all 1 alone: the weights only, no reference data; with --synthetic SEED not even those: the tensors the accepts
 //       read, main_proj and its scales, main_norm, the 3 blocks' wkv, scales and kv_norm, at their shapes and dtypes, from a
 //       seeded generator, e4m3 codes with no NaN under ue8m0 scales of 2^-10 .. 2^-6, norms 0.5 .. 1.5) Draft::accept_all (DSGB10_ACCEPT_ALL) over n = 1..16 and 32

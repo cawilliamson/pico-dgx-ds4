@@ -42,7 +42,7 @@ def solve3(rows):
 
 
 def engine_points(log):
-    """(R - 1, U - 6, ms, source) points from batching.md and the engine bench log"""
+    """points (R-1, U-6, ms, source) from batching.md and the engine bench log"""
     pts = []
     for R, ms, u in BATCHING:
         for k in range(3):
@@ -69,7 +69,7 @@ def engine_points(log):
 
 
 def bench_chain_points(logs):
-    """(rows, experts/layer, base step median ms) points from bench_chain logs plus B4's table"""
+    """points (rows, experts/layer, base step median ms) from bench_chain logs, plus B4's"""
     pts = []
     for f in logs:
         for line in open(f, errors="replace"):
@@ -82,7 +82,7 @@ def bench_chain_points(logs):
 
 
 def main():
-    """fit the step-cost model, write the costs JSON for tree_study.py --costs"""
+    """fit the step-cost model and write b_row, c_exp and o16 to OUT.json"""
     if len(sys.argv) < 3:
         sys.exit("tree_costs.py OUT.json ENGINE_BENCH_LOG [BENCH_CHAIN_LOG ...]")
     pts = engine_points(sys.argv[2])

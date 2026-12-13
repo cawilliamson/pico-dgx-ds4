@@ -8,12 +8,9 @@ import sys
 
 from transformers import AutoTokenizer
 
-USAGE = "usage: doc_tokens.py SRC OUT N  (e.g. /usr/lib/python3.12/textwrap.py out.tokens.json 2048)"
-
 if len(sys.argv) < 4:
-    print(USAGE, file=sys.stderr)
+    print(f"usage: {sys.argv[0]} SRC OUT N")
     sys.exit(2)
-
 src, out, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 tok = AutoTokenizer.from_pretrained("/models")
 text = open(src).read()

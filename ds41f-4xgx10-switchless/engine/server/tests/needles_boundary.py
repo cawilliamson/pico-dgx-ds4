@@ -198,9 +198,9 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/docs-real/tokens.npy',
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'),
                     help='real text as int32 token ids, tiled to length')
-    ap.add_argument('--tokenizer', default='/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json')
+    ap.add_argument('--tokenizer', default=os.path.expanduser('~/dsgb10/model/tokenizer.json'))
     ap.add_argument('--also-2m', action='store_true', help='also the 2,097,152 boundary (factor 32 -> 64)')
     ap.add_argument('--only-2m', action='store_true', help='only the 2,097,152 boundary')
     ap.add_argument('--gap', type=int, default=4096, help="the 'under' needle sits this far below the boundary")

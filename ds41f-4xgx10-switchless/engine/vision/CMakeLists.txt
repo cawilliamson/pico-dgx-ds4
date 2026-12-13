@@ -16,7 +16,7 @@ add_dependencies(vision_dsw_roundtrip dsw_convert)
 target_compile_definitions(vision_dsw_roundtrip PRIVATE DSW_CONVERT_PATH="$<TARGET_FILE:dsw_convert>")
 target_link_libraries(vision_dsw_roundtrip PRIVATE vit_host)
 
-add_library(vit_kernels STATIC vit_kernels.cu vit_tower.cu vit_rank.cu)
+add_library(vit_kernels STATIC vit_kernels.cu vit_tower.cu vit_rank.cu vit_overlap.cpp)
 target_include_directories(vit_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(vit_kernels PUBLIC vit_host CUDA::cudart_static)
 
@@ -47,6 +47,13 @@ target_link_libraries(vit_teacher PRIVATE vit_kernels)
 # four Sparks: a rank's own run of the split tower over the ring (start it with engine/comm/run4-vit.sh)
 add_executable(vit_ring_test tests/vit_ring_test.cu)
 target_link_libraries(vit_ring_test PRIVATE vit_kernels vit_device dsgb10_comm)
+# the same over the comm test-hooks library (its gathers' globaltimer probe): vit_ring_test_probe --only probe
+add_executable(vit_ring_test_probe tests/vit_ring_test.cu)
+target_link_libraries(vit_ring_test_probe PRIVATE vit_kernels vit_device dsgb10_comm_test)
+
+# GPU (one, no ring): vit::load_kernels and comm::load_kernels load their kernels (lazy loading), against an eager control
+add_executable(vit_load_test tests/vit_load_test.cu)
+target_link_libraries(vit_load_test PRIVATE vit_kernels dsgb10_comm CUDA::cuda_driver)
 
 # host only: vit_ring_test's chunked host all-gather against a fake that refuses what the ring's refuses
 add_executable(vit_gather_test tests/vit_gather_test.cpp)

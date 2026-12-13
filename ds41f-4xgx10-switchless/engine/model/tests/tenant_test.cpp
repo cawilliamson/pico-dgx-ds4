@@ -123,8 +123,10 @@ struct Env {
   uint64_t avail() const { return r.avail(); }
   uint64_t chunks_for(size_t n) const { return Rank::chunks_for_n(n); }
   uint64_t chunk_bytes() const { return vmm::kChunk; }
-  size_t whole() const { return whole_n; }
-  size_t room_whole() const { return whole_n; }
+  const lend::Tenants* tn = nullptr;  // the table, for the image set's keep (lend::image_keep_numbers)
+  int k_groups = 0;                    // the image set's maxima K
+  size_t whole(int id) const { return whole_n + (tn ? lend::image_keep_numbers(id, *tn, k_groups) : 0); }
+  size_t room_whole(int id) const { return whole(id); }
   int later_groups() { return later; }
   uint64_t null_bytes() const { return 12 * lend::kMiB; }
   bool fault(tenant::Step s) {
@@ -220,6 +222,7 @@ struct Fixture {
   tenant::Driver<Env> d{e, led, tn};
   Body eng{r}, dummy{r};
   explicit Fixture(size_t n = kN) : r(n) {
+    e.tn = &tn;
     tn.add(lend::kTenantWindows, lend::kKindDevice, lend::kRequired);
     tn.add(lend::kTenantEngram, lend::kKindHost, lend::kCache, 1);
     tn.add(15, lend::kKindDevice, lend::kOnDemand);
@@ -326,7 +329,8 @@ void h11_reading(model::detail::StoreCore::TestRule rule, bool* exact, bool* one
   model::detail::Nums filler;
   r.core->take_nums(0, 576, &filler);        // 1 .. 576
   r.line(0, 1, 100000, 40);                  // 577 .. 610, promised 40: 6 more to be taken
-  r.core->img_take(7, 1000, -1);             // 611 .. 615: five numbers of image rows
+  r.core->img_take(7, 4 * model::imgrows::kPerNumber + 1, -1);  // 611 .. 615: five numbers of image rows (819 rows' quarters a number;
+                                                                 // 1,000 whole rows would take five too)
   model::detail::Nums back(filler.begin(), filler.begin() + 45);
   r.core->give_nums(back);                   // 45 free numbers below the cut
   *premise = r.alloc.first_taken_from(577) != 0 && r.core->holders_from(577).image_numbers == 5 && r.core->unheld() == 6 && r.alloc.free() == 70;
@@ -705,6 +709,55 @@ int main() {
     t.find(lend::kTenantPrefill)->idle = true;
     t.find(lend::kTenantPrefill)->pending = 24;
     check(t.next_victim() == lend::kTenantEngram, "red: the lent prefill rows with a grow in flight are not asked");
+  }
+
+  // ---- the image set's keep K ----
+  {
+    lend::Tenants t;
+    t.add(lend::kTenantWindows, lend::kKindDevice, lend::kRequired);
+    t.add(lend::kTenantEngram, lend::kKindHost, lend::kCache);
+    t.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    t.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    t.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);
+    const int K = 11;
+    check(lend::image_tenant(lend::kTenantMedia) && lend::image_tenant(lend::kTenantWork) && !lend::image_tenant(lend::kTenantEngram) &&
+              !lend::image_tenant(lend::kTenantPrefill) && !lend::image_tenant(lend::kTenantWindows) && !lend::image_tenant(15),
+          "the image tenants are 2 (image staging) and 3 (the work areas)");
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)K * 64, "red: with the image set holding nothing, the Engram cache leaves all of K");
+    check(lend::image_keep_numbers(lend::kTenantPrefill, t, K) == (size_t)K * 64 && lend::image_keep_numbers(lend::kTenantWindows, t, K) == (size_t)K * 64 &&
+              lend::image_keep_numbers(15, t, K) == (size_t)K * 64,
+          "red: so do the prefill loan, the windows and tenant 15 (every non-image tenant)");
+    check(lend::image_keep_numbers(lend::kTenantMedia, t, K) == 0 && lend::image_keep_numbers(lend::kTenantWork, t, K) == 0, "an image tenant leaves none of K");
+    t.find(lend::kTenantWork)->groups = 3, t.find(lend::kTenantMedia)->pending = 1;
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)(K - 4) * 64, "red: K less what the image tenants hold and have in flight");
+    t.find(lend::kTenantMedia)->groups = 20;
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == 0, "never below 0: once the image set holds more than K the others are held back by its groups");
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, 0) == 0, "K = 0 (no vision weights): no keep");
+  }
+  // the driver: the Engram cache set to the pool's whole room stops K short of it; the image set then takes K
+  {
+    Fixture f;
+    f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    f.e.k_groups = 11;
+    int st = f.finish(lend::kTenantEngram, f.eng, f.d.begin(lend::kTenantEngram, f.eng, (uint64_t)(kMaxTotal + 50) * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantEngram) == kMaxTotal - 11,
+          "red: the Engram cache asked for more than the pool can lend is cut K short of the whole room");
+    Body media{f.r};
+    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, (uint64_t)11 * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantMedia) == 11, "the image set finds its K: image staging takes 11 groups beside it");
+    check(f.tn.consistent(f.led), "the table stays consistent");
+  }
+  // the take's own check (Lender::take's whole): a non-image tenant's grow that the room allows but the keep does not is refused
+  {
+    Fixture f;
+    f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    f.e.k_groups = 11;
+    lend::Lender<Env> L(f.e, f.led);
+    check(L.take(kMaxTotal - 10, f.e.whole(lend::kTenantEngram)) == lend::kNoRoom, "red: a take into K for a non-image tenant is no room");
+    check(L.take(kMaxTotal - 11, f.e.whole(lend::kTenantEngram)) == lend::kOk, "one group less fits");
+    check(L.give(kMaxTotal - 11), "and goes back");
   }
 
   // ---- the digest's tenant terms ----

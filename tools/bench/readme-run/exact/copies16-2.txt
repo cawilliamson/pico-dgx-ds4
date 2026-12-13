@@ -1,2 +1,2 @@
-copies 16 users: 436.6 tok/s total  (27925 tokens in 64.0 s)
-copies 16 users: TG 457.8 tok/s while all 16 decode (56.2 s of the 64.0 s run)
+copies 16 users: 438.4 tok/s total  (27925 tokens in 63.7 s)
+copies 16 users: TG 460.2 tok/s while all 16 decode (55.8 s of the 63.7 s run)

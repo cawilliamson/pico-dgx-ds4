@@ -258,11 +258,11 @@ pub struct SessionTable {
     /// bound nothing meanwhile, so a saved table loaded before the engine's HELLO keeps every session.
     limits_known: bool,
     max_tokens: usize,
-    /// The most memory the sessions may hold (`Session::bytes`, with `image_bytes`).
+    /// The most memory the sessions may hold (`Session::bytes`).
     max_bytes: usize,
-    /// The most memory the image rows in flight count for against `max_bytes`.
+    /// The images' own count (the front-end's image memory), beside the sessions' and never taken from it: shown, not counted.
     image_cap: usize,
-    /// What the image rows in flight count for now (at most `image_cap`).
+    /// What the image requests in flight hold now (shown in the status, never counted against `max_bytes`).
     image_bytes: usize,
     /// The base of each fork whose request is in flight (fork -> base), and how many such forks read each base: a base is
     /// not evicted while one does, since the engine reads its state when the fork is admitted, which can be after the
@@ -1091,6 +1091,19 @@ impl SessionTable {
         }
     }
 
+    /// The sessions the engine says it holds at its connect: every session of the table it does not hold goes (none is continued or
+    /// forked that the engine would read cold). Returns how many went.
+    pub fn engine_holds(&mut self, held: &[u64]) -> usize {
+        let held: std::collections::HashSet<u64> = held.iter().copied().collect();
+        // a session in a request (busy, or the base a fork reads) stays: that request's end settles it (finish, give_up)
+        let gone: Vec<u64> =
+            self.sessions.iter().filter(|&(id, s)| !s.busy && !self.pins.contains_key(id) && !held.contains(id)).map(|(&id, _)| id).collect();
+        for &id in &gone {
+            self.remove(id);
+        }
+        gone.len()
+    }
+
     /// Choose the session and the ids for a prompt of the weights path `ablit`: only sessions of
     /// that path are candidates. The chosen session is busy until `finish`, `give_up` or `abandon`. Returns the
     /// plan and the sessions to RELEASE on the engine.
@@ -1289,19 +1302,19 @@ impl SessionTable {
         self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy && !pinned(&id)).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id)
     }
 
-    /// The memory the table holds: every session's buffers by capacity (`Session::bytes`) and the image rows in flight
-    /// (`set_image_bytes`).
+    /// The memory the table holds: every session's buffers by capacity (`Session::bytes`). The images in flight are not in it: they
+    /// are counted apart (one user's images never push another user's conversations out).
     pub fn bytes(&self) -> usize {
-        self.sessions.values().map(|s| s.bytes()).sum::<usize>() + self.image_bytes
+        self.sessions.values().map(|s| s.bytes()).sum::<usize>()
     }
 
-    /// The most memory the sessions may hold (0: no limit), and the most the image rows in flight count for against it.
+    /// The most memory the sessions may hold (0: no limit), and the images' own budget beside it (shown only).
     pub fn set_byte_limits(&mut self, max_bytes: usize, image_cap: usize) {
         self.max_bytes = if max_bytes == 0 { usize::MAX } else { max_bytes };
         self.image_cap = image_cap;
     }
 
-    /// The image rows in flight take `bytes` of the process (counted up to the image limit): the table gives that room up.
+    /// What the image requests in flight hold now (up to their budget), for the status line: never counted against the sessions.
     pub fn set_image_bytes(&mut self, bytes: usize) {
         self.image_bytes = bytes.min(self.image_cap);
     }
@@ -2852,6 +2865,35 @@ mod tests {
         assert_eq!(p3.built, p2.built, "the cold ids are the continued session's");
     }
 
+    /// A session the engine no longer holds is no candidate. An engine that starts without its kept sessions (a new binary) holds
+    /// none; the table, saved by the front-end, still lists the earlier run's sessions. A prompt asked before then forks this run's
+    /// session that shares the most, never its own earlier twin: the twin shares all its bytes, and the engine would read it cold
+    /// (measured on 600 images: the second question read 113,465 positions cold instead of forking the first's).
+    #[test]
+    fn a_twin_the_engine_no_longer_holds_is_not_continued() {
+        let tok = crate::tokenizer::synthetic::tokenizer();
+        let mut rig = Rig::new(&tok, 5, false, 1);
+        let q = |n: u32| format!("{SYS}<｜User｜>{PH} and {PH}: question {n}<｜Assistant｜></think>");
+        let (x1, k1) = with_images(&q(1), 3, &[11, 12]);
+        let (x2, k2) = with_images(&q(2), 3, &[11, 12]);
+        let gen = reply(&tok, "A cat.");
+        // the earlier run: both questions, each a session of the table
+        let a1 = rig.turn(&x1, false, &k1, &gen);
+        let a2 = rig.turn(&x2, false, &k2, &gen);
+        assert_ne!(a1.plan.session_id, a2.plan.session_id);
+        // the engine starts again and holds none of them
+        rig.e.entries.clear();
+        let gone = rig.t.engine_holds(&[]);
+        let b1 = rig.turn(&x1, false, &k1, &gen);
+        assert_ne!(b1.plan.session_id, a1.plan.session_id, "the first question is not its twin, which the engine lost");
+        let b2 = rig.turn(&x2, false, &k2, &gen);
+        assert_eq!((b2.plan.base_session_id, b2.plan.session_id == a2.plan.session_id), (b1.plan.session_id, false),
+                   "the second question forks the first's session of this run, not its own twin {}", a2.plan.session_id);
+        assert_eq!(gone, 2, "both earlier sessions went");
+        // a session the engine holds stays
+        assert_eq!(rig.t.engine_holds(&[b1.plan.session_id, b2.plan.session_id]), 0);
+    }
+
     /// The encoder's kind is part of an image's hash (`vision::ENGINE_ENCODER_KIND`): the same image made by the container and by the
     /// engine is two images to the table, so a session made under one is never continued under the other, in either direction.
     #[test]
@@ -3581,21 +3623,27 @@ mod tests {
         assert_eq!(parse_status_kb("VmHWM:\t 5 kB\n", "VmHWM:"), Some(5120));
     }
 
+    /// The images in flight never push sessions out of the table (they have their own budget beside it): a table with images in
+    /// flight keeps exactly the sessions the same table without them keeps.
     #[test]
-    fn image_rows_in_flight_take_room_from_the_table_up_to_their_limit() {
+    fn images_in_flight_never_push_sessions_out() {
         let tok = syn();
-        let mut t = SessionTable::new(1000, 1 << 40);
-        t.set_byte_limits(150_000, 60_000);
-        for i in 0..9 {
-            add(&mut t, &tok, i, 450);
-        }
-        let held = t.len();
-        assert!(held >= 6, "{held} sessions of about 20 KB under 150 KB");
-        t.set_image_bytes(10_000_000);
-        assert_eq!(t.bytes() - t.sessions.values().map(|s| s.bytes()).sum::<usize>(), 60_000, "counted up to the limit");
-        let text = format!("<｜begin▁of▁sentence｜>session number 99999 {}", "k".repeat(4_000));
-        t.plan_text(&text, &tok, 1, false);
-        assert!(t.len() < held && t.bytes() <= 150_000, "the rows' share pushed sessions out: {} of {held}", t.len());
+        let fill = |images: usize| {
+            let mut t = SessionTable::new(1000, 1 << 40);
+            t.set_byte_limits(150_000, 60_000);
+            for i in 0..9 {
+                add(&mut t, &tok, i, 450);
+            }
+            t.set_image_bytes(images);
+            let text = format!("<｜begin▁of▁sentence｜>session number 99999 {}", "k".repeat(4_000));
+            t.plan_text(&text, &tok, 1, false);
+            let mut ids: Vec<u64> = t.sessions.keys().copied().collect();
+            ids.sort();
+            ids
+        };
+        let (without, with) = (fill(0), fill(10_000_000));
+        assert!(without.len() >= 6, "{} sessions of about 20 KB under 150 KB", without.len());
+        assert_eq!(with, without, "10 MB of images in flight pushed sessions out");
     }
 
     #[test]

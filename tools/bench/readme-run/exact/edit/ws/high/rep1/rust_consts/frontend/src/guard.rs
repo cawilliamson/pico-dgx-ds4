@@ -60,22 +60,22 @@ pub struct LoopGuard {
 }
 
 pub const LINE_WINDOW_TOKENS: usize = 512;
-pub const DEFAULT_NGRAM: usize = 32;
-pub const DEFAULT_NGRAM_MAX: usize = 256;
-pub const DEFAULT_REPEATS: usize = 4;
-pub const DEFAULT_IDENTICAL: usize = 64;
-pub const DEFAULT_LINE_REPEATS: usize = 8;
-pub const DEFAULT_LINE_MIN: usize = 16;
+pub const NGRAM_TOKENS: usize = 32;
+pub const NGRAM_MAX_TOKENS: usize = 256;
+pub const NGRAM_REPEATS: usize = 4;
+pub const IDENTICAL_TOKENS: usize = 64;
+pub const LINE_REPEATS: usize = 8;
+pub const LINE_MIN_CHARS: usize = 16;
 
 impl Default for LoopGuard {
     fn default() -> Self {
         LoopGuard {
-            ngram: DEFAULT_NGRAM,
-            ngram_max: DEFAULT_NGRAM_MAX,
-            repeats: DEFAULT_REPEATS,
-            identical: DEFAULT_IDENTICAL,
-            line_repeats: DEFAULT_LINE_REPEATS,
-            line_min: DEFAULT_LINE_MIN,
+            ngram: NGRAM_TOKENS,
+            ngram_max: NGRAM_MAX_TOKENS,
+            repeats: NGRAM_REPEATS,
+            identical: IDENTICAL_TOKENS,
+            line_repeats: LINE_REPEATS,
+            line_min: LINE_MIN_CHARS,
         }
     }
 }

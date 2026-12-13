@@ -7,7 +7,10 @@ otherwise (`../deploy` and `../tools/bench` are the repository root's). [operati
 
 **`deploy/setup.sh` does every section below, in order**, from the facts in `deploy/setup.conf` ([README, Install](../README.md#install));
 the only thing done before it is the checkpoint's download. This page explains what each step does and why, for reading or for
-doing one step by hand; `deploy/setup.sh STEP` runs one step again.
+doing one step by hand; `deploy/setup.sh STEP` runs one step again. **setup.sh runs only with the engine and the front-end stopped**
+(on an installed system it replaces the binaries and restarts the services, which ends the requests in flight, so it refuses and
+names the command: `systemctl --user stop pico-front pico-engine`); an upgrade with the engine serving is
+[operations.md, Upgrade](operations.md#upgrade).
 
 Contents: [1 What you need](#1-what-you-need), [2 The network](#2-the-network), [3 The checkpoint](#3-the-checkpoint),
 [4 Build and install](#4-build-and-install), [5 The files each Spark needs](#5-the-files-each-spark-needs), [6 The settings](#6-the-settings),
@@ -39,8 +42,9 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session
   checkpoint (about 510 GB) and room to cut all four ranks' files (four of about 71.4 GiB) before they are copied out.
 - **Software on every Spark:** NVIDIA driver 580 and CUDA 13.0 (`/usr/local/cuda-13.0`), `rdma-core` with `libibverbs-dev`, Python 3.12,
   `openssl`, `rsync`, `curl`. **On rank 0 also:** CMake 3.28 or later, g++ 13.3 (C++20), the Rust toolchain (`cargo`), Docker (run by the login without sudo: membership of the `docker` group), the
-  Hugging Face command line (`hf`, from `pip install -U huggingface_hub`), and the Python packages `numpy` (for `make_ablit.py` and the image test)
-  and `Pillow` (for the image tests). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
+  Hugging Face command line (`hf`: `python3 -m venv ~/hf-cli && ~/hf-cli/bin/pip install -U huggingface_hub`, then `~/hf-cli/bin/hf`;
+  DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv, and its `python3-venv` is installed), and for the tools outside the setup only (not needed by `deploy/setup.sh`, which
+  ships `ablit.bin` and checks an image with the standard library), the Python packages `numpy` (`make_ablit.py`) and `Pillow` (the image tests). The measured machines ran DGX OS 7.6 (kernel 7.0, driver
   580.178.04); [NETWORK.md](../NETWORK.md#3-the-mikrotik-crs812-measured-here-from-its-factory-state) lists them.
 - **The kernel setting `kho=off`.** On kernel 7.0.0-1019-nvidia the RDMA memory registration (`ibv_reg_mr`) fails without it
   ([findings.md](../ds41f-4xgx10-switchless/docs/findings.md#hardware-measured-here)). Check it with
@@ -70,26 +74,27 @@ start and stops at a mismatch, naming the device and the file.
 
 The served checkpoint is [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) at revision
 `1bae0e1088993b9b82de08f59de5be5a34e42170`. The confidence network that decides how many drafts a step checks (`tools/stack4/cfmlp_cml.bin`) was fitted on it; on another checkpoint the
-output stays the model's own but the speed gain can differ. Download it on rank 0 only:
+output stays the model's own but the speed gain can differ. Download it on rank 0 only, as [README, Install](../README.md#install) step 1 does:
 
 ```bash
-mkdir -p ~/dsgb10/model
-hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir ~/dsgb10/model
+~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
 ```
 
-(`hf download REPO --revision REV --local-dir DIR` is the Hugging Face command line's syntax; this repository does not run it, so check
-`hf download --help` on your install.) The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
+It prints the folder it saved to (in the Hugging Face cache); that folder is `CHECKPOINT` in `deploy/setup.conf`, and setup.sh makes
+`~/dsgb10/model` a link to it. A checkpoint downloaded into `~/dsgb10/model` itself (`--local-dir ~/dsgb10/model`) works too, with
+`CHECKPOINT` set to that folder. (This repository does not run `hf`; check `hf download --help` on your install.) The front-end reads `~/dsgb10/model/tokenizer.json`, the media worker
 `~/dsgb10/model/inference/config.json`, and the converters the safetensors shards. The engine never reads the checkpoint; it reads the
 files of [section 5](#5-the-files-each-spark-needs).
 
 ## 4. Build and install
 
-On rank 0, from `ds41f-4xgx10-switchless`, for `sm_121a` with CUDA 13.0's `nvcc`. A build with many jobs takes a lot of memory and an
-out-of-memory stop can hang a GB10, so keep `-j` modest:
+On rank 0, from `ds41f-4xgx10-switchless`, for `sm_121a` with CUDA 13.0's `nvcc`. With the engine stopped a build takes every core
+(`deploy/setup.sh` does, or `BUILD_JOBS` jobs from setup.conf); beside a running engine keep `-j` modest (4), since a build with many
+jobs takes a lot of memory and an out-of-memory stop can hang a GB10:
 
 ```bash
-cmake -S engine -B engine/build && cmake --build engine/build -j4
-(cd frontend && cargo build --release -j4)
+cmake -S engine -B engine/build && cmake --build engine/build -j"$(nproc)"
+(cd frontend && cargo build --release -j"$(nproc)")
 ```
 
 This makes `engine/build/server/dsgb10_rank` (the engine), `engine/build/weights/{dsw_convert,dsw_verify,dsw_load}`,
@@ -188,7 +193,7 @@ command line. Every request needs it as `Authorization: Bearer <key>`, and the d
 
 Copy [`deploy/pico.env.example`](../deploy/pico.env.example) to `~/dsgb10/pico.env` on rank 0 and replace every `<...>`. The file is read by
 systemd's rules (`KEY=value`, no quotes, no `~` expansion except in the engine's own `--weights`) and by `pico-ctl.sh` the same way. The
-engine line is the one the speed numbers in the README were measured with; the README's [As served](../README.md#as-served) says what each part
+engine line is the one the speed numbers in the README were measured with; the README's [The served defaults](../README.md#the-served-defaults) says what each part
 does. The ones you will most likely change:
 
 | Setting | Meaning | Leave out or change when |
@@ -199,14 +204,18 @@ does. The ones you will most likely change:
 | `--engram-vram on`, `--engram-cache-mib 2032` | the Engram cache sits in the display reservation | `off` without the card |
 | `--ablit`, `--vision-weights` | the abliterated name; images and clips | leave out to serve without |
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | leave out on a cabled ring |
-| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows at a pass on a second set of row buffers the store lends while it is free ([README](../README.md#long-prompts-processed-16384-rows-at-a-time)) | `0` reads 8,192 rows at a pass only |
+| `--prefill-rows-max 16384` | long prompts are processed 16,384 rows at a pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows at a pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
 | `KEEP_GIB=64` | sessions a planned stop keeps | `0` keeps none |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 
 `--front-mib` must have the same number in `ENGINE_ARGS` and `FRONT_ARGS` (a start with `--pool-free-gib` is refused without it).
-`--media-mib` must match the container's `--memory` in `pico-media.service`. The front-end listens on loopback and on `LAN_ADDR`; repeat
+Images need the memory lease and each Spark's memory-limit helper: `--leases` and `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock`
+are defaults of `--mode serve`, and a start with `--vision-weights` and either turned off (`--no-leases`, `--memlimit-socket off`) is
+refused. So every Spark runs `pico-media.service` and `pico-memlimit.service` (`deploy/`; `deploy/setup.sh` installs and enables both;
+the helper's config is `~/dsgb10/pico-memlimit.json`, from `deploy/pico-memlimit.json.example`, rank 0's from
+`deploy/pico-memlimit.rank0.json.example`, its socket in `$HOME` as the engine resolves `~/`), and each Spark's `~/dsgb10/media.env` says where its worker listens. The front-end listens on loopback and on `LAN_ADDR`; repeat
 `--listen` for another address and never use `0.0.0.0`.
 
 ## 7. Sudo, the services and the ring check
@@ -233,30 +242,35 @@ DSGB10_RING_DIRECT=2 FLEET=~/dsgb10/fleet.conf engine/server/ring.sh engine/comm
 
 `DSGB10_RING_DIRECT` is read by `ring_test` itself (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged).
 
-**The units**, on rank 0:
+**The units**: the media worker and the memory-limit helper on every Spark, the engine and the front-end on rank 0:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable pico-media pico-engine pico-front
+systemctl --user enable pico-media pico-memlimit       # on every Spark
+systemctl --user enable pico-engine pico-front         # on rank 0
 ```
 
 `pico-engine.service` runs rank 0 in the foreground and starts ranks 1-3 through `pico-ctl.sh prepare`; `pico-front.service` runs `dsfront`
-and holds requests while the engine restarts; `pico-media.service` is [section 8](#8-the-media-worker). `engine/server/service.sh` is a second
+and holds requests while the engine restarts; `pico-media.service` and `pico-memlimit.service` are [section 8](#8-the-media-worker). `engine/server/service.sh` is a second
 way to run the engine without systemd (pico-dgx-ds4's [engine.md](../ds41f-4xgx10-switchless/docs/engine.md#as-a-service-servicesh)); use one way on a set of Sparks.
 
 ## 8. The media worker
 
 The worker reads images and clips (Pillow, PyAV; no model, no GPU) and hands the pixels to the front-end, so image parsers stay out of the
-engine ([media.md](media.md)). Build its image on rank 0 (the base image is pinned to its `linux/arm64` manifest) and name the tag in
-`MEDIA_IMAGE`:
+engine ([media.md](media.md)). Build its image on rank 0 (the base image is pinned to its `linux/arm64` manifest), name the tag in
+`MEDIA_IMAGE`, and load the same image on every Spark (`deploy/setup.sh media` sends it over the fabric). setup.sh's tag is the first
+12 hex digits of the sha256 of the image's files (the Dockerfile, `media_worker.py`, `video_frames.py`), so a release's image never
+takes another release's tag:
 
 ```bash
-(cd tools/vision && docker build -f Dockerfile.media-worker -t pico-media:rev1 .)
+(cd tools/vision && docker build -f Dockerfile.media-worker -t "pico-media:$(cat Dockerfile.media-worker media_worker.py video_frames.py | sha256sum | cut -c1-12)" .)
 ```
 
-`pico-media.service` runs it with host networking, no GPU, no capabilities, a read-only root, 512 MiB with no swap, and the checkpoint's
-`inference/config.json` as its only mount. The front-end reaches it at `127.0.0.1:18951` (`--media-addr` in `FRONT_ARGS`); without that
-argument image requests are refused.
+`pico-media.service` runs it on every Spark with host networking, no GPU, no capabilities, a read-only root, its idle line
+(`MEDIA_IDLE_MIB`, 128 MiB) with no swap, raised per image request by that Spark's `pico-memlimit`, and the checkpoint's
+`inference/config.json` as its only mount. Each Spark's `~/dsgb10/media.env` names its address: rank 0's worker listens on
+`127.0.0.1:18951`, each other Spark's on its rail A address, answering rank 0's fabric addresses only. The front-end lists the four in
+`--media-addr` (`FRONT_ARGS`), rank 0's first; without that argument image requests are refused.
 
 ## 9. Fans and the GPU clock
 
@@ -280,8 +294,12 @@ the fans stay under each Spark's own controller. Profiles and commands: [operati
 
 ## 10. First start and checks
 
+`deploy/setup.sh` restarts the media worker and the helper on every Spark (on an upgrade the old worker still runs, and `start`
+would leave it serving the old image; the engine is stopped, so no request is in flight), then starts the engine and the front-end:
+
 ```bash
-systemctl --user start pico-media pico-engine pico-front
+systemctl --user restart pico-media pico-memlimit    # on every Spark
+systemctl --user start pico-engine pico-front
 journalctl --user -u pico-engine -f          # the start; ready within a few minutes
 ```
 
@@ -333,6 +351,7 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
 | `the start is refused: the store ... cannot hold one conversation of --max-ctx` | lower `--max-ctx`, `--slots` or `--engram-cache-mib`, or free memory ([README, memory store](../README.md#the-memory-store)). |
 | image requests answer "this engine has no image encoder" | the engine started without `--vision-weights`, or the start line `vision work area ... the engine has no image encoder` is there. |
 | image requests are refused by the front-end | no `--media-addr` in `FRONT_ARGS`, or `pico-media` is not running (`docker logs pico-media`). |
+| `the start is refused: images need --leases, the memory helper ...` | `--no-leases` or `--memlimit-socket off` with `--vision-weights`: images need both; or leave out `--vision-weights` to serve text only. |
 | requests answer 401 | the key sent is not the key file's content. |
 | requests wait, then 503 | the engine is restarting for longer than `HOLD_S`; `journalctl --user -u pico-engine`. |
 | the dashboard's COOLING AND CLOCK box is missing | no `--fan-tool` in `FRONT_ARGS`, or the tool's settings are missing ([section 9](#9-fans-and-the-gpu-clock)). |

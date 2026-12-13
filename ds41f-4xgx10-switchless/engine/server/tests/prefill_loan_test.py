@@ -6,12 +6,11 @@ engine's own PROGRESS frames (one after every prefill chunk of a request), the l
 from a client that fills it with kept conversations. Bit equality of the replies is bit_probe.py's: run it with --len 150000 on the
 8,192-row record (an engine without --prefill-rows-max) and on this engine and compare (--compare).
 
-  Marks for the cycle / asked modes: engine-test.sh starts the engine with KEEP_GIB=0, so kept sessions go to the SSD tier and the
-  pool settles near 6 groups free on a 37-group pool (--pool-tokens 7760000) instead of filling. The default marks (go back under 2
-  free groups, ask at the set's 23 + 8) are then never crossed. Start the engine for these modes with
-  --prefill-loan-low-groups 8 --prefill-loan-high-groups 8: the fill crosses 8 free, the release gives about 32.7 >= 23 + 8 = 31.
-  The going back is sticky (server/rows_loan.h): once under the low mark it completes when nothing reads on the set and is
-  withdrawn only if the free groups reach the ask condition.
+  The set is taken at the start and kept. It goes back last, only when a request would otherwise wait for memory after the cache,
+  the idle lines, the windows nobody needs and the Engram cache gave what they had; then a cool-off before it is asked for again
+  (server/rows_loan.h). `chunks`, `asked`, `fault`, `digests` and `top` test that rule. `pressure`, `room` and `cycle` test the
+  earlier rule, in which kept conversations alone sent the set back at a low mark of free groups: on this engine conversations at
+  rest give way before the set does, so these three modes do not reach the give-back they wait for (it needs requests in flight).
 
   chunks    one cold prompt of --len tokens (default 150000), read on the lent set: PROGRESS frames == --expect (10 at 16,384 rows,
             19 at 8,192), the loan held (tenant_groups[4] == --groups, 23), the start table's line in --log:

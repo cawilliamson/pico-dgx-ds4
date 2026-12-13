@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The held numbers by kind (B3): STATS carries eight counts (fields 106-113) and rank 0 says them in its log. Proves, on a pool that holds
+"""The held numbers by kind: STATS carries eight counts (fields 106-113) and rank 0 says them in its log. Proves, on a pool that holds
 conversations on lines, that the status JSON's `sessions.held` and the engine log's "serve: held numbers by kind:" line agree, that
 the eight add up to the pool's held numbers (less any number nothing names), and that a request in flight shows as "on lines of requests
 in flight" (a cold one too: what it writes past its saved mark is its own, not "unwritten") and as "on idle lines" after it ends.

@@ -62,7 +62,7 @@ def overlap(e, r, o):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
-    ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
+    ap.add_argument('--tokens', default=os.path.expanduser('~/dsgb10/testdata/tokens.npy'))
     ap.add_argument('--a-len', type=int, default=1000000, help="A's prompt: factor 16, near the 1M window's end")
     ap.add_argument('--l-len', type=int, default=1100000, help="L's prompt: factor 32 (past 1,048,576)")
     ap.add_argument('--f-len', type=int, default=2200000, help="F's prompt: factor 64 (past 2,097,152), with --long64")

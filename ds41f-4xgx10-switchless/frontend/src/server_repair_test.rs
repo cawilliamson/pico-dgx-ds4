@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{FLAG_IMAGES, FLAG_PIXELS, VERSION_PREFIX, VERSION_REFUSE};
+use crate::protocol::{FLAG_IMAGES, FLAG_PIXELS, FLAG_PIXELS_PULL, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::vision::VisionKind;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,6 +64,7 @@ async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<Vis
         max_context,
         version,
         seen: Some(seen.clone()),
+        lease_max: crate::mock::MOCK_LEASES,
     };
     let mock = tokio::spawn(crate::mock::run(mcfg));
     let engine = EngineClient::start_with(path.clone(), prefix);
@@ -334,6 +335,32 @@ async fn a_request_with_images_is_repaired_with_its_images() {
         assert_eq!(finishes, vec!["stop"], "{tag}: {b}");
         assert_eq!(r.app.repair.json()["repaired"], 2, "{tag}");
     }
+}
+
+/// On an engine that pulls (protocol version 8) the follow-up is a pulled request too: its SUBMIT carries the same spans and grids and no
+/// pixels (nothing of the images is held for it but the records), and the engine pulls again what its read lacks (the mock: all of it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulled_request_is_repaired_with_a_pulled_follow_up() {
+    let r = rig_versioned("img-pull", true, true, Some(VisionKind::Engine), TOKEN_DELAY, 1 << 20, VERSION_PULL).await;
+    let body = json!({"messages": [user_with_image("MOCK_THINK_LOOP")], "thinking": {"type": "enabled"}, "max_tokens": 2000});
+    let (status, b) = post(r.addr, "/v1/chat/completions", body).await;
+    assert!(status.contains("200"), "{status} {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let (_, answer) = reasoning_and_answer(&v);
+    assert_eq!(answer, ANSWER, "{v}");
+    let s = submits(&r);
+    assert_eq!(s.len(), 2, "{s:?}");
+    for x in &s {
+        let Seen::Submit { flags, images, prefix, .. } = x else { unreachable!() };
+        assert!(*images && prefix.is_none() && flags & (FLAG_PIXELS | FLAG_PIXELS_PULL) == FLAG_PIXELS | FLAG_PIXELS_PULL, "{s:?}");
+    }
+    let parts = image_parts(&r);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], parts[1], "the same spans and grids");
+    assert_eq!(parts[0].len(), 4 + 16 + 8, "no pixels in either SUBMIT");
+    let pulls = r.seen.lock().unwrap().iter().filter(|x| matches!(x, Seen::Pixels { .. })).count();
+    assert_eq!(pulls, 2, "the image pulled by the request and again by its follow-up");
+    assert_eq!(r.app.repair.json()["repaired"], 1);
 }
 
 /// The raw routes take the same path for an image: /v1/messages streamed and /v1/responses whole.
@@ -628,4 +655,21 @@ async fn a_continued_answer_with_an_image_that_loops_is_not_repaired() {
     assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
     assert_eq!(r.app.repair.json()["repaired"], 0, "{v}");
     assert_eq!(v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{v}");
+}
+
+/// Images are held to the request's end: the first request's lease holds its images to its end;
+/// the follow-up runs under a lease of its own (its final names it, not the first's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_the_follow_up_runs_under_a_lease_of_its_own() {
+    use crate::protocol::{Stage, STAGE_FINAL, VERSION_LEASE};
+    let r = rig_versioned("img-keep", true, true, Some(VisionKind::Engine), TOKEN_DELAY, 1 << 20, VERSION_LEASE).await;
+    let user = json!({"role": "user", "content": [{"type": "text", "text": "MOCK_THINK_LOOP"}, {"type": "image_url", "image_url": {"url": super::pixels_test::real_png(3000)}}]});
+    let body = json!({"messages": [user], "thinking": {"type": "enabled"}, "max_tokens": 2000});
+    let (status, b) = post(r.addr, "/v1/chat/completions", body).await;
+    assert!(status.contains("200"), "{status} {b}");
+    assert_eq!(r.app.repair.json()["repaired"], 1, "the follow-up went");
+    let stages: Vec<Stage> = r.seen.lock().unwrap().iter().filter_map(|s| if let Seen::Stage(st) = s { Some(*st) } else { None }).collect();
+    let finals: Vec<u64> = stages.iter().filter(|st| st.flags & STAGE_FINAL != 0).map(|st| st.req_id).collect();
+    assert_eq!(finals.len(), 2, "{stages:?}");
+    assert_ne!(finals[0], finals[1], "the follow-up's final names a lease of its own: {stages:?}");
 }

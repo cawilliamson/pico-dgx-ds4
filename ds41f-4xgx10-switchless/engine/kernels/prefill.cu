@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "comm/collectives.h"
+#include "comm/grid_blocks.h"
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "kernels/common.cuh"
@@ -2415,7 +2417,7 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
     die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
   CombRsArgs a{b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out};
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  blocks = comm::launch_blocks(blocks, st);  // at most the SMs outside the encoder's (comm/grid_blocks.h)
   k_moe_combine_rs<<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }

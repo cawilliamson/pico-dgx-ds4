@@ -16,6 +16,11 @@ What it does, in order:
      (rank 0 within --spread GiB, default 0.3: a 494 MiB frame read whole would be 1 GiB with the request's copy of its rows).
 Exit 0 pass, 1 fail, 2 not reached.
 
+Rows sent as rows only: --frame-stage-mib bounds the frames of an engine that lends nothing. On the served engine (leases) a pixel
+frame is bounded by its lease (the reader reads a whole-frame SUBMIT only within half its granted E: lease_test frame_readable) and
+rows sent as rows are refused, so this test runs on the fault route of image_store_test.py's header (a fault build, --no-leases
+--memlimit-socket off --setenv DSGB10_IMAGES_ANY_MODE=1).
+
 Engine settings: the release's start with the default --frame-stage-mib 400 (the line "store: ..." and the table's "request frames
 being read" row show twice the cap: the payload and the request's copy of its rows), --front-mib set (a --pool-free-gib start is refused without it).
 RED on a build without the frame cap: that build reads the 494 MiB frame whole (its largest frame is kMaxFrame = 100 x 1,100 rows) and prefills it.

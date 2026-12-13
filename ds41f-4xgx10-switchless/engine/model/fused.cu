@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "comm/grid_blocks.h"
 #include "attn/launch.h"
 #include "attn/mhc_dev.cuh"
 #include "comm/ring_dev.cuh"
@@ -33,6 +34,9 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 // steps of at most 8 rows; kDecodeRows for 9..16. wide64: 17..kMaxRows rows (96 or 128 by the build) take k_allreduce_hc_wide (1024
 // threads, items in a loop): each item's arithmetic is the same, so every output has the same bits.
 constexpr int kArGrid = 40;
+// a fixed grid-barrier grid, never clamped: the SMs outside the encoder's green context hold it whole (comm/grid_blocks.h)
+static_assert(kArGrid <= comm::kMainFixedGrid, "fused all-reduce grid within the SMs beside decode leaves");
+static_assert(kRanks <= comm::kMainFixedGrid, "the attention pack all-gather grid within the budget");
 constexpr int kArCols = kDim / kArGrid;  // 128
 // (kMixStride, ops.h: floats per row of the mix partials, after the partial sums)
 constexpr int kMaxChunks = kDim / 512;   // attn::hc_project chunks of one copy

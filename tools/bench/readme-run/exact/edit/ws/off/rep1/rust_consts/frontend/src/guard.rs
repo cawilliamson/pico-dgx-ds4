@@ -60,17 +60,11 @@ pub struct LoopGuard {
 }
 
 pub const LINE_WINDOW_TOKENS: usize = 512;
-/// Default smallest n-gram period checked by the loop guard.
 pub const DEFAULT_NGRAM: usize = 32;
-/// Default largest n-gram period checked by the loop guard.
 pub const DEFAULT_NGRAM_MAX: usize = 256;
-/// Default number of identical n-gram copies that count as a loop.
 pub const DEFAULT_REPEATS: usize = 4;
-/// Default number of consecutive identical tokens that count as a loop.
 pub const DEFAULT_IDENTICAL: usize = 64;
-/// Default number of identical trailing lines that count as a loop.
 pub const DEFAULT_LINE_REPEATS: usize = 8;
-/// Default minimum length of a line for line-repetition detection.
 pub const DEFAULT_LINE_MIN: usize = 16;
 
 impl Default for LoopGuard {

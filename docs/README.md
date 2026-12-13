@@ -39,6 +39,8 @@ in its first line; operations.md and vision.md are whole pages of their own. The
 - [protocol.md](protocol.md): the frames and fields added between the front-end and rank 0: the dashboard's, the ablit flag,
   the context past 1M, the suffix-only request, images.
 - [ablit.md](ablit.md): the runtime abliteration behind the `-ablit` model name.
+- [options.md](options.md): every option of the engine and the front-end, with its served and bare defaults, and the deployment settings.
+- [tests.md](tests.md): every test, what it proves and how to run it.
 
 **Images and clips**
 

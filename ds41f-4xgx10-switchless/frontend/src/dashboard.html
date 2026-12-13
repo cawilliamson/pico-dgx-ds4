@@ -1174,14 +1174,21 @@ function sessionsTiles() {
       const nb = Number(p.number_bytes);
       const kept = Number(cv.on_lines) + Number(cv.in_memory), sharing = Number(cv.sharing);
       const pp = poolParts(p), tokTaken = poolTokens(p);
-      // the pool the engine took at start and what is lent out of it (the memory block), for the first sentence of the tip
-      const mm = st.memory, tg = (mm && mm.tenant_groups) || [], lent = (Number(tg[0]) || 0) + (Number(tg[1]) || 0) + (Number(tg[3]) || 0);
-      const gbytes = mm ? Number(mm.group_numbers) * nb : 0;
-      const poolStart = mm && Number(mm.store_numbers) > 0 ? gib(SPARKS * Number(mm.store_numbers) * nb) : '';
-      used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`, `${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`,
-        (poolStart ? `The pool is ${poolStart} GiB, taken when the engine started. ${gib(SPARKS * lent * gbytes)} GiB is lent out now (LENT OUT), so ${gib(SPARKS * pp.total * nb)} GiB is left for conversations; that total falls and rises as loans change. ` : '') +
+      // The store is what the engine took when it started (the memory block's store_numbers): the tile's total, and it never changes. Inside it:
+      // the chunks conversations hold, the free ones, and what is lent out, by tenant: long-context windows (0), the Engram cache (1), image
+      // staging (2), the image encoder's work areas (3), the prefill's second set of row buffers (4). An engine that sends no store size: the
+      // pool now and what is lent.
+      const mm = st.memory, tg = (mm && mm.tenant_groups) || [];
+      const lentBy = [0, 1, 2, 3, 4].map((i) => Number(tg[i]) || 0), lent = lentBy.reduce((a, b) => a + b, 0);
+      const gnum = mm ? Number(mm.group_numbers) || 0 : 0, gbytes = gnum * nb;
+      const storeN = mm && Number(mm.store_numbers) > 0 ? Number(mm.store_numbers) : pp.total + lent * gnum;
+      const storeTok = Number(p.positions) * storeN / (Number(p.numbers) || 1);
+      const lentNames = ['long-context windows', 'the Engram cache', 'image staging', 'the image encoder\'s work areas', 'the prefill\'s second set of row buffers'];
+      const lentText = lentBy.map((g, i) => (g > 0 ? `${lentNames[i]} ${gib(SPARKS * g * gbytes)} GiB` : '')).filter(Boolean).join(', ');
+      used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * storeN * nb)} GiB`, `${posFmt(tokTaken)} of ${posFmt(storeTok)} tokens`,
+        `The store is ${gib(SPARKS * storeN * nb)} GiB on the ${SPARKS} Sparks together, taken when the engine started; that total does not change. Inside it now: ${gib(SPARKS * pp.taken * nb)} GiB taken, ${gib(SPARKS * pp.free * nb)} GiB free and ${gib(SPARKS * lent * gbytes)} GiB lent out${lentText ? ` (${lentText})` : ''}; see LENT OUT. ` +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
-        `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.${heldKindsText(ss.held)}`);
+        `They hold ${whole.format(tokTaken)} tokens; the whole store holds ${whole.format(Math.round(storeTok))}. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. What is lent out is part of the store and comes back to it. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.${heldKindsText(ss.held)}`);
       cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
@@ -1249,7 +1256,7 @@ const gibQ = (v) => (v >= 9.95 ? whole.format(v) : one.format(v));
 // and nothing lent as 0, else '<1' for a loan under 1 GiB
 function lentQual(sparks, gb, g) {
   const ways = [gibQ, (v) => (v >= 0.95 ? whole.format(v) : v > 0 ? one.format(v) : '0'), (v) => (v >= 0.95 ? whole.format(v) : v > 0 ? '<1' : '0')];
-  const line = (f) => { const q = (n) => f(sparks * n * gb / 2 ** 30); return `Engram ${q(g[1])} · images ${q(g[3])}${g[0] > 0 ? ` · long ${q(g[0])}` : ''}`; };
+  const line = (f) => { const q = (n) => f(sparks * n * gb / 2 ** 30); return `Engram ${q(g[1])} · images ${q(g[3])}${g[4] > 0 ? ` · rows ${q(g[4])}` : ''}${g[0] > 0 ? ` · long ${q(g[0])}` : ''}`; };
   const all = ways.map(line);
   return all.find((s) => s.length <= 31) || all[2];
 }
@@ -1266,12 +1273,12 @@ function storeTiles() {
       if (!m) return;
       const SPARKS = Number(m.ranks) || Number(ss && ss.ranks) || 1, nb = Number(m.number_bytes), gb = Number(m.group_numbers) * nb;
       const tg = m.tenant_groups || [], gg = (i) => Number(tg[i]) || 0;
-      const lent = gg(0) + gg(1) + gg(3);
+      const lent = gg(0) + gg(1) + gg(2) + gg(3) + gg(4);  // every tenant: windows, the Engram cache, image staging, the work areas, the prefill's row set
       const one1 = (g) => gib(SPARKS * g * gb);
       const owed = Number(m.owed_groups);
-      ten.set(one1(lent), Number(m.store_numbers) > 0 ? `of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB` : 'GiB', lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(3)]),
+      ten.set(one1(lent), Number(m.store_numbers) > 0 ? `of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB` : 'GiB', lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(2) + gg(3), gg(4)]),
         `Memory taken out of the pool and lent to others while the engine runs${Number(m.store_numbers) > 0 ? `, of the ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB the engine took at start` : ''}, on the ${SPARKS} Sparks together: the Engram cache ${one1(gg(1))} GiB (${pl(gg(1), 'group')} a Spark, ${whole.format(gg(1) * gb / 2 ** 20)} MiB a Spark: whole groups, so a little over the ENGRAM CACHE tile's size for its rows alone), the image work area ${one1(gg(3))} GiB (${pl(gg(3), 'group')}), ` +
-        `the long-context windows ${one1(gg(0))} GiB (${pl(gg(0), 'group')}). ` +
+        `the long-context windows ${one1(gg(0))} GiB (${pl(gg(0), 'group')}), image staging ${one1(gg(2))} GiB (${pl(gg(2), 'group')}), the prefill's second set of row buffers ${one1(gg(4))} GiB (${pl(gg(4), 'group')}: larger chunks for long prompts). ` +
         `A group is ${whole.format(Number(m.group_numbers))} chunks of ${mib2.format(nb / 2 ** 20)} MiB (${whole.format(gb / 2 ** 20)} MiB). ${pl(owed, 'group')} ${owed === 1 ? 'is' : 'are'} owed back to the pool.`);
     },
   };

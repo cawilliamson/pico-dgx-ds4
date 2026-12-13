@@ -8,6 +8,8 @@
 #   engine/server/run4.sh stop                               # stop every rank (rank 0 first)
 #   WRAP="nsys profile ..." engine/server/run4.sh ...        # rank 0 under a wrapper (a profiler);
 #                                                            # WRAP_RANK=r wraps rank r instead
+#   W1=host W2=host W3=host engine/server/run4.sh ...         # other boxes for ranks 1-3 (default:
+#                                                            # the fleet's RANK1-3_SSH)
 # Runs take the ring lock (the fleet's RING_LOCK on rank 0, /data/dsgb10/ring.lock here; who holds it:
 # ring.owner) and wait for it up to LOCK_WAIT seconds (default 7200): a second run would kill the first
 # one's ranks and overwrite its binaries. Set OWNER to say who is running. The service lends the ring to
@@ -20,7 +22,7 @@ NAME=dsgb10_rank
 BIN=${BIN:-$(dirname "$0")/../build/server/$NAME}
 T=${TIMEOUT:-3600}
 . "$(dirname "$0")/ringlock.sh"  # the fleet file (fleet.sh) and the ring lock
-# ranks 1, 2, 3 (the environment may override them: W1=host ...)
+# ranks 1, 2, 3 (W1, W2, W3 in the environment override the fleet's boxes)
 W1=${W1:-$FLEET_RANK1_SSH} W2=${W2:-$FLEET_RANK2_SSH} W3=${W3:-$FLEET_RANK3_SSH}
 # the binaries' and the logs' directories as written, for the workers' shells (a leading ~/ is theirs);
 # here, expanded

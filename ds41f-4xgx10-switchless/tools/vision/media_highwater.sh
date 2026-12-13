@@ -16,7 +16,7 @@
 # less `shmem` at the sample of highest memory.current. A row whose worker was killed, or whose memory.peak could
 # not be read, prints FAIL on every line it prints and is compared with nothing.
 #
-# Rows (512m, --max-image-pixels 40000000; PASS = not OOM-killed, the worker answered as the row says, memory.peak
+# Rows (512m, --max-side 8192; PASS = not OOM-killed, the worker answered as the row says, memory.peak
 # at most 480 MiB; the samples of every row are kept in the run's folder, ~/dsgb10/logs/media-highwater-<time>):
 #   a   one 40 MP RGBA image
 #   b   the request at the worker's bound in its worst order: the 40 MP image by URL first, then 25 inline pages
@@ -56,9 +56,9 @@ arm() {  # NAME WRAPPED(0|1) KIND SIZE [helper args]
              --memory 512m --memory-swap 512m -v "$CFG":/model/inference/config.json:ro)
   PEAK=-1; CACHE=0; IDLE=0; CUR0=0; CUR1=0; OK=0; RESULT=
   if [ "$wrapped" = 1 ]; then
-    "${run[@]}" --entrypoint python3 -v "$WRAPPER":/h/w.py:ro "$IMAGE" /h/w.py --host 127.0.0.1 --port $PORT --max-image-pixels 40000000 >/dev/null || { echo "$name: worker did not start: FAIL"; return; }
+    "${run[@]}" --entrypoint python3 -v "$WRAPPER":/h/w.py:ro "$IMAGE" /h/w.py --host 127.0.0.1 --port $PORT --max-side 8192 >/dev/null || { echo "$name: worker did not start: FAIL"; return; }
   else
-    "${run[@]}" "$IMAGE" --host 127.0.0.1 --port $PORT --max-image-pixels 40000000 >/dev/null || { echo "$name: worker did not start: FAIL"; return; }
+    "${run[@]}" "$IMAGE" --host 127.0.0.1 --port $PORT --max-side 8192 >/dev/null || { echo "$name: worker did not start: FAIL"; return; }
   fi
   for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.2; done
   local id cg; id=$(docker inspect -f '{{.Id}}' "$cname")

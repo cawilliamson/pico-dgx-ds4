@@ -4,6 +4,9 @@
 // R <= kMaxSessRows consecutive positions (a decode step, R = 1; a verify step, R <= 6; a prefill chunk by
 // steps, exact mode: every layer, every row), or several sessions' runs of consecutive positions (Batch).
 #pragma once
+#include <pthread.h>
+
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -14,6 +17,7 @@
 #include "model/config.h"
 #include "model/exact_rule.h"
 #include "model/ops.h"
+#include "model/vit_slots.h"
 #include "weights/loader.h"
 
 namespace vit {
@@ -308,6 +312,14 @@ class Model {
   // time, and while it is no window command and no settle of owed groups may run (tenant_active: the server waits). Test
   // builds (DSGB10_TEST_FAULTS) have tenant 15, a dummy device block filled with a pattern; DSGB10_LEND_FAIL's `tenant:N` aims a fault.
   int tenant_lend(int tenant, int phase, int64_t mib);
+  // The numbers every tenant leaves for the requests beyond one conversation of the longest window (lend_whole): with vision weights,
+  // one largest image request's rows (main.cpp: rules::lend_keep), so no tenant takes the start floor's image term. Every rank, before
+  // the start's hand-overs. `k_groups` is the image set's maxima K (the work areas + one largest lease):
+  // every non-image tenant leaves K less what the image tenants hold (lend::image_keep_numbers); 0 without vision weights.
+  void set_lend_keep(size_t numbers, int k_groups = 0);
+  // The numbers the pool keeps whatever its tenants take (lend_room_whole: one conversation of the longest window the options allow
+  // and set_lend_keep's), for the start check (rules::tenant_floor_numbers). After set_lend_keep.
+  size_t lend_room_numbers() const;
   bool tenant_active() const;     // a change is in flight
   bool window_may_run() const;    // no window command and no settle of owed groups while a tenant's change is in flight (lend::StoreQueue)
   int tenant_group_count(int id) const;  // the groups tenant `id` holds (settled)
@@ -330,8 +342,23 @@ class Model {
   // lend::kTenantWork, kLendBegin, vision_area_mib()), and kept: it is never given back while the engine runs.
   static constexpr size_t kVitStageBytes = 6u << 20;  // the largest image's pixels (588 B x 9,216 patches) in one piece
   void set_vision(const vit::DevWeights* w);
-  static uint64_t vision_area_bytes();   // what the work area must hold: the largest image (vit::kMaxPatches, at most 1,024 rows)
+  // --leases: the work areas are taken at the first image request's admission and given back after
+  // the last one may no longer encode: tenant 3 on demand instead of required (after set_vision, every rank)
+  void vision_areas_on_demand();
+  // The work area (tenant 3's one block): two areas of the largest image (vit::kMaxPatches, at most 1,024 rows) each, for two images
+  // in flight (vision_unit), then the unit's vote sums. vision_area_mib() is the tenant's take, and the start's floor counts it.
+  static uint64_t vision_area_bytes();
   static uint64_t vision_area_mib() { return (vision_area_bytes() + (1u << 20) - 1) >> 20; }
+  static uint64_t vision_one_area_bytes();  // one area: one image's work area and the one-image command's digest scratch at its end
+  static constexpr int kVitAreas = 2;
+  // The encoder beside decode writes only memory it owns, output slots after its work areas (tenant 3): a job
+  // writes its images' quarter rows into its slot, and the engine thread copies them into the store when the job is done (vision_copy)
+  static constexpr int kVitOutSlots = vitslots::kOutSlots;  // 16 (model/vit_slots.h: a prompt piece's jobs fit)
+  static constexpr uint64_t kVitOutSlotBytes = 2ull * 1024 * 2560;  // two images of at most 1,024 rows, quarter rows (imgrows::kQuarterBytes)
+  static uint64_t vision_out_off();                                  // the slots' offset in the work area
+  int vision_out_free() const;  // the output slots free now: a job beside decode is queued only when one is (model/vit_slots.h)
+  bool vision_out_due() const;  // a job whose rows wait in a slot is done: its copy is due (the server's next pass frees its slot)
+  void vision_copy(int key, int span);                               // kCmdVitCopy: the job whose first image is (key, span) into the store
   // 0: no encoder (no vision weights); 1: ready (the work area is held on this rank); 2: weights loaded, no work area (the start's take failed)
   int vision_state() const;
   uint64_t vision_area_held() const;     // the work area's bytes on this rank
@@ -346,6 +373,36 @@ class Model {
   enum VitStatus { kVitOk = 0, kVitVote, kVitFail };
   static constexpr int kVitBlocks = 32;
   int vision_run(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels);
+  // The encoder beside decode (vit_cmd.cu). vision_beside_start (every rank, serve, after set_vision): a
+  // green context of `sms` SMs (rounded up to the driver's granule), its stream at the lowest priority, and a worker thread whose
+  // images' collectives go over `ring` (a ring of their own: never interleaved with decode's). False, with the reason printed, when
+  // the driver gives no green context: the engine then encodes every image in place.
+  bool vision_beside_start(int sms, comm::Ring& ring);
+  int vision_beside_sms() const;  // the SMs it has; 0: off
+  const std::atomic<double>* vision_job_clock() const;  // the worker's job start (0: idle): the watchdog's unit deadline
+  pthread_t vision_worker_thread();                     // its thread, whose stack the watchdog asks for
+  void vision_beside_off(comm::Ring& ring);       // the worker stops (nothing queued: the start, when a rank has no green context): 0 SMs
+  // A whole image (blocks 0 to the last) queued for the worker, the same call in the same order on every rank; the command thread
+  // goes on at once. Checked here as vision_run checks; rank 0's pixels are copied. Its state: vision_span_state.
+  void vision_run_beside(int key, int span, int row0, int nh, int nw, const uint8_t* pixels);
+  // Image `span` of flight `key` run beside decode: 0 queued or running, 1 written and the four ranks agree, -1 they disagree
+  // (VitStatus kVitVote). *ms: its time on the worker
+  int vision_span_state(int key, int span, double* ms = nullptr) const;
+  void vision_drain(int key = 0);  // until no image of flight `key` (0: of any) is queued or running beside decode
+  // Two or more whole images of flight `key` in one command, two in flight (vit::run_overlapped: each image's compute on its slot's
+  // stream in its own work area, every gather on one comm stream in one order every rank computes from the images alone), the same
+  // call on every rank. Each image's span is byte-equal to its vision_run. Rank 0 passes each image's pixels (pixels[i]), the others
+  // null. Each image's quarter rows are written straight into the flight's numbers as it completes, and the four ranks vote once on
+  // every image's merger output (G1). Returns the same value on every rank; on kVitVote *bad is the first image whose sums differ.
+  // No image may be between its blocks (a unit is whole images); the engine stops otherwise.
+  struct VitUnitImage {
+    int32_t span, row0, nh, nw;  // as vision_run's
+  };
+  static constexpr int kVitUnitMax = 64;  // the most images of one unit (vitsched::kUnitMax)
+  int vision_unit(int key, const VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad);
+  // Two or more whole images queued for the worker as one unit, two in flight (vision_unit's overlap inside the green context, its
+  // gathers on the vision ring); the same call in the same order on every rank. Each image's state: vision_span_state.
+  void vision_run_beside_unit(int key, const VitUnitImage* im, int n, const uint8_t* const* pixels);
   int slots() const;
   int slot_ctx(int s) const;  // positions slot s holds (Options::big_slots)
   // Slot memory (Options::vmm; every call is a no-op or zero without it). slot_reserve: commit the chunks a request of
@@ -459,10 +516,11 @@ class Model {
   // writes rows [row0, row0 + n) from host memory, n at most kImgStageRows; image_free gives a flight's numbers back (key 0:
   // every flight's); image_numbers counts the numbers the flights hold. state_free does not touch them: a flight's rows
   // outlive the session handle its conversation has at any one time.
-  static constexpr size_t kImgStageRows = 408;  // two numbers' rows, 4,177,920 B: the staging buffer's piece
+  static constexpr size_t kImgStageRows = 408;  // whole rows of a staging piece, 4,177,920 B (each rank keeps its quarter of them)
   bool image_take(int key, size_t rows, int slot);
   void image_fill(int key, size_t row0, size_t n, const uint16_t* src);
   void image_free(int key);
+  void image_trim(int key, size_t below);  // the flight's leading numbers whose rows are all below row `below` back (img_rows.h trim)
   size_t image_numbers() const;
   // rows_set: the set of row-sized buffers the chunk (and its look-ahead) runs on, 0 the standing set (M <= Options::prefill_rows),
   // 1 the set lent by the pool (M <= prefill_rows_cap(1)); a set this rank does not hold stops the engine with a message.
@@ -645,6 +703,9 @@ class Model {
   void ride_readings(uint64_t out[4]) const;  // the replicated readings a ride checks across the ranks: image commands, queued jobs, ghosts, free numbers
   bool has_host_ring() const;                 // the engine has its ring: a ride without one in the server would be one rank deciding alone
   void state_ride(uint64_t settled, int h, int budget, const std::vector<int>& live);  // settle up to `settled`, then image (h > 0)
+  void state_clean(int numbers);  // about `numbers` numbers' worth of the uncopied cache at rest imaged now and settled (a consumer was short)
+  size_t state_giveable_all_joint(const std::vector<int>& keep, const std::vector<int>& lines) const;  // state_giveable_joint with the pieces that have no image counted too
+  void state_image(int h, int budget);  // at most `budget` units of h imaged now, the image stream waited for, the jobs settled (a request's end)
   int image_room_pieces(int maxn) const;  // the most pieces (up to maxn) staging takes now
   uint64_t image_pending() const;  // image jobs queued and not settled
   int image_todo(int h) const;     // pieces of h with no image and none queued

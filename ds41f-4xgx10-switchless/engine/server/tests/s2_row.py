@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Judge of a run that stops the engine when the ranks' spill lines differ (written, not run). The run itself, by the caller (the window's
-script), on the production settings file (`--kv-split tiered`, the production pool), the front-end up, the window's own disk tag, KEEP_GIB=0, DSGB10_STORE_CHECK=1 and the store
+"""Judge of a run that stops the engine when the ranks' spill lines differ. The run itself, by the caller, on the served settings file
+(`--kv-split tiered`, the served pool), the front-end up, a disk tag of the run's own, KEEP_GIB=0, DSGB10_STORE_CHECK=1 and the store
 trace on four ranks, automatic restart off:
     a decoding run of 8 users with no image set against the front-end (--front, http://127.0.0.1:8000 where the front-end runs beside the engine), twice back to back, then a third time after 30 s idle
 then this script on the four ranks' logs of the whole row (rank 0's journal and the workers' logs, in rank order):

@@ -41,13 +41,13 @@ instrument independent of the engine's own counters.
            from bit_probe.py)
              engram_lend_test.py fault --socket S --tokens T.npy --mib 6912 --step B|C|back [--before A.json] [--settle 30]
   timing   decode and prefill at each size for the timing arm: --sizes 4096,2032,6912; one decode arm (1 and 3 streams) and one
-           128K prefill per size, rates printed; compare with the S1 build's record of the same arm (the 4-5 % floor)
+           128K prefill per size, rates printed; compare with a run of the same arm on another build (the bench's spread is 4-5 %)
              engram_lend_test.py timing --socket S --tokens T.npy --sizes 4096,2032,6912
-  move     (on the relocation fault build: P0 and G1; with --null, G1-null on the null control.)
+  move     (on a fault build: --save, then --ref; with --null, the null control.)
            A change lands while sessions decode and the numbers it needs are in use: the pool moves them. PROVES, with --save REF.json,
            the reference: sessions A1..A8 (4,096-token prompts, 1,500 tokens, raw log-probability bits), B1 (an 8,192-token prompt, 64
            tokens) stored, one-token sessions until B1 has left its line, B1's next turn (its history + 256 tokens, 64 new: ids, bits,
-           `cached`), and C1..C4 (600 tokens); the longest token gap of the window with no change. With --ref REF.json, G1: the same
+           `cached`), and C1..C4 (600 tokens); the longest token gap of the window with no change. With --ref REF.json: the same
            under new session ids with CONFIG engram 2032 -> 4096 at 10 s, -> 2032 at 25 s, -> 4096 at 35 s of the decoders' run:
            each landing is timed inside the run (STATS asked every 0.25 s) and is within 1.5 s of its CONFIG (+0.5 s resolution); B1 is a
            conversation left on an idle line (no one-token sessions); the first grow's move line has K > 0 (a running request's numbers),
@@ -59,16 +59,16 @@ instrument independent of the engine's own counters.
            differs nowhere means the sums or the replies cannot see a skipped copy: the row is void). Settings (start 1): the fault
            build, served settings + DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1 DSGB10_LOAN_GATE=1 (no loan).
              engram_lend_test.py move --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log (--save REF.json | --ref REF.json) [--null]
-  window   (W1, start 1) C1..C4 decode, then a 1,048,600-token request is submitted: "window: factor 32 open" in the log within 3 s of
+  window   (start 1) C1..C4 decode, then a 1,048,600-token request is submitted: "window: factor 32 open" in the log within 3 s of
            it and before any C ends, no "waits for the window" line, the window's move line has K > 0 (void otherwise) and L > 0, `0 differ`
            on every rank, the four digests equal; the long request is cancelled (CANCEL, 0x03); the C's bits equal the reference's (--ref REF.json from `move --save`)
              engram_lend_test.py window --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log --ref REF.json
-  landing  (G2 and F1, read from rank 0's journal) after a take the test did not make: CONFIG engram to --mib (when the pool is full: STATS
-           pool_free under --free-under and conversations on lines at least --lines), the pass line of the design's F1: the take landed in
+  landing  (read from rank 0's journal) after a take the test did not make: CONFIG engram to --mib (when the pool is full: STATS
+           pool_free under --free-under and conversations on lines at least --lines), the pass line: the take landed in
            1.5 s, its move line has N > 0, L > 0 and E > 0 (else it was not a full landing: exit 2), room + copy + cut at most --budget-ms (400),
            a `0 differ` line from each of the four ranks, the digests equal, no "take waited for an image" line, at most 5 "paused for a tenant's change" lines since the CONFIG, STATS
            change_wait_ms 0 and lend_busy_total unchanged after it; with --fillers N (fill_pool.py's count) the first and the last filler answer their
-           next turn. One connection: it is for G2, not for F1 (dsfront holds the engine's connection there)
+           next turn. One connection (with dsfront up, dsfront holds the engine's connection and this arm cannot run)
              engram_lend_test.py landing --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log --mib 4096 [--free-under 900] [--lines 8]
                  [--budget-ms 400] [--fillers N] [--fill-len 60000]
 """
@@ -538,7 +538,7 @@ def _tops(x):
 
 
 def cmd_move(a):
-    """P0 (--save): B1's first turn, the eight A's, B1's next turn, C1..C4, no change. G1 (--ref): the same order, the three CONFIGs inside the A's
+    """--save: B1's first turn, the eight A's, B1's next turn, C1..C4, no change. --ref: the same order, the three CONFIGs inside the A's
     run, each landing timed inside it. Every row frees what it kept."""
     import json
     from move_lib import (Landings, bits_equal, check_counts, checks, digests_equal, longest_gap, moves, release_all, run_many, stats_by_name,
@@ -550,7 +550,7 @@ def cmd_move(a):
     if a.ref:  # the cache is at 2032 before the run, whatever an earlier row left (the null row follows I1-null at 4096)
         send_config(e, engram_mib=2032)
         if wait_size(e, 2032, window=30.0) is None:
-            print('G1 void: the Engram cache did not come to 2032 MiB before the run')
+            print('move void: the Engram cache did not come to 2032 MiB before the run')
             return 2
         since = _need_logs(a)
     try:
@@ -582,14 +582,14 @@ def cmd_move(a):
     for x in ref['A'] + ref['C'] + [ref['B']]:
         _tops(x)
     if any(t is None for t in L.sent):
-        print('G1 void: the run ended before every CONFIG was sent (%s)' % L.sent)
+        print('move void: the run ended before every CONFIG was sent (%s)' % L.sent)
         return 2
     wait_logs(a.logs)
     mv = moves(a.logs[0], since[0])
     eng = [m for m in mv if m['who'].startswith('Engram') and m['n'] > 0]
     first = eng[:1]
     if not first or not (first[0]['K'] > 0 and first[0]['L'] - first[0]['K'] > 0 and first[0]['B'] > 0):
-        print('G1 void: the first grow moved no running request, no idle line and no bookmark (K > 0, L - K > 0, B > 0 needed): %s' % (first or 'no move line'))
+        print('move void: the first grow moved no running request, no idle line and no bookmark (K > 0, L - K > 0, B > 0 needed): %s' % (first or 'no move line'))
         return 2
     f = first[0]
     print('first grow: %d numbers (%d on lines, %d of them running requests, %d stored, %d bookmark numbers, %d image rows; %d ghost targets), %d evicted; '
@@ -655,7 +655,7 @@ def cmd_window(a):
     wait_logs(a.logs)
     mv = [m for m in moves(a.logs[0], since[0]) if 'window' in m['who']]
     if not mv or not (mv[0]['K'] > 0):
-        print('W1 void: the window\'s move line has no running request\'s numbers (K > 0 needed): %s' % (mv or 'no line'))
+        print('window void: the window\'s move line has no running request\'s numbers (K > 0 needed): %s' % (mv or 'no line'))
         return 2
     check(mv[0]['L'] > 0, 'the window\'s move line has L > 0 (%d, K %d)' % (mv[0]['L'], mv[0]['K']))
     ck = [checks(p, s) for p, s in zip(a.logs, since)]
@@ -668,7 +668,7 @@ def cmd_window(a):
 
 
 def cmd_landing(a):
-    """G2: a full pool (fill_pool.py), one connection (no decoders: the running requests' bits are G1's). The change must move stored numbers
+    """landing: a full pool (fill_pool.py), one connection (no decoders: the running requests' bits are the move arm's). The change must move stored numbers
     (E > 0 beside L > 0), every rank must print `0 differ`, and the first and the last filler must answer their next turn."""
     from move_lib import checks, digests_equal, line_count, log_has, moves, release_all, stats_by_name, wait_logs
     from serve_test import DONE, REASONS

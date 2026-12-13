@@ -9,8 +9,8 @@ import json
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("src", help="input .tokens.json")
+    ap = argparse.ArgumentParser(description="long.tokens.json minus the json task (tokens 566..12902).")
+    ap.add_argument("src", help="input .tokens.json (e.g. golden/long.tokens.json)")
     ap.add_argument("out", help="output .tokens.json")
     ap.add_argument("-n", type=int, default=None, help="keep only the first N tokens")
     args = ap.parse_args()

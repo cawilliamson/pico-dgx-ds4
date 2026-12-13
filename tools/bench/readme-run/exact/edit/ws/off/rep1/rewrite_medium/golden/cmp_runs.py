@@ -8,23 +8,33 @@ import json
 import numpy as np
 
 
-def lsm(x):
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Compare two golden runs' next-token distributions position by position."
+    )
+    p.add_argument("run_a", help="reference run directory (contains manifest.json, logits_full.npy)")
+    p.add_argument("run_b", help="run directory to compare against the reference")
+    p.add_argument(
+        "--top", type=int, default=5,
+        help="number of top tokens used for the |d logprob| spread (default: 5)",
+    )
+    return p.parse_args(argv)
+
+
+def load_run(run_dir):
+    manifest = json.load(open(f"{run_dir}/manifest.json"))
+    logits = np.load(f"{run_dir}/logits_full.npy").astype(np.float64)
+    return manifest, logits
+
+
+def log_softmax(x):
     m = x.max(-1, keepdims=True)
     return x - (m + np.log(np.exp(x - m).sum(-1, keepdims=True)))
 
 
-def load(a_dir, b_dir):
-    ma = json.load(open(f"{a_dir}/manifest.json"))
-    A = np.load(f"{a_dir}/logits_full.npy").astype(np.float64)
-    B = np.load(f"{b_dir}/logits_full.npy").astype(np.float64)
-    n = min(len(A), len(B))
-    A, B = A[-n:], B[-n:]
-    return ma, A, B, n
-
-
-def compare(la, lb, lo, L, first, top):
+def compare_rows(la, lb, rows, first, top):
+    """Compare positions `rows` (absolute indices into the full run) and return stats."""
     agree, d5, kl, clear, near = 0, [], [], [], 0
-    rows = list(range(lo, L - 1))
     for p in rows:
         a, b = la[p - first], lb[p - first]
         oa, ob = np.argsort(-a)[:top], np.argsort(-b)[:2]
@@ -39,34 +49,45 @@ def compare(la, lb, lo, L, first, top):
                 clear.append((p, int(oa[0]), int(ob[0]), round(float(ma_), 3), round(float(mb_), 3)))
             else:
                 near += 1
-    return rows, agree, d5, kl, clear, near
-
-
-def report(label, rows, agree, d5, kl, clear, near, top):
     d5 = np.array(d5)
-    print(f"{label}: {len(rows)} rows, argmax agree {agree}/{len(rows)} (near-tie flips {near}, "
-          f"clear flips {len(clear)}); |d logprob| over a's top-{top}: mean {d5.mean():.4f} median "
-          f"{np.median(d5):.4f} p95 {np.percentile(d5, 95):.4f} max {d5.max():.4f}; "
-          f"KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}")
-    for c in clear:
+    return {
+        "n_rows": len(rows),
+        "agree": agree,
+        "d5": d5,
+        "kl": kl,
+        "clear": clear,
+        "near": near,
+    }
+
+
+def print_stats(label, stats, top):
+    d5, kl = stats["d5"], stats["kl"]
+    n_rows = stats["n_rows"]
+    print(f"{label}: {n_rows} rows, argmax agree {stats['agree']}/{n_rows} (near-tie flips "
+          f"{stats['near']}, clear flips {len(stats['clear'])}); |d logprob| over a's top-{top}: "
+          f"mean {d5.mean():.4f} median {np.median(d5):.4f} p95 {np.percentile(d5, 95):.4f} "
+          f"max {d5.max():.4f}; KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}")
+    for c in stats["clear"]:
         print("  clear flip (pos, a_top, b_top, a_margin, b_margin):", c)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("run_a", help="reference run directory")
-    ap.add_argument("run_b", help="run directory to compare against run_a")
-    ap.add_argument("--top", type=int, default=5, help="top-k for the |d logprob| stat (default: 5)")
-    args = ap.parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    top = args.top
 
-    ma, A, B, n = load(args.run_a, args.run_b)
+    ma, A = load_run(args.run_a)
+    _, B = load_run(args.run_b)
+
+    n = min(len(A), len(B))
+    A, B = A[-n:], B[-n:]
     L, n_prompt = ma["L"], ma["n_prompt"]
     first = L - n
 
-    la, lb = lsm(A), lsm(B)
+    la, lb = log_softmax(A), log_softmax(B)
     for label, lo in (("all positions", first), ("completion positions", max(first, n_prompt - 1))):
-        rows, agree, d5, kl, clear, near = compare(la, lb, lo, L, first, args.top)
-        report(label, rows, agree, d5, kl, clear, near, args.top)
+        rows = list(range(lo, L - 1))
+        stats = compare_rows(la, lb, rows, first, top)
+        print_stats(label, stats, top)
 
 
 if __name__ == "__main__":

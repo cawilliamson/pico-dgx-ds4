@@ -1,8 +1,9 @@
 // server/pixels.h: a SUBMIT that carries its images as pixels (fe::kFlagPixels). The layout (spans, the grids padded to 8 bytes, each
-// image's 588 x n_h x n_w bytes padded to 8), both flags together, n_images 0 or over kMaxImages, a byte count that is not exactly the
+// image's 588 x n_h x n_w bytes padded to 8), both flags together, n_images 0 or over kMaxFrameImages, a byte count that is not exactly the
 // layout's (malformed: the connection closes), a grid that does not match its span's rows, rows over 1,024, patches over kMaxPatches
-// (refused: DONE and a message, the connection lives), and the head's reader (frames.h) on a connection of either version with and
-// without kFlagPrefix. The vectors are the frame's contract for the front-end that sends it.
+// (refused: DONE and a message, the connection lives), and the reader (frames.h) on a connection of either version with and
+// without kFlagPrefix. The vectors are the frame's contract for the front-end that sends it. The pulled frame (kFlagPixelsPull, version 8:
+// the spans and grids, no bytes, up to kMaxImages = 600 images) and its kPixels head are at the end; those cases are marked "pull".
 // Built twice: with -DPICO_OLD_RULES (the reader that does not know the flag: a pixel frame is malformed) the cases marked "red"
 // fail; without it every case passes. Host only: no engine, no GPU.
 #include <cstdint>
@@ -36,7 +37,8 @@ size_t pad8(size_t n) { return (n + 7) & ~size_t(7); }
 
 // A pixel SUBMIT's payload: header, [SubmitPrefix], stop ids, prompt ids, then the image part. `ni` is the count written (it need not
 // be the number of images); `trim`: bytes cut from the end (positive) or zeros added (negative).
-std::vector<char> frame(uint32_t flags, bool with_prefix, const std::vector<Img>& imgs, int64_t ni = -1, int trim = 0, uint32_t n_prompt = 40) {
+std::vector<char> frame(uint32_t flags, bool with_prefix, const std::vector<Img>& imgs, int64_t ni = -1, int trim = 0, uint32_t n_prompt = 40,
+                        bool bytes = true) {
   fe::SubmitHeader h{};
   h.req_id = 7, h.session_id = 3, h.flags = flags | (with_prefix ? fe::kFlagPrefix : 0), h.n_stop_ids = 1, h.n_prompt = n_prompt;
   std::vector<char> p;
@@ -53,6 +55,7 @@ std::vector<char> frame(uint32_t flags, bool with_prefix, const std::vector<Img>
   g.resize(pad8(g.size()), 0);
   p.insert(p.end(), g.begin(), g.end());
   for (const Img& i : imgs) {
+    if (!bytes) break;  // a pulled frame: the part ends after the grids
     std::vector<char> px(pad8(size_t(588) * i.n_h * i.n_w), char(&i - imgs.data() + 1));
     p.insert(p.end(), px.begin(), px.end());
   }
@@ -124,16 +127,17 @@ int main() {
     check(pixels::parse(both.data(), both.size(), 0, fe::kFlagPixels | fe::kFlagImages).v == V::kMalformed, "both flags: pixels::parse alone says malformed");
   }
 
-  // n 0 and over kMaxImages (the count is read before anything else is believed)
-  for (uint32_t ver : vers) {
+  // n 0 and over kMaxFrameImages (the count is read before anything else is believed): a whole frame keeps 100 on every version
+  for (uint32_t ver : {fe::kVersion, fe::kVersionPrefix, fe::kVersionPull}) {
     check(read(frame(fe::kFlagPixels, false, three, 0), ver) == V::kMalformed, "n_images 0: malformed");
-    check(read(frame(fe::kFlagPixels, false, three, fe::kMaxImages + 1), ver) == V::kMalformed, "n_images over kMaxImages: malformed");
+    check(read(frame(fe::kFlagPixels, false, three, fe::kMaxFrameImages + 1), ver) == V::kMalformed, "n_images over kMaxFrameImages: malformed");
     check(read(frame(fe::kFlagPixels, false, {}, 0), ver) == V::kMalformed, "no image at all: malformed");
-    std::vector<Img> many(fe::kMaxImages, Img{1, -1, 3, 3});
-    check(read(frame(fe::kFlagPixels, false, many), ver) == V::kOk, "red: kMaxImages images (3 x 3 patches each) read");
+    std::vector<Img> many(fe::kMaxFrameImages, Img{1, -1, 3, 3});
+    check(read(frame(fe::kFlagPixels, false, many), ver) == V::kOk, "red: kMaxFrameImages images (3 x 3 patches each) read");
     many.push_back(Img{1, -1, 3, 3});
-    check(read(frame(fe::kFlagPixels, false, many), ver) == V::kMalformed, "kMaxImages + 1 images, the count written truthfully: malformed");
+    check(read(frame(fe::kFlagPixels, false, many), ver) == V::kMalformed, "kMaxFrameImages + 1 images in a whole frame, the count written truthfully: malformed");
   }
+  check(fe::kMaxFrameImages == 100 && fe::kMaxImages == 600 && fe::kMaxTotalImageRows == 600u * 1024u, "pull: the limits: a whole frame 100, a request 600, 614,400 rows");
 
   // a byte count that is not exactly the layout's: one byte short, one byte long, a whole image missing, the count of bytes
   // of a bigger grid than the data holds
@@ -203,6 +207,59 @@ int main() {
     std::memcpy(rows.data(), &h, sizeof h);
     rows.resize(sizeof h + 12);
     check(!frames::parse_submit_head(rows.data(), rows.size(), ver, &hh, &px, &base), "red: kFlagPixels with no image part: malformed");
+  }
+
+  // ---- pulled pixels (kFlagPixelsPull, version 8): the spans and the grids only
+  {
+    const uint32_t P = fe::kFlagPixels | fe::kFlagPixelsPull;
+    pixels::Parsed px;
+    const std::vector<char> f = frame(P | fe::kFlagKeep, false, three, -1, 0, 40, false);
+    check(read(f, fe::kVersionPull, &px) == V::kOk && px.spans.size() == 3 && px.grids.size() == 3 && px.grids[1].n_h == 39 && px.off.empty(),
+          "pull: version 8 reads the spans and the grids, no offsets");
+    check(f.size() == sizeof(fe::SubmitHeader) + 4 * 41 + 4 + 3 * 16 + 16, "pull: the part ends after the grids' padded array");
+    check(read(frame(P, true, three, -1, 0, 40, false), fe::kVersionPull) == V::kOk, "pull: with kFlagPrefix too");
+    for (uint32_t ver : {fe::kVersion, fe::kVersionPrefix, fe::kVersionWait, fe::kVersionRefuse})
+      check(read(f, ver) == V::kMalformed, "pull: the flag on a connection older than version 8: malformed");
+    check(read(frame(fe::kFlagPixelsPull, false, three, -1, 0, 40, false), fe::kVersionPull) == V::kMalformed, "pull: the flag without kFlagPixels: malformed");
+    check(read(frame(P, false, three), fe::kVersionPull) == V::kMalformed, "pull: a pulled frame with its pixels in it: malformed (the bytes are not the layout's)");
+    check(read(frame(P, false, three, -1, 1, 40, false), fe::kVersionPull) == V::kMalformed, "pull: one byte short: malformed");
+    check(read(frame(P, false, three, -1, -1, 40, false), fe::kVersionPull) == V::kMalformed, "pull: one byte long: malformed");
+    std::vector<Img> many(fe::kMaxImages, Img{1, -1, 3, 3});
+    check(read(frame(P, false, many, -1, 0, 40, false), fe::kVersionPull) == V::kOk, "pull: 600 images read (DeepSeek's limit)");
+    many.push_back(Img{1, -1, 3, 3});
+    check(read(frame(P, false, many, -1, 0, 40, false), fe::kVersionPull) == V::kMalformed, "pull: 601 images: malformed");
+    std::string why;
+    check(read(frame(P, false, {Img{10, 5, 3, 3}}, -1, 0, 40, false), fe::kVersionPull, nullptr, &why) == V::kRefused && why.find("makes 4 rows") != std::string::npos,
+          "pull: a grid that does not match its span's rows is refused as for a whole frame");
+    check(pixels::bytes_of({39, 39}) == 588u * 39 * 39 && pixels::bytes_of({96, 96}) == 5419008u, "pull: an image's kPixels bytes are 588 x n_h x n_w, unpadded");
+  }
+  // ---- the kPixels head, kPull and kCaps by version
+  {
+    std::vector<char> b(sizeof(fe::PixelsHeader) + 10);
+    const fe::PixelsHeader x{42, 3, 0};
+    std::memcpy(b.data(), &x, sizeof x);
+    fe::PixelsHeader got{};
+    size_t bytes = 0;
+    check(frames::parse_pixels_head(b.data(), b.size(), fe::kVersionPull, &got, &bytes) && got.req_id == 42 && got.image == 3 && bytes == 10,
+          "pull: a kPixels head is read on version 8, its bytes after it");
+    check(!frames::parse_pixels_head(b.data(), b.size(), fe::kVersionRefuse, &got, &bytes), "pull: a kPixels frame on version 7: malformed");
+    check(!frames::parse_pixels_head(b.data(), sizeof x - 1, fe::kVersionPull, &got, &bytes), "pull: a kPixels frame shorter than its head: malformed");
+    const std::vector<char> pf = frames::pull_frame(fe::kVersionPull, 42, 3);
+    fe::FrameHeader fh{};
+    std::memcpy(&fh, pf.data(), sizeof fh);
+    fe::Pull pl{};
+    std::memcpy(&pl, pf.data() + sizeof fh, sizeof pl);
+    check(pf.size() == 8 + 16 && fh.type == fe::kPull && fh.size == 16 && pl.req_id == 42 && pl.image == 3, "pull: kPull is 0x87, 16 bytes: req_id, image");
+    check(frames::pull_frame(fe::kVersionRefuse, 42, 3).empty(), "pull: no kPull to a connection of version 7");
+    const std::vector<char> cf = frames::caps_frame(fe::kVersionPull, 1234);
+    fe::Caps cp{};
+    std::memcpy(&fh, cf.data(), sizeof fh);
+    std::memcpy(&cp, cf.data() + sizeof fh, sizeof cp);
+    check(cf.size() == 8 + 16 && fh.type == fe::kCaps && cp.max_images == 600 && cp.max_image_rows == 1234, "pull: kCaps is 0x88: max_images, max_image_rows");
+    for (uint32_t ver : {fe::kVersion, fe::kVersionPrefix, fe::kVersionWait, fe::kVersionRefuse})
+      check(frames::caps_frame(ver, 1234).empty(), "pull: no kCaps to a connection older than version 8 (a version-7 front-end connects unchanged)");
+    check(frames::version_ok(fe::kVersionPull) && frames::has_prefix(fe::kVersionPull) && frames::has_pull(fe::kVersionPull) && !frames::has_pull(fe::kVersionRefuse),
+          "pull: version 8 is accepted, has everything 7 has, and pulls");
   }
 
   std::printf(fails ? "pixels_test FAILED (%d)\n" : "pixels_test passed\n", fails);

@@ -13,7 +13,7 @@ import numpy as np
 
 
 def load_tokenizer():
-    """Return the HF tokenizer, or None if transformers/the model is unavailable."""
+    """Load the tokenizer used to map SGLang's top-5 token bytes back to ids, or None if unavailable."""
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained("/models")

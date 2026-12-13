@@ -96,7 +96,7 @@ struct Npy {
     if (descr != "<i4") die("npy: dtype %s, not <i4", descr.c_str());
     return reinterpret_cast<const int32_t*>(data) + row * row_elems();
   }
-  int64_t ival(size_t i) const {  // element i of an integer array, as an int64_t
+  int64_t ival(size_t i) const {  // element i of an <i8/<i4 array, as an int64_t
     if (descr == "<i8") return reinterpret_cast<const int64_t*>(data)[i];
     if (descr == "<i4") return reinterpret_cast<const int32_t*>(data)[i];
     die("npy: dtype %s is not an integer", descr.c_str());
