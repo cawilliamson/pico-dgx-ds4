@@ -129,7 +129,7 @@ With the switch set up by [`NETWORK.md`](NETWORK.md), rank 0 reaching ranks 1-3 
 2. **Clone this repository on rank 0 and describe your four Sparks:**
 
    ```bash
-   git clone https://github.com/rbb-dev/pico-dgx-ds4.git && cd pico-dgx-ds4
+   git clone https://github.com/rbb-dev/deepseek-v4.1-flash-4x-dgx-spark.git && cd deepseek-v4.1-flash-4x-dgx-spark
    cp deploy/setup.conf.example deploy/setup.conf      # the checkpoint's folder, each Spark's hostname and addresses
    ```
 

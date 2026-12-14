@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deploy/setup.sh: pico-dgx-ds4 on four DGX Sparks, from the downloaded checkpoint to a served and checked engine.
+# deploy/setup.sh: deepseek-v4.1-flash-4x-dgx-spark, from the downloaded checkpoint to a served and checked engine.
 #
 # Run it on rank 0, from a clone of this repository, after copying deploy/setup.conf.example to deploy/setup.conf and
 # filling it in. The only thing done before is the checkpoint's download (setup.conf says how).
@@ -389,7 +389,7 @@ refuse_beside_a_running_engine() {
 load_config
 mkdir -p "$LOG"
 refuse_beside_a_running_engine
-(( $# )) || { say "pico-dgx-ds4's setup: ${#STEPS[@]} steps, about 25 minutes on four Sparks for a first install (the weights about 18), about 5 for an upgrade (the weights kept)"; set -- "${STEPS[@]}"; }
+(( $# )) || { say "deepseek-v4.1-flash-4x-dgx-spark's setup: ${#STEPS[@]} steps, about 25 minutes on four Sparks for a first install (the weights about 18), about 5 for an upgrade (the weights kept)"; set -- "${STEPS[@]}"; }
 for step in "$@"; do
   [[ " ${STEPS[*]} " == *" $step "* ]] || die "no step '$step': the steps are ${STEPS[*]}"
   say "== $step (${ABOUT[$step]})"

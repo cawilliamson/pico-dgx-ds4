@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report security problems privately through GitHub:
-[Report a vulnerability](https://github.com/rbb-dev/pico-dgx-ds4/security/advisories/new). Do not open a public issue.
+[Report a vulnerability](https://github.com/rbb-dev/deepseek-v4.1-flash-4x-dgx-spark/security/advisories/new). Do not open a public issue.
 
 Include what is affected (engine, front-end, media worker, dashboard or the deploy scripts), the commit, how to reproduce it,
 and what an attacker could do with it.

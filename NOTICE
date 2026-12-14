@@ -33,7 +33,7 @@ with its licence:
 
 No model weights are included, except the abliteration file above, which is derived from them.
 
-## This fork (pico-dgx-ds4)
+## This fork (deepseek-v4.1-flash-4x-dgx-spark)
 
 Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
 The upstream LICENSE is unchanged and covers the changes too. The changes are listed in CHANGES-pico.md.
