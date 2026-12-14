@@ -210,7 +210,10 @@ int Model::Impl::rows_tenant_lend(int phase, int64_t mib) {
 }
 
 bool Model::Impl::pf_big_ready() const {
-  return pf && pf->loan.st.load() != 1 && pf->big.cap > 0 && !drv.active() && tenants.groups_of(lend::kTenantPrefill) > 0 &&
+  // only a change of this set's own tenant makes it not whole: another tenant's change in flight (an image request's work area or
+  // staging, the Engram cache) leaves it as it is, and a prompt reading on it reads on (its give-back waits for its readers)
+  const bool own_change = drv.active() && drv.change().id == lend::kTenantPrefill;
+  return pf && pf->loan.st.load() != 1 && pf->big.cap > 0 && !own_change && tenants.groups_of(lend::kTenantPrefill) > 0 &&
          tenants.pending_of(lend::kTenantPrefill) == 0;
 }
 

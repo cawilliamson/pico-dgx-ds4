@@ -912,6 +912,7 @@ Fixes to code this repository builds on; each was shown failing before the fix.
 
 | Fix | Before | After |
 |---|---|---|
+| A prompt read on the lent row buffers reads on while an image request takes its memory | the engine stopped when an image request took its memory during a long prompt | both answered |
 | A request that ends inside a batch gets its end at once | beside two long outputs, a 20-token answer came back after 12.1 s | 0.35 s |
 | A client that leaves ends its request wherever it waits | a queued or non-streaming request ran to its end for nobody | it ends at once, streaming or not |
 | Engram look-ahead used only by its own conversation | a prompt cancelled between pieces could give another conversation a wrong output (4 of 5 in the test) | 5 of 5 equal |
