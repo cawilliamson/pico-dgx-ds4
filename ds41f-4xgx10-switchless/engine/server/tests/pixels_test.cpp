@@ -6,6 +6,7 @@
 // the spans and grids, no bytes, up to kMaxImages = 600 images) and its kPixels head are at the end; those cases are marked "pull".
 // Built twice: with -DPICO_OLD_RULES (the reader that does not know the flag: a pixel frame is malformed) the cases marked "red"
 // fail; without it every case passes. Host only: no engine, no GPU.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -254,7 +255,8 @@ int main() {
     const std::vector<char> cf = frames::caps_frame(fe::kVersionPull, 1234);
     fe::Caps cp{};
     std::memcpy(&fh, cf.data(), sizeof fh);
-    std::memcpy(&cp, cf.data() + sizeof fh, sizeof cp);
+    check(cf.size() >= sizeof fh && fh.size == cf.size() - sizeof fh && fh.size <= sizeof cp, "pull: kCaps' size is its payload's, at most a Caps");
+    std::memcpy(&cp, cf.data() + sizeof fh, std::min<size_t>(cf.size() - sizeof fh, sizeof cp));
     check(cf.size() == 8 + 16 && fh.type == fe::kCaps && cp.max_images == 600 && cp.max_image_rows == 1234, "pull: kCaps is 0x88: max_images, max_image_rows");
     for (uint32_t ver : {fe::kVersion, fe::kVersionPrefix, fe::kVersionWait, fe::kVersionRefuse})
       check(frames::caps_frame(ver, 1234).empty(), "pull: no kCaps to a connection older than version 8 (a version-7 front-end connects unchanged)");

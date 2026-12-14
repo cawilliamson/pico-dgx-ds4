@@ -527,13 +527,16 @@ class Io {
       }
       // a front-end that pulls pixels learns what this engine takes right after the second HELLO (never inside it: a HELLO of version 7
       // with any more bytes is refused by a front-end of version 7)
-      if (std::vector<char> caps = frames::caps_frame(hi.version, max_image_rows_, lease_caps_); !caps.empty()) send(c, std::move(caps));
+      const bool drops = frames::wants_dropped(hi.version, hi);
+      if (std::vector<char> caps = frames::caps_frame(hi.version, max_image_rows_, lease_caps_, drops); !caps.empty()) send(c, std::move(caps));
       // then the sessions this engine holds (protocol 9), before any SUBMIT of the connection is read: the front-end forgets the others.
-      // Never before the server's first list (the kept sessions loaded): until then this reader waits
+      // Not before the first list. A kDropped connection hears of a drop exactly when its kHeld held the id.
       if (frames::has_lease(hi.version)) {
-        const std::optional<std::vector<uint64_t>> ids = held_list_.wait([] { return g_stop.load(); });
-        if (!ids) return false;  // the engine stops before it loaded its kept sessions: no kHeld, the connection closes
-        if (std::vector<char> b = frames::held_frame(hi.version, *ids); !b.empty()) send(c, std::move(b));
+        const uint32_t ver = hi.version;
+        if (!held_list_.answer([] { return g_stop.load(); }, drops ? std::shared_ptr<void>(c) : nullptr, [&](const std::vector<uint64_t>& ids) {
+              if (std::vector<char> b = frames::held_frame(ver, ids); !b.empty()) send(c, std::move(b));
+            }))
+          return false;
       }
     } else if (h.type == fe::kSubmit) {
       Event e;
@@ -999,13 +1002,24 @@ class Server {
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
   // The front-end's ids of every session held (resident, split or on the disk tier; an alternate answers to its owner's id), to the
   // reader for kHeld at each connect: once the kept sessions are loaded, then whenever the list changes (checked every pass)
+  // A rebuilt list without some ids tells the front-ends that asked (kDropped), only here between runs.
   void publish_held() {
+    held::Notice note;
     io_.held_list().publish(sess_gen_, [&] {
       std::vector<uint64_t> ids;
       ids.reserve(sess_.size());
       for (const auto& [key, S] : sess_) ids.push_back(S.owner ? S.owner : key);
       return ids;
-    });
+    }, &note, &reported_kept_);
+    reported_kept_.clear();
+    if (note.dropped.empty()) return;
+    int told = 0;
+    for (const std::shared_ptr<void>& t : note.to) {
+      const ConnP c = std::static_pointer_cast<Conn>(t);
+      if (std::vector<char> b = frames::dropped_frame(c->version.load(), note.dropped); !b.empty() && !c->dead) io_.send(c, std::move(b)), ++told;
+    }
+    if (g_log_detail || told)
+      std::printf("serve: %zu held session(s) no longer held; %d front-end connection(s) told (kDropped)\n", note.dropped.size(), told);
   }
   uint64_t sess_gen_ = 1;  // bumped wherever a session is added to or removed from sess_ (publish_held builds its list again then)
 
@@ -5321,8 +5335,10 @@ class Server {
     const uint64_t n = n_hist >= 0 ? (uint64_t)n_hist : (uint64_t)S->hist.size();
     prefix::reported_at(&S->ep, n);
     t.epoch = S->ep.value, t.n_hist = (uint32_t)n;
+    reported_kept_.push_back(f.rq.h.session_id);
     return t;
   }
+  std::vector<uint64_t> reported_kept_;
 
   // A pulling request's read ended (pf_end): its image rows go back to the pool now, what it knew written with them (the next read encodes
   // again what it reaches), and its slots (a frame still coming for it is dropped).

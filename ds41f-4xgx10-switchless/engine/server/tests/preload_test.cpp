@@ -503,9 +503,27 @@ int main() {
   {  // the held sessions at the connect: right after kCaps, before the reader reads any SUBMIT of the connection, and never before the
      // kept sessions are loaded (the reader waits for the server's first list)
     const std::string sv = read("server/serve.cpp");
-    const size_t caps = sv.find("frames::caps_frame(hi.version"), held = sv.find("frames::held_frame(hi.version");
+    const size_t caps = sv.find("frames::caps_frame(hi.version"), held = sv.find("frames::held_frame(ver");
     check(caps != std::string::npos && held != std::string::npos && caps < held, "the HELLO's answer sends kHeld right after kCaps");
-    check(sv.find("held_list_.wait(") != std::string::npos, "the reader answers a protocol-9 connect through held::List's wait (held_test: its behaviour)");
+    check(sv.find("held_list_.answer(") != std::string::npos, "the reader answers a protocol-9 connect through held::List's answer (held_test: its behaviour)");
+    check(sv.find("const bool drops = frames::wants_dropped(hi.version, hi);") != std::string::npos &&
+              sv.find("drops ? std::shared_ptr<void>(c) : nullptr") != std::string::npos,
+          "the reader keeps a connection for kDropped only when its HELLO asked (kHelloDropped)");
+    check(sv.find("frames::caps_frame(hi.version, max_image_rows_, lease_caps_, drops)") != std::string::npos,
+          "CAPS says kDropped follows exactly when the HELLO asked");
+    size_t n_drop = 0, n_pub = 0;
+    for (size_t at = sv.find("frames::dropped_frame("); at != std::string::npos; at = sv.find("frames::dropped_frame(", at + 1)) ++n_drop;
+    for (size_t at = sv.find("publish_held();"); at != std::string::npos; at = sv.find("publish_held();", at + 1)) ++n_pub;
+    const size_t body = sv.find("void publish_held() {"), body_end = sv.find("\n  }\n", body), drop_at = sv.find("frames::dropped_frame(");
+    const size_t loop_fn = sv.find("  void loop() {"), top = sv.find("      publish_held();", loop_fn), first_run = sv.find("il_pass();", loop_fn);
+    check(n_drop == 1 && body != std::string::npos && drop_at > body && drop_at < body_end,
+          "kDropped is built in one place, publish_held (" + std::to_string(n_drop) + " places)");
+    check(n_pub == 2 && top != std::string::npos && first_run != std::string::npos && top < first_run,
+          "publish_held runs at the start and at the top of the loop only, before the pass's run (" + std::to_string(n_pub) + " calls)");
+    const size_t rep = sv.find("fe::DoneTail report_of("), rep_push = sv.find("reported_kept_.push_back(f.rq.h.session_id);", rep);
+    check(rep != std::string::npos && rep_push != std::string::npos && rep_push < sv.find("\n  }\n", rep) &&
+              sv.find("}, &note, &reported_kept_);") != std::string::npos && sv.find("reported_kept_.clear();") != std::string::npos,
+          "a DONE's kept session is noted (report_of) and counted at the next rebuild (a session made and dropped between two is told too)");
     const size_t kept = sv.find("s.load_kept();"), pub = sv.find("s.publish_held();"), loop = sv.find("s.loop();");
     check(kept != std::string::npos && pub != std::string::npos && loop != std::string::npos && kept < pub && pub < loop,
           "the server lists its held sessions once the kept ones are loaded, before it serves");

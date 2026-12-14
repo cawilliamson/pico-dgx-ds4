@@ -159,13 +159,15 @@ struct LeaseCaps {
 };
 // The kCaps frame for a connection of version `ver` with the lease fields: the v8 head alone on a kVersionPull connection, the whole Caps on
 // a kVersionLease one, empty on an older one
-inline std::vector<char> caps_frame(uint32_t ver, uint64_t max_image_rows, const LeaseCaps& lc) {
+// `dropped`: the HELLO asked for kDropped
+inline std::vector<char> caps_frame(uint32_t ver, uint64_t max_image_rows, const LeaseCaps& lc, bool dropped = false) {
   if (!has_lease(ver)) return caps_frame(ver, max_image_rows);  // the v8 head (or nothing) to an older connection
   fe::Caps x{};
   x.max_images = fe::kMaxImages, x.max_image_rows = max_image_rows;
   x.lease_max_bytes = lc.lease_max_bytes, x.lease_unit_bytes = lc.lease_unit_bytes, x.pull_window_bytes = lc.pull_window_bytes;
   x.text_frame_max_bytes = lc.text_frame_max_bytes, x.linger_ms = lc.linger_ms;
   x.flags = fe::kCapsHeldFollows;  // every protocol-9 connect gets kHeld after this CAPS (or, on a stop during the start, a close)
+  if (dropped) x.flags |= fe::kCapsDroppedFollows;
   std::vector<char> b(sizeof(fe::FrameHeader) + sizeof x);
   const fe::FrameHeader fh{(uint32_t)sizeof x, fe::kCaps, 0};
   std::memcpy(b.data(), &fh, sizeof fh);
@@ -210,19 +212,25 @@ inline std::vector<char> reconciled_frame(uint32_t ver, const std::vector<uint64
   if (!ids.empty()) std::memcpy(b.data() + sizeof fh + sizeof rh, ids.data(), ids.size() * sizeof(uint64_t));
   return b;
 }
-// kHeld (kVersionLease only, else empty): every session the engine holds, sent once at the connect right after kCaps and before any
-// SUBMIT is read, so the front-end's table forgets the sessions this engine does not have (a start that kept none, say)
-inline std::vector<char> held_frame(uint32_t ver, const std::vector<uint64_t>& ids) {
+// A list of session ids as kHeld and kDropped carry it, with its frame header; empty below kVersionLease
+inline std::vector<char> ids_frame(uint32_t ver, uint16_t type, const std::vector<uint64_t>& ids) {
   if (!has_lease(ver)) return {};
   const fe::ReconcileHead rh{(uint32_t)ids.size(), 0};
   const size_t body = sizeof rh + ids.size() * sizeof(uint64_t);
   std::vector<char> b(sizeof(fe::FrameHeader) + body);
-  const fe::FrameHeader fh{(uint32_t)body, fe::kHeld, 0};
+  const fe::FrameHeader fh{(uint32_t)body, type, 0};
   std::memcpy(b.data(), &fh, sizeof fh);
   std::memcpy(b.data() + sizeof fh, &rh, sizeof rh);
   if (!ids.empty()) std::memcpy(b.data() + sizeof fh + sizeof rh, ids.data(), ids.size() * sizeof(uint64_t));
   return b;
 }
+// kHeld (kVersionLease only): every session the engine holds, sent once at the connect right after kCaps
+// and before any SUBMIT is read.
+inline std::vector<char> held_frame(uint32_t ver, const std::vector<uint64_t>& ids) { return ids_frame(ver, fe::kHeld, ids); }
+// kDropped (kVersionLease, when the HELLO asked): ids the engine held and no longer holds, in kHeld's layout
+inline std::vector<char> dropped_frame(uint32_t ver, const std::vector<uint64_t>& ids) { return ids_frame(ver, fe::kDropped, ids); }
+// Whether a HELLO asks for kDropped: protocol 9 with kHelloDropped
+inline bool wants_dropped(uint32_t ver, const fe::HelloFe& hi) { return has_lease(ver) && (hi.flags & fe::kHelloDropped) != 0; }
 // A kReconcile payload `p` (n bytes): false when malformed (below kVersionLease, a reserved field set, or a length its count does not
 // account for): the connection closes
 inline bool parse_reconcile(const char* p, size_t n, uint32_t ver, std::vector<uint64_t>* ids) {

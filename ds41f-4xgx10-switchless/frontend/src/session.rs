@@ -269,6 +269,9 @@ pub struct SessionTable {
     /// SUBMIT (a fork waiting for a slot or room), and a RELEASE of the base before that turns the fork into a cold read.
     forks: HashMap<u64, u64>,
     pins: HashMap<u64, u32>,
+    /// Sessions the engine dropped while in a request: no candidate meanwhile, gone when it ends unless its
+    /// DONE shows the engine ran it again.
+    dropped: std::collections::HashSet<u64>,
     /// Test control: `finish` appends the new cuts without first dropping those above the cut the request continued from.
     #[cfg(test)]
     append_without_truncating: bool,
@@ -889,6 +892,7 @@ impl SessionTable {
             image_bytes: 0,
             forks: HashMap::new(),
             pins: HashMap::new(),
+            dropped: Default::default(),
             #[cfg(test)]
             append_without_truncating: false,
             #[cfg(test)]
@@ -1008,7 +1012,7 @@ impl SessionTable {
         for level in (0..p.keys.len()).rev() {
             for &id in self.index.get(&p.keys[level]).map_or(&[][..], |v| &v[..]) {
                 let s = &self.sessions[&id];
-                if s.ablit != p.ablit || only.is_some_and(|f| s.factor != f) || !s.ready() {
+                if s.ablit != p.ablit || only.is_some_and(|f| s.factor != f) || !s.ready() || self.dropped.contains(&id) {
                     continue;
                 }
                 let cut = shared_cut(s, p);
@@ -1095,13 +1099,49 @@ impl SessionTable {
     /// forked that the engine would read cold). Returns how many went.
     pub fn engine_holds(&mut self, held: &[u64]) -> usize {
         let held: std::collections::HashSet<u64> = held.iter().copied().collect();
-        // a session in a request (busy, or the base a fork reads) stays: that request's end settles it (finish, give_up)
-        let gone: Vec<u64> =
-            self.sessions.iter().filter(|&(id, s)| !s.busy && !self.pins.contains_key(id) && !held.contains(id)).map(|(&id, _)| id).collect();
-        for &id in &gone {
-            self.remove(id);
+        let lost: Vec<u64> = self.sessions.keys().copied().filter(|id| !held.contains(id)).collect();
+        self.engine_dropped(&lost)
+    }
+
+    /// Forgets the sessions the engine dropped: an idle one at once, one in a request when that request
+    /// ends. Returns how many went now.
+    pub fn engine_dropped(&mut self, ids: &[u64]) -> usize {
+        let mut now = 0;
+        for &id in ids {
+            let Some(s) = self.sessions.get(&id) else { continue };
+            if s.busy || self.pins.contains_key(&id) {
+                self.dropped.insert(id);
+            } else {
+                self.remove(id);
+                now += 1;
+            }
         }
-        gone.len()
+        now
+    }
+
+    /// A DONE that kept these sessions, in the wire's order: a DROPPED before it is undone, one after it
+    /// marks the session afresh.
+    pub fn engine_kept(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.dropped.remove(id);
+        }
+    }
+
+    /// A session the engine dropped while in a request goes once that request has ended.
+    fn settle_dropped(&mut self, id: u64) {
+        if !self.dropped.contains(&id) {
+            return;
+        }
+        match self.sessions.get(&id) {
+            None => {
+                self.dropped.remove(&id);
+            }
+            Some(s) if s.busy || self.pins.contains_key(&id) => {}
+            Some(_) => {
+                self.dropped.remove(&id);
+                self.remove(id);
+            }
+        }
     }
 
     /// Choose the session and the ids for a prompt of the weights path `ablit`: only sessions of
@@ -1129,6 +1169,7 @@ impl SessionTable {
         self.changes += 1;
         self.unpin(session_id);
         if !self.sessions.contains_key(&session_id) {
+            self.dropped.remove(&session_id);
             return;
         }
         let gen_bytes = tok.decode_bytes(generated);
@@ -1189,6 +1230,7 @@ impl SessionTable {
         s.images = turn.images.to_vec();
         s.busy = false;
         self.enter(session_id);
+        self.settle_dropped(session_id);
     }
 
     /// A request that ended without a DONE (its client left, or it was cancelled in the queue) changes nothing in its session but
@@ -1200,8 +1242,10 @@ impl SessionTable {
         let Some(s) = self.sessions.get_mut(&session_id) else { return false };
         s.busy = false;
         if s.ready() {
+            self.settle_dropped(session_id);
             return false;
         }
+        self.dropped.remove(&session_id);
         self.remove(session_id);
         true
     }
@@ -1230,6 +1274,7 @@ impl SessionTable {
     /// Remove session `id` from the table and the index.
     fn remove(&mut self, id: u64) {
         self.changes += 1;
+        self.dropped.remove(&id);
         self.unpin(id);
         self.leave(id);
         self.sessions.remove(&id);
@@ -1249,6 +1294,7 @@ impl SessionTable {
             *n -= 1;
             if *n == 0 {
                 self.pins.remove(&base);
+                self.settle_dropped(base);
             }
         }
     }
@@ -1348,6 +1394,11 @@ impl SessionTable {
     #[cfg(test)]
     pub fn busy_count(&self) -> usize {
         self.sessions.values().filter(|s| s.busy).count()
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, id: u64) -> bool {
+        self.sessions.contains_key(&id)
     }
 
     pub fn len(&self) -> usize {
@@ -1573,6 +1624,7 @@ mod tests {
         /// The engine restarts below the shared ids now and then and drops a session now and then.
         wild: bool,
         rng: u64,
+        between: Option<Box<dyn FnMut(&mut SessionTable, &Plan)>>,
     }
 
     /// One request as it went to the engine.
@@ -1585,7 +1637,7 @@ mod tests {
 
     impl<'a> Rig<'a> {
         fn new(tok: &'a Tokenizer, version: u32, wild: bool, seed: u64) -> Rig<'a> {
-            Rig { t: SessionTable::new(1 << 20, 1 << 40), tok, e: Eng::default(), version, wild, rng: seed }
+            Rig { t: SessionTable::new(1 << 20, 1 << 40), tok, e: Eng::default(), version, wild, rng: seed, between: None }
         }
 
         /// One request of a text that quotes no spelling (`marked`).
@@ -1622,6 +1674,9 @@ mod tests {
             let sent_prefix = prefix && !gone;
             // a connection of version 4 has no tail
             let tail = (self.version >= 5).then_some(tail);
+            if let Some(f) = self.between.as_mut() {
+                f(&mut self.t, &plan);
+            }
             self.t.finish(plan.session_id, &Turn { prompt, from, state: &state, suffix: &ids, images }, reply, tail, self.tok);
             Sent { plan, built, prefix: sent_prefix, gone }
         }
@@ -2863,6 +2918,56 @@ mod tests {
         let p3 = rig.turn(&x3, false, &k3, &gen);
         assert!(p3.plan.from.bytes <= first.find(PH).unwrap(), "a cut before the changed image: {}", p3.plan.from.bytes);
         assert_eq!(p3.built, p2.built, "the cold ids are the continued session's");
+    }
+
+    #[test]
+    fn a_dropped_session_is_forgotten_now_or_when_its_request_ends() {
+        let tok = crate::tokenizer::synthetic::tokenizer();
+        let mut rig = Rig::new(&tok, 5, false, 1);
+        let q = |what: &str| format!("{SYS}<｜User｜>please tell me about {what} in a few careful words<｜Assistant｜></think>");
+        let gen = reply(&tok, "A cat.");
+        let a = rig.turn(&q("the first topic"), false, &[], &gen);
+        assert_eq!(rig.t.engine_dropped(&[a.plan.session_id]), 1, "an idle session goes at once");
+        let hist = format!("{}A cat.<｜end▁of▁sentence｜>", q("the first topic"));
+        let a2 = rig.turn(&turn(&hist, "and more?"), false, &[], &gen);
+        assert!(a2.plan.session_id != a.plan.session_id && a2.plan.base_session_id != a.plan.session_id, "the dropped session continued");
+        let b = rig.turn(&q("the second topic"), false, &[], &gen);
+        rig.between = Some(Box::new(|t: &mut SessionTable, p: &Plan| {
+            assert_eq!(t.engine_dropped(&[p.session_id]), 0, "a session in a request does not go at once");
+            t.engine_kept(&[p.session_id]);
+        }));
+        let hist = format!("{}A cat.<｜end▁of▁sentence｜>", q("the second topic"));
+        let b2 = rig.turn(&turn(&hist, "and more?"), false, &[], &gen);
+        assert_eq!(b2.plan.session_id, b.plan.session_id, "fixture: the second turn continues in place");
+        assert!(rig.t.sessions.contains_key(&b.plan.session_id), "the engine ran it again: it stays");
+        rig.between = Some(Box::new(|t: &mut SessionTable, p: &Plan| {
+            t.engine_kept(&[p.session_id]);
+            assert_eq!(t.engine_dropped(&[p.session_id]), 0);
+        }));
+        let hist = format!("{}A cat.<｜end▁of▁sentence｜>", turn(&hist, "and more?"));
+        let b3 = rig.turn(&turn(&hist, "and again?"), false, &[], &gen);
+        rig.between = None;
+        assert_eq!(b3.plan.session_id, b.plan.session_id, "fixture: in place again");
+        assert!(!rig.t.sessions.contains_key(&b.plan.session_id), "dropped after the DONE that kept it: it stayed");
+        let c = rig.turn(&q("the third topic"), false, &[], &gen);
+        let hist = format!("{}A cat.<｜end▁of▁sentence｜>", q("the third topic"));
+        let c2 = rig.turn(&turn(&hist, "and its second part, please?"), false, &[], &gen);
+        assert_eq!(c2.plan.session_id, c.plan.session_id, "fixture: the third conversation's second turn, in place");
+        rig.between = Some(Box::new(|t: &mut SessionTable, p: &Plan| {
+            assert_eq!(t.engine_dropped(&[p.base_session_id]), 0, "a base a running fork reads does not go at once");
+        }));
+        let f = rig.turn(&turn(&hist, "and something else entirely, please?"), false, &[], &gen);
+        rig.between = None;
+        assert_eq!(f.plan.base_session_id, c.plan.session_id, "fixture: a fork of the third conversation");
+        assert!(!rig.t.sessions.contains_key(&c.plan.session_id), "the base the engine let go stayed after its fork's request");
+        assert!(rig.t.sessions.contains_key(&f.plan.session_id));
+        let d = rig.turn(&q("the fourth topic"), false, &[], &gen);
+        let hist = format!("{}A cat.<｜end▁of▁sentence｜>", q("the fourth topic"));
+        let (p, _) = rig.t.plan(&marked(&tok, &turn(&hist, "and more?")), &tok, 1, false);
+        assert_eq!(p.session_id, d.plan.session_id, "fixture: in place");
+        assert_eq!(rig.t.engine_dropped(&[p.session_id]), 0);
+        rig.t.give_up(p.session_id);
+        assert!(!rig.t.sessions.contains_key(&p.session_id), "a dropped session whose request ended with no DONE stayed");
     }
 
     /// A session the engine no longer holds is no candidate. An engine that starts without its kept sessions (a new binary) holds

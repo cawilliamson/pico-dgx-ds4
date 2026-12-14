@@ -2,7 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::dashboard::{ReqLive, ReqMeta, Telemetry};
-use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS};
+use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +41,7 @@ impl std::ops::Deref for PixelBytes {
 
 struct Pending {
     tx: mpsc::UnboundedSender<Event>,
+    session_id: u64,
     n_top: u32,
     live: Arc<ReqLive>,
     /// a pulling request's images (None: its SUBMIT carries them, or it has none)
@@ -119,6 +120,10 @@ struct Inner {
     held: Mutex<Option<Arc<Vec<u64>>>>,
     /// Called with that list when it comes, before the connection is published (the session table drops what the engine lost).
     held_hook: Mutex<Option<HeldHook>>,
+    /// Called with each DROPPED frame's sessions: the session table forgets them.
+    dropped_hook: Mutex<Option<HeldHook>>,
+    /// Called with the session of each DONE that kept it, on the reader in the wire's order.
+    kept_hook: Mutex<Option<HeldHook>>,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
     allow_prefix: bool,
 }
@@ -182,6 +187,8 @@ impl EngineClient {
             caps: Mutex::new(None),
             held: Mutex::new(None),
             held_hook: Mutex::new(None),
+            dropped_hook: Mutex::new(None),
+            kept_hook: Mutex::new(None),
             allow_prefix: prefix,
         });
         tokio::spawn(run(inner.clone()));
@@ -201,6 +208,14 @@ impl EngineClient {
     /// Version 9: the sessions the engine said it holds when this connection began (None: it did not say, or none is open).
     pub fn held(&self) -> Option<Arc<Vec<u64>>> {
         self.inner.held.lock().unwrap().clone()
+    }
+
+    pub fn on_dropped(&self, f: HeldHook) {
+        *self.inner.dropped_hook.lock().unwrap() = Some(f);
+    }
+
+    pub fn on_kept(&self, f: HeldHook) {
+        *self.inner.kept_hook.lock().unwrap() = Some(f);
     }
 
     /// `f` is told the sessions the engine holds at every connect that says them (version 9), before the connection is published,
@@ -242,6 +257,7 @@ impl EngineClient {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let req_id = s.req_id;
+        let session_id = s.session_id;
         let n_top = if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 };
         // encoded from the request itself, which is dropped with it: a request with images carries their
         // rows (10 KiB each), and a clone here was one more copy of them. Encoded before the connection's lock is taken: the
@@ -257,7 +273,7 @@ impl EngineClient {
             return Err("the engine does not pull images now (it speaks protocol version 7 or older); send the request again".into());
         }
         let live = self.inner.telemetry.register(req_id, meta);
-        c.pending.insert(req_id, Pending { tx, n_top, live, source, pull_err: None, pulls: Vec::new() });
+        c.pending.insert(req_id, Pending { tx, session_id, n_top, live, source, pull_err: None, pulls: Vec::new() });
         if wtx.send(frame).is_err() {
             c.pending.remove(&req_id);
             self.inner.telemetry.finish(&Done {
@@ -480,7 +496,9 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     } else {
         VERSION_PREFIX
     };
-    wr.write_all(&Frame::Hello { version: say }.encode()).await.map_err(|e| e.to_string())?;
+    // version 9: it takes DROPPED frames
+    let flags = if say >= VERSION_LEASE { HELLO_DROPPED } else { 0 };
+    wr.write_all(&Frame::Hello { version: say, flags }.encode()).await.map_err(|e| e.to_string())?;
     // The engine speaks first, in version 4; to a front-end that said version 5, 6, 7 or 8 it then answers with a second HELLO (and in
     // version 8 with its CAPS right after it).
     let (ty, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
@@ -741,6 +759,14 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
             Ok(Frame::Done(mut d)) => {
                 let p = inner.conn.lock().unwrap().pending.remove(&d.req_id);
                 if let Some(p) = p {
+                    // a DONE that kept its session is told to the table here, before any DROPPED that
+                    // follows it on the wire
+                    if d.tail.is_some_and(|t| t.n_hist > 0) {
+                        let hook = inner.kept_hook.lock().unwrap().clone();
+                        if let Some(f) = hook {
+                            f(&[p.session_id]);
+                        }
+                    }
                     // cancelled for an image that could not be sent: the request ends in that error
                     if let (Some(e), DoneReason::Cancelled) = (&p.pull_err, d.reason) {
                         d.reason = DoneReason::Error;
@@ -748,6 +774,13 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                     }
                     inner.telemetry.finish(&d);
                     let _ = p.tx.send(Event::Done(d));
+                }
+            }
+            Ok(Frame::Dropped(ids)) if say >= VERSION_LEASE => {
+                eprintln!("engine: it dropped {} sessions", ids.len());
+                let hook = inner.dropped_hook.lock().unwrap().clone();
+                if let Some(f) = hook {
+                    f(&ids);
                 }
             }
             Ok(Frame::Unknown(ty)) => {

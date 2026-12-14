@@ -327,6 +327,64 @@ async fn an_unknown_frame_over_the_cap_closes_the_connection() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_front_end_asks_for_drops_in_its_hello() {
+    let r = rig("drop-hello", VERSION_LEASE).await;
+    let flags = crate::mock::hello_flags(&r.path);
+    assert!(flags.last().is_some_and(|f| f & crate::protocol::HELLO_DROPPED != 0), "its HELLO's flags: {flags:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_dropped_right_after_its_answer_is_not_tried_again() {
+    let r = rig("drop-after", VERSION_LEASE).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let sid = submits(&r)[0].0;
+    assert_eq!(crate::mock::drop_sessions(&r.path, &[sid]), 1, "the mock told the front-end");
+    let t0 = std::time::Instant::now();
+    while r.app.sessions.lock().unwrap().len() > 0 && t0.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before = submits(&r).len();
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    let after = submits(&r)[before..].to_vec();
+    assert_eq!(after.len(), 1, "one request, whole at once, never the dropped prefix first: {after:?}");
+    assert!(after[0].2.is_none() && after[0].1 == 0 && after[0].0 != sid, "whole, on a new session that names no base: {after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_that_follows_its_done_on_the_wire_forgets_the_session() {
+    let r = rig("drop-done-order", VERSION_LEASE).await;
+    crate::mock::control(&r.path, crate::mock::MockCtl { drop_after_done: true, ..Default::default() });
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let t0 = std::time::Instant::now();
+    while r.app.sessions.lock().unwrap().len() > 0 && t0.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.app.sessions.lock().unwrap().len(), 0, "the session the engine dropped after its DONE stayed in the table");
+    let before = submits(&r).len();
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    let after = submits(&r)[before..].to_vec();
+    assert_eq!(after.len(), 1, "one request, whole at once, never the dropped prefix first: {after:?}");
+    assert!(after[0].2.is_none() && after[0].1 == 0, "whole, naming no base: {after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twenty_sessions_dropped_right_after_their_done_all_leave_the_table() {
+    let r = rig("drop-done-twenty", VERSION_LEASE).await;
+    crate::mock::control(&r.path, crate::mock::MockCtl { drop_after_done: true, ..Default::default() });
+    for i in 0..20 {
+        let a = chat(r.addr, json!([{"role": "user", "content": format!("{U1} number {i}")}])).await;
+        let _ = reply_of(&a);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = submits(&r);
+    assert_eq!(s.len(), 20, "{} SUBMITs for 20 conversations: dropped sessions were tried and planned again: {s:?}", s.len());
+    let kept = s.iter().filter(|(sid, ..)| r.app.sessions.lock().unwrap().contains(*sid)).count();
+    assert_eq!(kept, 0, "{kept} of 20 sessions the engine dropped right after their DONE are still in the table");
+}
+
 /// Against an engine of version 4 the connection says 5, is closed, and the next one says 4: every request carries its whole
 /// prompt and no prefix, and the engine is never held by two connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -467,7 +525,7 @@ async fn an_engine_that_never_answers_version_5_is_served_with_version_4() {
             let hello = HelloEngine { version: VERSION, max_context: 1 << 20, vocab_size: 300, eos_id: 1, max_sessions: 4, keep_positions: 1 << 20, name: "ignores".into() };
             let _ = wr.write_all(&Frame::HelloEngine(hello).encode()).await;
             while let Ok(Some((ty, p))) = read_frame(&mut rd).await {
-                if let Ok(Frame::Hello { version }) = Frame::decode(ty, &p, |_| 0) {
+                if let Ok(Frame::Hello { version, .. }) = Frame::decode(ty, &p, |_| 0) {
                     h2.lock().unwrap().push(version);
                 }
             }

@@ -81,6 +81,12 @@ pub const T_HELD: u16 = 0x8B;
 /// CAPS' flag: a HELD frame follows this CAPS on this connection (the engine sends it once its kept sessions are loaded, which may take
 /// longer than its start's other steps). Without it the engine sends no HELD.
 pub const CAPS_HELD_FOLLOWS: u32 = 1;
+/// CAPS' flag: this engine sends DROPPED frames on this connection.
+pub const CAPS_DROPPED_FOLLOWS: u32 = 2;
+/// HELLO's flag (version 9): this front-end takes DROPPED frames.
+pub const HELLO_DROPPED: u32 = 1;
+/// Rank 0 to the front-end (version 9, on request): sessions it held and no longer holds, sent between runs.
+pub const T_DROPPED: u16 = 0x8C;
 /// PIXELS' flag (version 9): no pixel bytes follow; the front-end has none for that image (they were let go).
 pub const PIXELS_GONE: u32 = 1;
 
@@ -843,7 +849,7 @@ impl ConfigFrame {
 /// A decoded frame, either direction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Frame {
-    Hello { version: u32 },
+    Hello { version: u32, flags: u32 },
     Submit(Submit),
     Cancel { req_id: u64 },
     Release { session_id: u64 },
@@ -876,6 +882,7 @@ pub enum Frame {
     Reconciled(Vec<u64>),
     /// Rank 0 to the front-end (version 9), once at its connect: the sessions it holds.
     Held(Vec<u64>),
+    Dropped(Vec<u64>),
     /// A frame of a type this front-end does not know (an engine newer than it), read by its length: skipped.
     Unknown(u16),
     /// Rank 0 to the front-end (version 9).
@@ -944,9 +951,9 @@ impl W {
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Frame::Hello { version } => {
+            Frame::Hello { version, flags } => {
                 let mut w = W::new(T_HELLO);
-                w.u32(*version).u32(0);
+                w.u32(*version).u32(*flags);
                 w.finish()
             }
             Frame::Submit(s) => {
@@ -1029,10 +1036,11 @@ impl Frame {
                 w.u64(*req_id).u32(*image).u32(PIXELS_GONE);
                 w.finish()
             }
-            Frame::Reconcile(ids) | Frame::Reconciled(ids) | Frame::Held(ids) => {
+            Frame::Reconcile(ids) | Frame::Reconciled(ids) | Frame::Held(ids) | Frame::Dropped(ids) => {
                 let mut w = W::new(match self {
                     Frame::Reconcile(_) => T_RECONCILE,
                     Frame::Reconciled(_) => T_RECONCILED,
+                    Frame::Dropped(_) => T_DROPPED,
                     _ => T_HELD,
                 });
                 w.u32(ids.len() as u32).u32(0);
@@ -1095,8 +1103,8 @@ impl Frame {
         let f = match ty {
             T_HELLO => {
                 let version = r.u32()?;
-                r.u32()?;
-                Frame::Hello { version }
+                let flags = r.u32()?;
+                Frame::Hello { version, flags }
             }
             T_SUBMIT => {
                 let req_id = r.u64()?;
@@ -1261,7 +1269,7 @@ impl Frame {
                 r.u32()?;
                 f
             } }),
-            T_RECONCILE | T_RECONCILED | T_HELD => {
+            T_RECONCILE | T_RECONCILED | T_HELD | T_DROPPED => {
                 let n = r.u32()? as usize;
                 r.u32()?;
                 if p.len() as u64 != 8 + 8 * n as u64 {
@@ -1271,6 +1279,7 @@ impl Frame {
                 match ty {
                     T_RECONCILE => Frame::Reconcile(ids),
                     T_RECONCILED => Frame::Reconciled(ids),
+                    T_DROPPED => Frame::Dropped(ids),
                     _ => Frame::Held(ids),
                 }
             }
@@ -1368,7 +1377,7 @@ fn known_type(ty: u16) -> bool {
     matches!(
         ty,
         T_HELLO | T_SUBMIT | T_CANCEL | T_RELEASE | T_STATS_REQ | T_CONFIG | T_PIXELS | T_STAGE | T_RECONCILE | T_HELLO_ENGINE | T_TOKENS | T_DONE
-            | T_PROGRESS | T_STATS | T_WAIT | T_PULL | T_CAPS | T_STAGED | T_RECONCILED | T_HELD
+            | T_PROGRESS | T_STATS | T_WAIT | T_PULL | T_CAPS | T_STAGED | T_RECONCILED | T_HELD | T_DROPPED
     )
 }
 
@@ -1592,6 +1601,18 @@ mod tests {
         let mut off = s.clone();
         off.prompt[1] = 0;
         assert!(off.image_spans().is_err());
+    }
+
+    #[test]
+    fn dropped_and_the_hello_flags_roundtrip_and_a_count_its_length_does_not_match_refused() {
+        let f = Frame::Dropped(vec![1884427792678912]).encode();
+        assert_eq!(u16::from_le_bytes([f[4], f[5]]), T_DROPPED);
+        assert_eq!(Frame::decode(T_DROPPED, &f[8..], |_| 0).unwrap(), Frame::Dropped(vec![1884427792678912]));
+        let mut short = f[8..].to_vec();
+        short.truncate(8);
+        assert!(Frame::decode(T_DROPPED, &short, |_| 0).is_err(), "a count of 1 with no id: refused");
+        let h = Frame::Hello { version: VERSION_LEASE, flags: HELLO_DROPPED }.encode();
+        assert_eq!(Frame::decode(T_HELLO, &h[8..], |_| 0).unwrap(), Frame::Hello { version: VERSION_LEASE, flags: HELLO_DROPPED });
     }
 
     #[test]

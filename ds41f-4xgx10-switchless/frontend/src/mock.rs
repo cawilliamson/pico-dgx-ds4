@@ -130,6 +130,8 @@ pub struct MockCtl {
     pub no_held: bool,
     /// How late every grant of a lease that is not closing comes (the store making room).
     pub grant_delay: Duration,
+    /// After each DONE that kept its session, the mock drops it and says so (DROPPED, same connection).
+    pub drop_after_done: bool,
 }
 static CTL: std::sync::LazyLock<Mutex<HashMap<PathBuf, MockCtl>>> = std::sync::LazyLock::new(Default::default);
 /// Each connection's frame sender, by its socket (`inject`): weak, so a connection that ends still closes its socket.
@@ -146,6 +148,31 @@ pub fn inject(socket: &std::path::Path, bytes: &[u8]) -> usize {
     let list = conns.entry(socket.to_path_buf()).or_default();
     list.retain(|t| t.upgrade().is_some());
     list.iter().filter_map(|t| t.upgrade()).filter(|t| t.send(bytes.to_vec()).is_ok()).count()
+}
+
+/// Each running mock's sessions and its DROPPED senders, by socket (`drop_sessions`).
+static SESSIONS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Sessions>>> = std::sync::LazyLock::new(Default::default);
+/// The flags of every HELLO the mock on a socket was sent, in order (`hello_flags`).
+static HELLO_FLAGS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Vec<u32>>>> = std::sync::LazyLock::new(Default::default);
+
+pub fn hello_flags(socket: &std::path::Path) -> Vec<u32> {
+    HELLO_FLAGS.lock().unwrap().get(socket).cloned().unwrap_or_default()
+}
+static DROPPERS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Vec<mpsc::WeakUnboundedSender<Vec<u8>>>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Drops sessions in the mock on `socket`: they are forgotten and every connection that asked for DROPPED
+/// frames is sent one; returns how many were told.
+pub fn drop_sessions(socket: &std::path::Path, ids: &[u64]) -> usize {
+    if let Some(s) = SESSIONS.lock().unwrap().get(socket) {
+        let mut s = s.lock().unwrap();
+        for id in ids {
+            s.remove(id);
+        }
+    }
+    let mut d = DROPPERS.lock().unwrap();
+    let list = d.entry(socket.to_path_buf()).or_default();
+    list.retain(|t| t.upgrade().is_some());
+    list.iter().filter_map(|t| t.upgrade()).filter(|t| t.send(Frame::Dropped(ids.to_vec()).encode()).is_ok()).count()
 }
 
 /// Each running mock's restart signal, by its socket (`restart`).
@@ -170,6 +197,7 @@ pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
     }
     eprintln!("mock engine: listening on {}", cfg.socket.display());
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    SESSIONS.lock().unwrap().insert(cfg.socket.clone(), sessions.clone());
     let (restart_tx, restart_rx) = tokio::sync::watch::channel(0u64);
     RESTARTS.lock().unwrap().insert(cfg.socket.clone(), restart_tx);
     loop {
@@ -232,8 +260,9 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
             }
         };
         match frame {
-            Frame::Hello { version } => {
+            Frame::Hello { version, flags } => {
                 note(&cfg, Seen::Hello(version));
+                HELLO_FLAGS.lock().unwrap().entry(cfg.socket.clone()).or_default().push(flags);
                 if version != VERSION && !((VERSION_PREFIX..=VERSION_LEASE).contains(&version) && cfg.version >= version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
@@ -252,6 +281,10 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
                     }
                     if held_follows {
                         c.flags |= crate::protocol::CAPS_HELD_FOLLOWS;
+                    }
+                    if version >= VERSION_LEASE && flags & crate::protocol::HELLO_DROPPED != 0 {
+                        c.flags |= crate::protocol::CAPS_DROPPED_FOLLOWS;
+                        DROPPERS.lock().unwrap().entry(cfg.socket.clone()).or_default().push(tx.downgrade());
                     }
                     let _ = tx.send(Frame::Caps(c).encode());
                 }
@@ -807,7 +840,12 @@ async fn generate(
         done.tail = (ver >= VERSION_PREFIX).then_some(DoneTail { epoch: 0, n_hist: 0 });
     }
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    let kept = done.tail.is_some_and(|t| t.n_hist > 0);
     let _ = tx.send(Frame::Done(done).encode());
+    if kept && CTL.lock().unwrap().get(&cfg.socket).is_some_and(|c| c.drop_after_done) {
+        sessions.lock().unwrap().remove(&s.session_id);
+        let _ = tx.send(Frame::Dropped(vec![s.session_id]).encode());
+    }
 }
 
 struct Script {

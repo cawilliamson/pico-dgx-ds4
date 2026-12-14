@@ -12,6 +12,7 @@ the front-end never cuts it off.
 
 | Code | Frame | Direction | This repository's part |
 |---|---|---|---|
+| 0x01 | `HELLO` | front-end to rank 0 | `{u32 version; u32 flags}`: `flags` bit 0 asks for `DROPPED` (version 9; an older front-end sends 0) |
 | 0x02 | `SUBMIT` | front-end to rank 0 | after the `SubmitHeader`, `{u64 epoch; u32 n_prefix; u32 0}` when `flags & PREFIX` ([below](#a-request-with-only-its-suffix)); then the stop ids and the prompt as before |
 | 0x05 | `STATS_REQ` | front-end to rank 0 | `{u32 0; u32 0}`: send one `STATS` ([the dashboard's frames](#the-dashboards-frames)) |
 | 0x06 | `CONFIG` | front-end to rank 0 | `{u32 version; u32 n_fields}`, `i64 field[n_fields]`: the settings that change while serving |
@@ -22,12 +23,13 @@ the front-end never cuts it off.
 | 0x86 | `WAIT` | rank 0 to front-end | `{u64 req_id; u32 kind; u32 seconds; u32 text_len; u32 0}`, then the text: a request waits for memory, or no longer does ([below](#a-request-that-waits)) |
 | 0x07 | `PIXELS` | front-end to rank 0 | `{u64 req_id; u32 image; u32 0}`, then the image's `588 x n_h x n_w` bytes: the answer to a `PULL` (version 8, [below](#a-request-whose-images-are-pulled)) |
 | 0x87 | `PULL` | rank 0 to front-end | `{u64 req_id; u32 image; u32 0}`: send this image of a pulling request (version 8) |
-| 0x88 | `CAPS` | rank 0 to front-end | `{u32 max_images; u32 0; u64 max_image_rows}`: what the engine takes, once, right after its second `HELLO` (version 8); version 9 appends `{u64 lease_max_bytes; u64 lease_unit_bytes; u64 pull_window_bytes; u64 text_frame_max_bytes; u32 linger_ms; u32 flags}` (flags bit 0: `HELD` follows) |
+| 0x88 | `CAPS` | rank 0 to front-end | `{u32 max_images; u32 0; u64 max_image_rows}`: what the engine takes, once, right after its second `HELLO` (version 8); version 9 appends `{u64 lease_max_bytes; u64 lease_unit_bytes; u64 pull_window_bytes; u64 text_frame_max_bytes; u32 linger_ms; u32 flags}` (flags bit 0: `HELD` follows; bit 1: `DROPPED` follows, set when the `HELLO` asked for it) |
 | 0x08 | `STAGE` | front-end to rank 0 | `{u64 req_id; u64 f; u64 e; u64 w; u32 flags; u32 0}`: an image request's memory lease, its whole size (version 9, [below](#a-request-under-a-memory-lease)) |
 | 0x89 | `STAGED` | rank 0 to front-end | `{u64 req_id; u64 f; u64 e; u64 w; u32 state; u32 flags}`: a lease granted, closed or refused (version 9) |
 | 0x09 | `RECONCILE` | front-end to rank 0 | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the front-end holds open on this connection, every 5 s (version 9) |
 | 0x8A | `RECONCILED` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the engine holds open on this connection, the answer to `RECONCILE` (version 9) |
 | 0x8B | `HELD` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 session_id[n]`: every session the engine holds, once at the connect (version 9) |
+| 0x8C | `DROPPED` | rank 0 to front-end | `{u32 n; u32 0}`, `u64 session_id[n]`: sessions the engine held and no longer holds, between runs (version 9, to a front-end whose `HELLO` asked) |
 
 In the `SubmitHeader`, `flags` adds 8 IMAGES, 16 ABLIT, 32 PIXELS (the images as pixels: [media.md](media.md#the-request-frame-flag-32-pixels)),
 64 PREFIX and, with PIXELS on a connection of version 8, 128 PIXELS_PULL (the spans and grids only: [below](#a-request-whose-images-are-pulled))
@@ -288,3 +290,15 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   long the engine's start takes (600 s at most, then it logs that and serves with its table as it is); requests wait for the connection
   meanwhile. A `CAPS` without the flag (an engine that sends no `HELD`) is served at once, with the table as it is. A list whose length is
   not its count closes the connection.
+- `DROPPED`, to a connection of version 9 whose `HELLO` set `flags` bit 0, `CAPS` bit 1 saying it follows: the session ids the engine
+  held and no longer holds (an eviction, the end of `keep_days`, a store that needed the room), so the front-end forgets them as it
+  forgets the ones `HELD` leaves out. The engine compares the list it holds with its previous one whenever its set of sessions changed,
+  at the top of its loop: between runs, never inside a decoding run or between its steps. A connection is told of a drop exactly when
+  the list it was last told (its `HELD`, then each `DROPPED`) held the id, or a `DONE` told it the session was kept (a tail): never
+  before its `HELD`, never twice for one drop. A session a `DONE` reported kept and the engine dropped before its next comparison is
+  in no list and is in `DROPPED`, so the front-end never continues a session the engine lost. The front-end forgets an idle dropped session
+  at once; one in a request (or the base a running fork reads from) when that request ends, unless its `DONE` shows the engine ran it
+  again (a tail with `n_hist` above 0). A `DROPPED` can cross a `SUBMIT` already sent for the same session: a whole prompt then runs
+  cold and makes the session again; a `PREFIX` request ends with `PREFIX_GONE`, and the front-end sends the whole prompt. A
+  list whose length is not its count closes the connection. A `CAPS` without bit 1 (an older engine): no
+  `DROPPED` comes, and `HELD` at each connect is all the front-end learns.

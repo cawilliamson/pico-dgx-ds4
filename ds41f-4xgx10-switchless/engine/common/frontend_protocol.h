@@ -50,6 +50,7 @@ enum MsgType : uint16_t {
   kStaged = 0x89,       // Staged: a lease granted, closed or refused (connections of kVersionLease only)
   kReconciled = 0x8A,   // ReconcileHead, u64 req_id[n]: the engine's open leases on this connection, the answer to kReconcile
   kHeld = 0x8B,         // ReconcileHead, u64 session_id[n]: every session the engine holds, once at the connect (connections of kVersionLease only)
+  kDropped = 0x8C,
 };
 
 // kReconcile / kReconciled (kVersionLease): the open leases' req_ids on the connection (a lost frame never keeps a lease)
@@ -66,8 +67,9 @@ struct FrameHeader {
 
 struct HelloFe {
   uint32_t version;
-  uint32_t reserved;
+  uint32_t flags;
 };
+constexpr uint32_t kHelloDropped = 1;
 
 enum SubmitFlags : uint32_t {
   kFlagSeed = 1,      // use SubmitHeader::seed
@@ -194,9 +196,10 @@ struct Caps {
   uint64_t pull_window_bytes;     // E of a pulling request: the read window's bytes (pull.h kWindowBytes)
   uint64_t text_frame_max_bytes;  // the largest frame with no lease the reader takes: a larger one is refused with DONE
   uint32_t linger_ms;             // how long lent groups no lease uses stay before they go back
-  uint32_t flags;                 // kCapsHeldFollows
+  uint32_t flags;                 // kCapsHeldFollows, kCapsDroppedFollows
 };
-constexpr uint32_t kCapsHeldFollows = 1;  // Caps.flags: a kHeld frame follows this CAPS (once the engine's kept sessions are loaded)
+constexpr uint32_t kCapsHeldFollows = 1;
+constexpr uint32_t kCapsDroppedFollows = 2;
 
 struct HelloEngine {
   uint32_t version;

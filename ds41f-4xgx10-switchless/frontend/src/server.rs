@@ -229,6 +229,19 @@ impl App {
                     app.engine_holds(held);
                 }
             }));
+            let weak = Arc::downgrade(&app);
+            app.engine.on_kept(Arc::new(move |ids: &[u64]| {
+                if let Some(app) = weak.upgrade() {
+                    app.sessions.lock().unwrap().engine_kept(ids);
+                }
+            }));
+            let weak = Arc::downgrade(&app);
+            app.engine.on_dropped(Arc::new(move |ids: &[u64]| {
+                if let Some(app) = weak.upgrade() {
+                    let now = app.sessions.lock().unwrap().engine_dropped(ids);
+                    eprintln!("session table: {now} of the {} sessions the engine dropped forgotten now (the others when their requests end)", ids.len());
+                }
+            }));
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             // protocol 9: every LEASES_EVERY each media worker gets the leases this front-end holds open,
