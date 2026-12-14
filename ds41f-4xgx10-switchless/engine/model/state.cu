@@ -19,6 +19,7 @@
 #include "model/pool_rules.h"
 #include "model/quarter_map.h"
 #include "model/spec.h"
+#include "model/ev_pool.h"
 #include "model/spill.h"
 
 namespace model {
@@ -281,6 +282,7 @@ class EngineDev : public StoreDev {
     std::chrono::steady_clock::time_point t;
   };
   std::deque<End> ends;  // image_end's events, oldest first
+  EvPool end_evs;
   uint64_t done_seq = 0;
 
   void begin_cmd() {
@@ -293,6 +295,7 @@ class EngineDev : public StoreDev {
   void prepare() {
     if (qbuf) return;
     CUDA_CHECK(cudaStreamCreateWithFlags(&sg, cudaStreamNonBlocking));
+    end_evs.make("image ends", cudaEventDisableTiming, 64);  // image_end's events until image_done reads them, reused (ev_pool.h)
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_m, cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc(&gq, qm::kDiskBytes));
     CUDA_CHECK(cudaMalloc(&d_five, 5 * sizeof(uint64_t)));
@@ -549,20 +552,25 @@ class EngineDev : public StoreDev {
   void image_end(uint64_t seq) override {
     cmd_open = false;
     flush_pending();
-    cudaEvent_t e;
-    CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    reap_ends();  // the ride reads them only when nothing else runs: under steady load the queue would grow by every image command
+    const cudaEvent_t e = end_evs.get();
     CUDA_CHECK(cudaEventRecord(e, sg));
     ends.push_back({seq, e, std::chrono::steady_clock::now()});
   }
   uint64_t image_done() override {
+    reap_ends();
+    return done_seq;
+  }
+  // the ended commands, oldest first: done_seq moves to the last whose event has completed, their events go back to the pool (no wait)
+  void reap_ends() {
 #ifdef DSGB10_TEST_FAULTS
-    // Fault seam (DSGB10_IMAGE_SLOW=rank:R,ms:N, a fault build): rank R reads a command as done only N ms after its image_end, as if its stream
+    // Fault seam (DSGB10_IMAGE_SLOW=rank:R,ms:N, a fault build): rank R reads no command as done until its oldest image_end is N ms old, as if its stream
     // were slow. The ranks' settle is the smallest reading: nothing is marked anywhere before rank R's stream ends.
     if (const char* e = std::getenv("DSGB10_IMAGE_SLOW")) {
       int rk = -1, ms = 0;
       std::sscanf(e, "rank:%d,ms:%d", &rk, &ms);
       if (rk == m.rank && !ends.empty() && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ends.front().t).count() < ms)
-        return done_seq;
+        return;
     }
 #endif
     while (!ends.empty()) {
@@ -570,10 +578,9 @@ class EngineDev : public StoreDev {
       if (r == cudaErrorNotReady) break;
       CUDA_CHECK(r);
       done_seq = ends.front().seq;
-      CUDA_CHECK(cudaEventDestroy(ends.front().ev));
+      end_evs.put(ends.front().ev);
       ends.pop_front();
     }
-    return done_seq;
   }
   void image_wait() override {
     if (sg) CUDA_CHECK(cudaStreamSynchronize(sg));

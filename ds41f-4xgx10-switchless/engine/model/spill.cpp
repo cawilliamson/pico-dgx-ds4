@@ -81,6 +81,8 @@ SpillFile::SpillFile(const std::string& base, size_t bytes, size_t staging, bool
   }
   slots_ = size_ / kPoolGrain;
   CUDA_CHECK(cudaHostAlloc(&sums_, 2 * slots_ * sizeof(uint64_t), cudaHostAllocDefault));
+  // timed (the detail log reads copy and checksum times from them); three a flush until the writer ends it: 256 hold 85 flushes queued
+  evs_.make("spill", cudaEventDefault, 256);
   th_ = std::thread([this] { writer(); });
 }
 
@@ -91,8 +93,7 @@ SpillFile::~SpillFile() {
   }
   cv_.notify_all();
   if (th_.joinable()) th_.join();
-  for (cudaEvent_t e : {pre_, start_})
-    if (e) cudaEventDestroy(e);
+  for (cudaEvent_t e : {pre_, start_}) evs_.put(e);
   for (int i = 0; i < 2; ++i) {
     cudaEventSynchronize(rev_[i]);
     cudaEventDestroy(rev_[i]);
@@ -171,7 +172,7 @@ size_t SpillFile::slot(size_t n, size_t off, cudaStream_t st) {
   if (!pending_.empty() && pend_st_ != st) die("spill: a write on stream %p while writes of stream %p are not flushed", (void*)st, (void*)pend_st_);
   pend_st_ = st;
   if (pending_.empty()) {  // a flush's first write: timed from here
-    CUDA_CHECK(cudaEventCreate(&start_));
+    start_ = evs_.get();
     CUDA_CHECK(cudaEventRecord(start_, st));
     batch_ = 0;
   }
@@ -198,7 +199,7 @@ void* SpillFile::stage(size_t bytes, size_t off, cudaStream_t st, uint64_t* seq)
 
 void SpillFile::begin(cudaStream_t st) {
   if (pre_) return;
-  CUDA_CHECK(cudaEventCreate(&pre_));
+  pre_ = evs_.get();
   CUDA_CHECK(cudaEventRecord(pre_, st));
 }
 
@@ -211,8 +212,7 @@ void SpillFile::flush(cudaStream_t st) {
   if (pending_.empty()) return;
   if (pend_st_ != st) die("spill: a flush on stream %p of writes queued on stream %p", (void*)st, (void*)pend_st_);
   pend_st_ = nullptr;
-  cudaEvent_t ev;
-  CUDA_CHECK(cudaEventCreate(&ev));
+  const cudaEvent_t ev = evs_.get();
   CUDA_CHECK(cudaEventRecord(ev, st));
   for (auto& j : pending_) j.ev = ev;
   Job& l = pending_.back();
@@ -294,7 +294,7 @@ void SpillFile::writer() {
                     j.batch / std::max(1e-9, w) / 1e9);
       }
       for (cudaEvent_t e : {j.pre, j.start, j.ev})
-        if (e) CUDA_CHECK(cudaEventDestroy(e));
+        evs_.put(e);
       waited = nullptr;
     }
     {

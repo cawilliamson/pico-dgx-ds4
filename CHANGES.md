@@ -677,6 +677,12 @@ resumed request encodes nothing again.
 **Image conversations reuse their cache.** Images are keyed by content and place, so a later turn processes only its new tokens.
 - Measured (with the separate encoder): the second turn of an image conversation answered in 0.25 s, the first in 1.40 s.
 
+**Encoding images no longer stalls other requests' ends.** The encoder copied its results into pageable memory right behind its run; such a
+copy waits for the run inside the CUDA driver, holding the driver's lock, so every other thread's CUDA call waited with it. The encoder now
+waits for its run first and copies after, and the SSD copies' CUDA events are made once at the start and reused.
+- Measured: three agents beside a client sending six images every 20 s, five minutes each: request-end SSD copies over 20 ms 12 of 384
+  (the longest 209 ms) before, 0 of 274 (the longest 4.7 ms) after.
+
 ## The dashboard
 
 `/dashboard` on the front-end. [`docs/dashboard.md`](docs/dashboard.md)

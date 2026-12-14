@@ -283,8 +283,10 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   CUDA_CHECK(cudaEventRecord(env.join, env.comm));  // the run is joined into vcomm (run_overlapped); st follows it
   CUDA_CHECK(cudaStreamWaitEvent(env.base, env.join, 0));
   std::vector<uint64_t> mine((size_t)n, 0);
-  CUDA_CHECK(cudaMemcpyAsync(mine.data(), sums, (size_t)n * 8, cudaMemcpyDeviceToHost, env.base));
+  // the run first, then the copy: a copy into pageable memory queued behind the run waits for it inside the driver, holding the driver's
+  // lock for the whole run (150-250 ms an image), and every other thread's CUDA call waits as long (the engine thread at a request's end)
   CUDA_CHECK(cudaStreamSynchronize(env.base));
+  CUDA_CHECK(cudaMemcpyAsync(mine.data(), sums, (size_t)n * 8, cudaMemcpyDeviceToHost, env.base));  // the stream is idle: done at once
 #ifdef DSGB10_TEST_FAULTS
   if (vit_vote_fault(rank)) mine[0] ^= 1;  // rank R's first image's merger output differs
   if (const char* dir = std::getenv("DSGB10_VIT_DUMP")) {

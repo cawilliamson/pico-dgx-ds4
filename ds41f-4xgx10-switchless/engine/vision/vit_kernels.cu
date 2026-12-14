@@ -574,8 +574,10 @@ uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaSt
   k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev);
   CUDA_CHECK(cudaGetLastError());
   std::vector<uint64_t> h(nb);
-  CUDA_CHECK(cudaMemcpyAsync(h.data(), scratch_dev, (size_t)nb * 8, cudaMemcpyDeviceToHost, st));
+  // the stream first, then the copy: a copy into pageable memory queued behind the encoder's run waits for it inside the driver,
+  // holding the driver's lock for the whole run, and every other thread's CUDA call waits as long
   CUDA_CHECK(cudaStreamSynchronize(st));
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), scratch_dev, (size_t)nb * 8, cudaMemcpyDeviceToHost, st));  // the stream is idle: done at once
   uint64_t s = 0;
   for (uint64_t v : h) s += v;
   return s;

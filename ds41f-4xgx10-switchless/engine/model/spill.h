@@ -10,6 +10,7 @@
 // file for the next start (state.cu, "kept sessions"): its sessions' blocks stay where they are, and the
 // next run opens it as it is.
 #pragma once
+#include "model/ev_pool.h"
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -109,6 +110,7 @@ class SpillFile {
   uint64_t* sums_ = nullptr;  // pinned: 2 x slots_, out then back
   size_t slots_ = 0;
   cudaEvent_t pre_ = nullptr, start_ = nullptr;  // the pending flush's (the caller's thread only)
+  EvPool evs_;  // pre_, start_ and the flushes' events, made at the start and reused (ev_pool.h: never made on a request's path)
   size_t batch_ = 0;
   std::vector<Job> pending_;  // written to staging, not yet flushed (the caller's thread only)
   cudaStream_t pend_st_ = nullptr;  // their stream
