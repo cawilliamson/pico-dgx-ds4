@@ -124,7 +124,7 @@ the request's begin, back to back.
   `clean_numbers`, `image_pending`, `image_waits_total`, `split_reader_waits_total`, and the copies made in pauses:
   `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and between decoding runs) and the
   same four `take_...` for consumers that were short (`split_rides_total` stays 0: nothing rides a run).
-- The dashboard: CONVERSATIONS counts conversations whose piece is only on the SSDs; CONTEXT CACHE's tooltip says how many GiB of
+- The dashboard: CONVERSATIONS counts the conversations whose whole cache has a copy on the SSDs, in memory or not; CONTEXT CACHE's tooltip says how many GiB of
   free chunks still hold a ghost's bytes; the CACHE chart and CACHE HITS tile split prompt tokens into memory and SSD, and
   the CACHE chart's hover box says how many pieces were taken back from memory with no read.
 

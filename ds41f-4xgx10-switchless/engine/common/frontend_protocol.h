@@ -332,7 +332,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 133;
+constexpr uint32_t kStatsFields = 140;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -477,6 +477,11 @@ struct StatsFrame {
   // something, their units, the time they added, the longest. Nothing is written during a decoding run.
   uint64_t rest_copies_total, rest_copy_units_total, rest_copy_us_total, rest_copy_max_us;
   uint64_t take_copies_total, take_copy_units_total, take_copy_us_total, take_copy_max_us;
+  // conversations by their SSD copies: every piece with its copy; some pieces only
+  uint64_t conv_written, conv_partly_written;
+  // what the disk tier's lack cost since the start (model/store_core.h TierLoss): cache entries cut,
+  // bookmarks dropped, conversations freed or giving their copies up.
+  uint64_t tier_cut_pieces_total, tier_cut_bookmarks_total, tier_freed_total, tier_copies_given_total, tier_none_freed_total;
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -533,7 +538,8 @@ static_assert(offsetof(StatsFrame, encode_equiv_us_total) == 8 + 8 * 120);
 static_assert(offsetof(StatsFrame, leases_open) == 8 + 8 * 121);
 static_assert(offsetof(StatsFrame, lease_groups) == 8 + 8 * 124);
 static_assert(offsetof(StatsFrame, rest_copies_total) == 8 + 8 * 125);
-static_assert(offsetof(StatsFrame, take_copy_max_us) + sizeof(StatsFrame::take_copy_max_us) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, conv_written) == 8 + 8 * 133);
+static_assert(offsetof(StatsFrame, tier_none_freed_total) + sizeof(StatsFrame::tier_none_freed_total) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

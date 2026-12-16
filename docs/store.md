@@ -33,7 +33,7 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 |---|---|---|
 | a running request's conversation | its list of chunks and its reservation | never; its chunks move to other numbers when a tenant's change needs their place |
 | a running request's image rows | chunks, inside its reservation (each rank's quarters of 819 rows a chunk number) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
-| a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first |
+| a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first; a full or missing tier is counted and said (below the table) |
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |
 | the Engram row cache | groups lent out | by groups, down to its floor, last |
@@ -45,6 +45,14 @@ lines (the line is detached, the conversation stored; the chunks its line mapped
 once); and for a request's growth, a copy or a window, a window no request
 needs. A consumer that is short only of what running requests hold waits ([README](../README.md#requests-that-wait-for-memory)).
 By default nothing is freed on a timer; memory goes back when a consumer asks (`--window-idle-s` adds a timer for larger windows).
+
+**When the SSD tier has no room.** A piece that has no image and finds the file full first asks the least recently used other
+conversation for its images (the tier frees it whole when its pieces are only on the disk; a conversation that is in memory only loses
+its copies); only when none can give file space up, the piece is cut off its conversation, which keeps what lies below the cut and is read
+again from there. With no tier at all a conversation is freed whole. Nothing of this is silent: the store counts each cut, each
+conversation freed for room (a tier made smaller included), each conversation that gave its copies up and each one freed with no tier (STATS `tier_*`,
+[protocol.md](protocol.md)); the SSD CACHE tile shows them, and rank 0's server says the totals in one log line when they changed, at most
+once a minute (`serve: SSD tier, since the start: …`).
 
 ## Tenants
 

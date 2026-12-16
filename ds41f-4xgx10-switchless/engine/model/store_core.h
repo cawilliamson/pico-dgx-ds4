@@ -426,6 +426,9 @@ class StoreCore {
     uint64_t numbers = 0, free = 0, held = 0, shared = 0, reserved = 0, number_bytes = 0, image_numbers = 0;
     uint64_t on_lines = 0, in_memory = 0, on_disk = 0, sharing = 0;
     uint64_t partly = 0;  // stored conversations with some pieces only on the SSD and some numbers still held (counted in neither in_memory nor on_disk)
+    // Covered by their SSD copies, whatever the counts above say: `written` every piece with its copy,
+    // `partly_written` some pieces with one (a piece being written counts as without).
+    uint64_t written = 0, partly_written = 0;
   };
   // The held numbers by kind, each number in exactly one: held_kinds() walks the sessions once, as pool_stats does. A number named by more
   // than one name is `shared`; else its one name decides: an entry of a session on a line some slot of which holds a reservation is
@@ -492,6 +495,15 @@ class StoreCore {
     uint64_t imaged = 0, image_cmds = 0, image_voids = 0, image_waits = 0, image_wait_ns = 0, rides = 0, returns_read = 0, marked_bk = 0;
     uint64_t join_taken = 0;  // whole numbers the joins took (the count a join command carries is counted against it)
   } split_counts;
+  // What the disk tier's lack cost since the start: a piece the tier has no room for is cut off its
+  // conversation; a full tier gives up the oldest copies first.
+  struct TierLoss {
+    uint64_t cut_pieces = 0;
+    uint64_t cut_bookmarks = 0;
+    uint64_t freed_for_room = 0;
+    uint64_t copies_for_room = 0;
+    uint64_t freed_no_tier = 0;
+  } tier_loss;
   int join_pieces = 64;  // J: the most pieces one join command takes (--kv-join-pieces)
   // Fault seam (DSGB10_JOIN_SHORT=N, a fault build): the N-th take of a join is refused once, as if no number were to be had. 0: none.
   int fault_join_take = 0, join_take_n = 0;
@@ -537,6 +549,7 @@ class StoreCore {
   void drop(int h, int from);
   void drop_snap(int h, int pos);
   void free_session(int h);
+  void free_unwritten(int h);
   void copy_snaps(int src, int dst, int upto);
   void spill(int h);
   // A request parked on the SSD: slot's line holds h at position E, and nothing runs. Every piece of h gets its image, then the end bookmark

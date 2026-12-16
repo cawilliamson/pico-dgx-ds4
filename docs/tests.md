@@ -99,9 +99,10 @@ path in `serve.cpp`, `cmd.cpp`, `cmd.h`), `lease_pump_selftest.py`, `lease_stage
 | `row_attn_rule_test` | The prompt attention split by tokens (`DSGB10_PF_DP`): which layers and passes, the bytes. |
 | `samp_rule_test` | The sampler's shared rules (the Gumbel path, the certified head's row test, the noise), each with a wrong-rule control. |
 | `spec_batch_test` | The batch speculative step's layout and verdicts against a host reference. |
-| `store_core_test` | The store's bookkeeping over a fake device, and the replay of traces recorded on the Sparks with the invariants after every record. |
+| `store_core_test` | The store's bookkeeping over a fake device, and the replay of traces recorded on the Sparks with the invariants after every record, the count of every piece cut and conversation freed for want of the disk tier included. `STORE_CORE_ROWS=<part of a row's name>` runs only those unit rows. |
 | `store_trace_test` | The store trace's format: written, read back, compared, refused. |
 | `tenant_test` | The tenants' table and the three steps of a tenant's change: the invariant, every tenant's room, what each take leaves (nothing kept aside for images, no image term in any room or start size), an image request refused when no memory can be had, a body failing on one rank, the order tenants give way in. |
+| `tier_note_test` | What the disk tier's lack cost, said in the log: only when the totals changed, at most once a minute, with the kinds that happened and the count new since the last line. |
 | `tokwin_test` | Engram hashes from the trimmed token window against the full history, and memory over 32 units of 2M-token prompts. |
 | `vmm_test` | The VMM chunk pool against a fake backend. |
 

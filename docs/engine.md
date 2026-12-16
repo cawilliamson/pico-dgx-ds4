@@ -184,14 +184,19 @@ planned stop) is pico-dgx-ds4's; what changed is what it stores and when:
 - **Eviction, the last piece first.** The least recently used conversation that no line holds and the command does not use
   gives up one piece at a time: its end bookmark, then window bookmarks from the latest, then cache entries from the latest
   position down. A piece with an image gives its chunk back at once. With no room on the disk the piece is dropped and the
-  conversation is cut to below it. Beginnings, shared ones above all, stay in memory longest.
+  conversation is cut to below it: that cut is counted (`tier_cut_pieces_total`, `tier_cut_bookmarks_total`) and said in the log,
+  never silent. With no disk tier at all the conversation is freed whole, counted too (`tier_none_freed_total`). Beginnings, shared
+  ones above all, stay in memory longest.
 - **Read-back.** A request whose conversation (or fork base) has a piece only on the disk brings it back before it plans its
   restart: cache entries from the first position, then the end bookmark, then window bookmarks from the latest, as far as the
   pool has room (a conversation is cut to below the first piece that finds none), each image checked against its checksum (a
   piece that comes back different cuts the conversation to below it).
 - **Its room** is a pool of 64 KiB blocks; every rank runs the same operations on it, so every image lands at the same
-  offsets. When it is full, the least recently used conversations give up their images (one that needs them is dropped:
-  `state: session … dropped from the disk tier`). Writes go through one gather buffer into the pinned staging; reads through
+  offsets. When it is full, the least recently used conversations give up their images first (one that needs them is dropped:
+  `state: session … dropped from the disk tier`; a conversation that stays in memory only loses its copies); a piece is cut only when
+  no conversation can give file space up. Every cut, every conversation freed and every copy given up is counted in STATS
+  (`tier_*`, [protocol.md](protocol.md)) and said by rank 0's server as one line, `serve: SSD tier, since the start: …`, when the totals
+  changed, at most once a minute, between two commands (never between two decode steps). Writes go through one gather buffer into the pinned staging; reads through
   two 8 MiB pinned buffers, after the writes queued before them.
 - **Size and expiry while serving.** The dashboard's SSD CACHE SIZE (`CONFIG` `ssd_gib`) makes the limit smaller inside the
   file made at start, or back up to it, applied when no request is in flight or paused: a smaller one gives up the images past

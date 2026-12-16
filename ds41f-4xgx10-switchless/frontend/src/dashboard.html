@@ -1160,7 +1160,7 @@ const tokFmt = (v) => posFmt(v) + ' tokens';
 function sessionsTiles() {
   const used = etile('kv', 'CONTEXT CACHE', 'The memory pool the conversations live in, on all the engine\'s Sparks together: the chunks taken of the whole pool, and the tokens they hold of the tokens the pool holds. Taken means held by anything: the conversations (kept and running) and their bookmarks, the images of the requests running now, the lines\' own chunks and the split cache\'s pieces.');
   const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now. The header\'s switch past 1M lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M.');
-  const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool (running, or waiting for their next turn, which then starts at once), and those with a piece only on the SSD cache (their next turn reads it back first).');
+  const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool (running, or waiting for their next turn, which then starts at once), and how many have their whole cache saved on the SSDs, in memory or not.');
   const shared = etile('shared', 'SHARED PREFIXES', 'The memory the beginnings that conversations share take, kept once, and how many conversations share one.');
   const els = [used.el, cap.el, ctx.el, shared.el];
   return {
@@ -1192,10 +1192,11 @@ function sessionsTiles() {
       cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
-      ctx.set(whole.format(kept), 'in memory', `${countText(cv.on_disk)} saved to SSD`,
+      ctx.set(whole.format(kept), 'in memory', `${countText(cv.written)} saved to SSD`,
         `${pl(kept, 'conversation')} ${kept === 1 ? 'holds its' : 'hold their'} cache in the pool: running, or waiting for their next turn (${whole.format(Number(cv.on_lines))} on a line now). ` +
-        `${pl(cv.on_disk, 'idle conversation')} ${Number(cv.on_disk) === 1 ? 'is' : 'are'} saved on the SSDs (each Spark keeps its quarter) and ${Number(cv.on_disk) === 1 ? 'its' : 'their'} memory is free for others; until it is reused, ${gib(SPARKS * ghosts * nb)} GiB of it still holds ${Number(cv.on_disk) === 1 ? 'its' : 'their'} cache, and a returning conversation takes it back at once, with no read. ` +
-        `A conversation counts as saved from its first saved piece.${lists}`);
+        `${pl(cv.written, 'conversation')} ${Number(cv.written) === 1 ? 'is' : 'are'} saved on the SSDs (each Spark keeps its quarter): the whole cache has a copy there, whether it is still in memory or not. ` +
+        `${whole.format(Number(cv.on_disk))} of them ${Number(cv.on_disk) === 1 ? 'is' : 'are'} on the SSDs only and ${Number(cv.on_disk) === 1 ? 'its' : 'their'} memory is free for others; until it is reused, ${gib(SPARKS * ghosts * nb)} GiB of it still holds ${Number(cv.on_disk) === 1 ? 'its' : 'their'} cache, and a returning conversation takes it back at once, with no read. ` +
+        `${pl(cv.partly_written, 'more conversation')} ${Number(cv.partly_written) === 1 ? 'is' : 'are'} partly saved: the rest is still to be written.${lists}`);
       shared.set(gib(SPARKS * Number(p.shared) * nb), 'GiB', `${whole.format(sharing)} sharing a prefix`,
         `The beginnings that ${whole.format(sharing)} ${sharing === 1 ? 'conversation shares' : 'conversations share'} with another, kept once: ${whole.format(Number(p.shared))} chunks a Spark, ${gib(SPARKS * Number(p.shared) * nb)} GiB in all.`);
     },
@@ -1242,7 +1243,7 @@ function heldKindsText(h) {
   const v = ['running', 'idle', 'with_image', 'without_image', 'unwritten', 'bookmarks', 'image_rows', 'shared'].map((k) => Number(h[k]) || 0);
   if (!v.some((n) => n > 0)) return '';
   const f = (n) => n.toLocaleString('en-AU');
-  return ` Taken chunks by kind, a Spark: ${f(v[0])} on lines of requests in flight, ${f(v[1])} on idle lines, ${f(v[2])} of stored conversations with an image on the SSD and ${f(v[3])} without, ${f(v[4])} mapped ahead and not written yet, ${f(v[5])} in bookmarks, ${f(v[6])} in image rows, ${f(v[7])} shared.`;
+  return ` Taken chunks by kind, a Spark: ${f(v[0])} on lines of requests in flight, ${f(v[1])} on idle lines (with or without a copy on the SSD), ${f(v[2])} of stored conversations with a copy on the SSD and ${f(v[3])} without, ${f(v[4])} mapped ahead and not written yet, ${f(v[5])} in bookmarks, ${f(v[6])} in image rows, ${f(v[7])} shared.`;
 }
 // the tokens the taken chunks hold: the pool's tokens (positions) in proportion to its taken chunks, all from the pool block
 function poolTokens(p) {
@@ -1262,6 +1263,23 @@ function lentQual(sparks, gb, g) {
 }
 // SSD CACHE's qualifier: the GiB the Sparks hold together
 const ssdQual = (sparks, storedBytes) => `${gib(sparks * storedBytes)} GiB on all ${sparks}`;
+// A sentence for the tile's tip naming each kind of tier loss that happened, '' when none did.
+function tierLossText(l) {
+  if (!l) return '';
+  const n = (k) => Number(l[k]) || 0;
+  const parts = [];
+  const cut = [n('cut_pieces') ? pl(n('cut_pieces'), 'cache piece') : '', n('cut_bookmarks') ? pl(n('cut_bookmarks'), 'bookmark') : ''].filter(Boolean).join(' and ');
+  if (cut) parts.push(`${cut} cut for want of file space (each conversation keeps what lies below the cut)`);
+  if (n('freed_for_room')) parts.push(`${pl(n('freed_for_room'), 'conversation')} freed whole to make room (the oldest first)`);
+  if (n('copies_for_room')) parts.push(`${pl(n('copies_for_room'), 'conversation')} gave SSD copies up for room and stayed in memory`);
+  if (n('freed_no_tier')) parts.push(`${pl(n('freed_no_tier'), 'conversation')} freed with no SSD tier to go to`);
+  return parts.length ? ` Since the engine started the cache lacked room: ${parts.join('; ')}.` : '';
+}
+// The pieces cut and conversations freed, for the tile's qualifier.
+function tierLossCount(l) {
+  if (!l) return 0;
+  return ['cut_pieces', 'cut_bookmarks', 'freed_for_room', 'freed_no_tier'].reduce((a, k) => a + (Number(l[k]) || 0), 0);
+}
 function storeTiles() {
   const ten = etile('store-tenants', 'LENT OUT', 'Memory taken out of the pool and lent to others while the engine runs, by name, on all the engine\'s Sparks together.');
   const els = [ten.el];
@@ -1295,14 +1313,15 @@ function tierTiles() {
       for (const e of els) e.hidden = !sp;
       if (!sp) return;
       const state = sp.state === 'on' ? 'on' : sp.state === 'off' ? 'off' : String(sp.state);  // said on the tile only when it is not on
-      ssd.qual.classList.toggle('warn', sp.state !== 'on');
+      const lost = pc ? tierLossCount(pc.losses) : 0;
+      ssd.qual.classList.toggle('warn', sp.state !== 'on' || lost > 0);
       if (!t || !pc) { ssd.set(sp.state === 'off' ? 'off' : '-', '', sp.state === 'off' ? 'no SSD cache' : state); return; }
       const bytesFmt = (b) => (b >= 1000 * 2 ** 30 ? `${one.format(b / 2 ** 40)} TiB` : `${gib(b)} GiB`);  // TiB from 1,000 GiB
       const written = bytesFmt(Number(t.written_bytes)), writtenAll = bytesFmt(SPARKS * Number(t.written_bytes));
       const capGib = Number(t.cap_bytes) / 2 ** 30;
-      ssd.set(gib(Number(t.stored_bytes)), `of ${whole.format(capGib)} GiB/Spark`, ssdQual(SPARKS, Number(t.stored_bytes)),
+      ssd.set(gib(Number(t.stored_bytes)), `of ${whole.format(capGib)} GiB/Spark`, ssdQual(SPARKS, Number(t.stored_bytes)) + (lost > 0 ? ` · ${whole.format(lost)} lost` : ''),
         `Saved conversations take ${gib(Number(t.stored_bytes))} GiB of the ${whole.format(capGib)} GiB this cache may use on each Spark's SSD; the cache is ${state}. Each Spark keeps its own quarter of every saved piece, so the ${SPARKS} together hold ${gib(SPARKS * Number(t.stored_bytes))} of ${whole.format(SPARKS * capGib)} GiB. ` +
-        `Written since the engine started: ${written} a Spark (${writtenAll} on the ${SPARKS} Sparks), ${pl(t.writes_committed, 'piece')} on each Spark (cache pieces of ${mib2.format(nb / 2 ** 20)} MiB, split-cache quarters and bookmarks of any size); that is what wears the drives.`);
+        `Written since the engine started: ${written} a Spark (${writtenAll} on the ${SPARKS} Sparks), ${pl(t.writes_committed, 'piece')} on each Spark (cache pieces of ${mib2.format(nb / 2 ** 20)} MiB, split-cache quarters and bookmarks of any size); that is what wears the drives.${tierLossText(pc.losses)}`);
     },
   };
 }

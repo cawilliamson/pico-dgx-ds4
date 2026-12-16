@@ -56,7 +56,9 @@ NAMES = ['pool_numbers', 'pool_free', 'pool_held', 'pool_shared', 'pool_reserved
          'encode_gap_max_us', 'encode_beside_us_total', 'encode_equiv_us_total',
          'leases_open', 'lease_bytes', 'lease_asks_waiting', 'lease_groups',
          'rest_copies_total', 'rest_copy_units_total', 'rest_copy_us_total', 'rest_copy_max_us',
-         'take_copies_total', 'take_copy_units_total', 'take_copy_us_total', 'take_copy_max_us']
+         'take_copies_total', 'take_copy_units_total', 'take_copy_us_total', 'take_copy_max_us',
+         'conv_written', 'conv_partly_written',
+         'tier_cut_pieces_total', 'tier_cut_bookmarks_total', 'tier_freed_total', 'tier_copies_given_total', 'tier_none_freed_total']
 S0 = 0x7374617400000000  # 'stat'
 fails = 0
 

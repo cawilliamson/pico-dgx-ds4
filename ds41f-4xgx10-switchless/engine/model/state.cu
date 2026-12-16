@@ -1072,12 +1072,20 @@ Model::TierStats Model::tier_stats() const {
   t.wait_max_ns = c.wait_max_ns;
   return t;
 }
+Model::TierLoss Model::tier_loss() const {
+  const StoreCore::TierLoss& c = d_->core->tier_loss;
+  TierLoss t;
+  t.cut_pieces = c.cut_pieces, t.cut_bookmarks = c.cut_bookmarks, t.freed_for_room = c.freed_for_room;
+  t.copies_for_room = c.copies_for_room, t.freed_no_tier = c.freed_no_tier;
+  return t;
+}
 Model::PoolStats Model::pool_stats() const {
   const StoreCore::PoolStats c = d_->core->pool_stats();
   PoolStats p;
   p.numbers = c.numbers, p.free = c.free, p.held = c.held, p.shared = c.shared, p.reserved = c.reserved;
   p.number_bytes = c.number_bytes, p.image_numbers = c.image_numbers, p.on_lines = c.on_lines, p.in_memory = c.in_memory;
   p.on_disk = c.on_disk, p.sharing = c.sharing, p.partly = c.partly;
+  p.written = c.written, p.partly_written = c.partly_written;
   return p;
 }
 Model::HeldKinds Model::held_kinds() const {

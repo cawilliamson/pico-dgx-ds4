@@ -59,6 +59,7 @@
 #include "server/split_pace.h"
 #include "server/ctl_word.h"
 #include "server/turns.h"
+#include "server/tier_note.h"
 #include "server/wait_note.h"
 #include "server/win_snaps.h"
 #include "server/resend.h"
@@ -1058,6 +1059,7 @@ class Server {
       split_tick();
       watch_tick();
       held_tick();
+      tier_tick();
       if (pfq_.empty()) publish();  // a prompt being prefilled publishes between its chunks' launch and wait (pf_piece), not between two chunks
       sweep();
       vit_rotate_wait();
@@ -5545,6 +5547,12 @@ class Server {
     sf.image_numbers = ps.image_numbers;
     sf.pool_positions = ps.numbers * 16384 / 5;  // a conversation takes 5 numbers every 16,384 positions (3 half-rate sources, layer 20)
     sf.conv_on_lines = ps.on_lines, sf.conv_in_memory = ps.in_memory, sf.conv_on_disk = ps.on_disk, sf.conv_sharing = ps.sharing;
+    sf.conv_written = ps.written, sf.conv_partly_written = ps.partly_written;
+    {
+      const model::Model::TierLoss tl = m_.tier_loss();
+      sf.tier_cut_pieces_total = tl.cut_pieces, sf.tier_cut_bookmarks_total = tl.cut_bookmarks, sf.tier_freed_total = tl.freed_for_room;
+      sf.tier_copies_given_total = tl.copies_for_room, sf.tier_none_freed_total = tl.freed_no_tier;
+    }
     sf.lines = (uint64_t)m_.slots();
     sf.disk_cap_bytes = ts.disk_cap, sf.disk_used_bytes = ts.disk_used;
     sf.spills_total = ts.spills, sf.spill_bytes_total = ts.spill_bytes;
@@ -5646,9 +5654,16 @@ class Server {
   }
   double held_at_ = 0;
   std::string held_said_;
-  // The SSD copies made in pauses, once a minute when any was made since the last line: at requests' ends and in gaps between decoding runs
-  // (rest_copy) and for consumers that were
-  // short (rest_cache_copy): how many, their units, and the pause each added (mean and longest).
+  // Logs what the disk tier's lack cost, at most once a minute and only when the totals changed.
+  void tier_tick() {
+    const double t = now_s();
+    if (!tiernote::due(t, tier_said_)) return;
+    const model::Model::TierLoss tl = m_.tier_loss();
+    const std::string line = tiernote::line(t, {tl.cut_pieces, tl.cut_bookmarks, tl.freed_for_room, tl.copies_for_room, tl.freed_no_tier}, &tier_said_);
+    if (!line.empty()) std::printf("%s\n", line.c_str());
+  }
+  tiernote::Said tier_said_;
+  // The SSD copies made in pauses and for short consumers, logged at most once a minute.
   uint64_t copies_said_ = 0;
   void copies_line() {
     const uint64_t n = rest_copies_ + take_copies_;

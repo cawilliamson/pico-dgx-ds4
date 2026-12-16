@@ -177,6 +177,9 @@ add_executable(pmirror_test tests/pmirror_test.cpp)
 add_executable(pmaudit_test tests/pmaudit_test.cpp)
 target_include_directories(pmaudit_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# tier_note.h: the disk tier's loss line, at most once a minute (host only)
+add_executable(tier_note_test tests/tier_note_test.cpp)
+
 # wait_note.h: what a request that waits for memory says and when; frames.h's kWait frame and the versions that get it (host only)
 add_executable(wait_note_test tests/wait_note_test.cpp)
 

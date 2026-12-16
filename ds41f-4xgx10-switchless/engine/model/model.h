@@ -742,6 +742,12 @@ class Model {
     uint64_t spills = 0, spill_bytes = 0, restores = 0, restore_bytes = 0, restored_pos = 0, wait_ns = 0, wait_max_ns = 0;
   };
   TierStats tier_stats() const;
+  // What the disk tier's lack cost since the start (StoreCore::TierLoss): cache entries and bookmarks cut,
+  // conversations freed or giving their copies up.
+  struct TierLoss {
+    uint64_t cut_pieces = 0, cut_bookmarks = 0, freed_for_room = 0, copies_for_room = 0, freed_no_tier = 0;
+  };
+  TierLoss tier_loss() const;
   // The chunk pool for rank 0's dashboard (the StatsFrame, common/frontend_protocol.h): numbers in all, free, held by conversations,
   // shared by more than one, reserved for the running requests' horizons and not yet held; one number's bytes; the
   // conversations on lines, idle in memory, in the disk tier, and those naming a shared number.
@@ -749,6 +755,7 @@ class Model {
     uint64_t numbers = 0, free = 0, held = 0, shared = 0, reserved = 0, number_bytes = 0, image_numbers = 0;
     uint64_t on_lines = 0, in_memory = 0, on_disk = 0, sharing = 0;
     uint64_t partly = 0;  // stored conversations with pieces only on the SSD and numbers still held: in neither in_memory nor on_disk
+    uint64_t written = 0, partly_written = 0;
   };
   PoolStats pool_stats() const;
   // The held numbers by kind (store_core.h HeldKind), the whole pool's and those at or above the lend zone: in flight, idle lines, stored

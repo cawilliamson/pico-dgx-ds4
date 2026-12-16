@@ -331,7 +331,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 133;
+pub const STATS_FIELDS: usize = 140;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -537,6 +537,16 @@ pub struct EngineStats {
     pub take_copy_units_total: u64,
     pub take_copy_us_total: u64,
     pub take_copy_max_us: u64,
+    /// conversations by their SSD copies: every piece with its copy; some pieces only
+    pub conv_written: u64,
+    pub conv_partly_written: u64,
+    /// what the disk tier's lack cost since the start: cache entries cut, bookmarks dropped, conversations
+    /// freed, conversations that gave up their SSD copies
+    pub tier_cut_pieces_total: u64,
+    pub tier_cut_bookmarks_total: u64,
+    pub tier_freed_total: u64,
+    pub tier_copies_given_total: u64,
+    pub tier_none_freed_total: u64,
 }
 
 impl EngineStats {
@@ -675,6 +685,13 @@ impl EngineStats {
             self.take_copy_units_total,
             self.take_copy_us_total,
             self.take_copy_max_us,
+            self.conv_written,
+            self.conv_partly_written,
+            self.tier_cut_pieces_total,
+            self.tier_cut_bookmarks_total,
+            self.tier_freed_total,
+            self.tier_copies_given_total,
+            self.tier_none_freed_total,
         ]
     }
 
@@ -802,6 +819,13 @@ impl EngineStats {
             take_copy_units_total: f(130),
             take_copy_us_total: f(131),
             take_copy_max_us: f(132),
+            conv_written: f(133),
+            conv_partly_written: f(134),
+            tier_cut_pieces_total: f(135),
+            tier_cut_bookmarks_total: f(136),
+            tier_freed_total: f(137),
+            tier_copies_given_total: f(138),
+            tier_none_freed_total: f(139),
         }
     }
 }
@@ -1714,9 +1738,25 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 133);
-        assert_eq!(be.len(), 8 + 8 + 8 * 133);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 133, "n_fields 133");
+        assert_eq!(STATS_FIELDS, 140);
+        assert_eq!(be.len(), 8 + 8 + 8 * 140);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 140, "n_fields 140");
+        let wr = Frame::Stats(EngineStats { conv_written: 6, conv_partly_written: 2, ..Default::default() }).encode();
+        let wat = |i: usize| u64::from_le_bytes(wr[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
+        assert_eq!((wat(133), wat(134)), (6, 2), "written, partly written: fields 133 and 134");
+        // what the disk tier's lack cost: the last five fields; a frame without them decodes them as 0
+        let tl = EngineStats { tier_cut_pieces_total: 12, tier_cut_bookmarks_total: 3, tier_freed_total: 5, tier_copies_given_total: 2, tier_none_freed_total: 1,
+                               conv_written: 6, ..Default::default() };
+        let tb = Frame::Stats(tl).encode();
+        let tat = |i: usize| u64::from_le_bytes(tb[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
+        assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 140, 6), "140 fields in all");
+        assert_eq!((tat(135), tat(136), tat(137), tat(138), tat(139)), (12, 3, 5, 2, 1), "cut pieces, cut bookmarks, freed, copies given up, freed with no tier: fields 135 to 139");
+        assert_eq!(Frame::decode(T_STATS, &tb[8..], |_| 0).unwrap(), Frame::Stats(tl));
+        let mut old_engine = tb.clone();
+        old_engine.truncate(8 + 8 + 8 * 135);
+        old_engine[12..16].copy_from_slice(&135u32.to_le_bytes());
+        let Frame::Stats(got) = Frame::decode(T_STATS, &old_engine[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!((got.conv_written, got.tier_cut_pieces_total, got.tier_none_freed_total), (6, 0, 0), "an engine before the tier fields: 0");
         let at = |i: usize| u64::from_le_bytes(be[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((at(33), at(34), at(35), at(36), at(37)), (4, 12, 2032 << 20, 14, 4096), "ranks, image_numbers, cache bytes, groups, pending");
         assert_eq!((at(38), at(39), at(40), at(41), at(42), at(43), at(44)), (1000, 900, 3, 1, 2, 97, 55), "lookups .. evictions");

@@ -721,8 +721,7 @@ bool StoreCore::evict_step(int h) {
   ++evict_steps_total;
   if (!s.has_disk) {  // nowhere to put a piece: the session goes whole
     STORE_CORE_COUNT(step_whole);
-    free_session(victim);
-    s.evicted.push_back(victim);
+    free_unwritten(victim);
     return sc.ret(true);
   }
   STORE_CORE_COUNT(step_piece);
@@ -1097,9 +1096,11 @@ size_t StoreCore::disk_take(int h, size_t bytes, bool victims) {
     Store::Sess& v = s.sess.at(victim);
     if (rules::disk_victim_frees({victim, v.line, v.used}, v.out())) {  // a conversation on a line only loses its images
       if (rank == 0) std::printf("state: session %d dropped from the disk tier to make room\n", victim);
+      ++tier_loss.freed_for_room;
       free_session(victim);
       s.evicted.push_back(victim);
     } else {
+      ++tier_loss.copies_for_room;
       drop_images(victim);
     }
   }
@@ -1297,20 +1298,20 @@ bool StoreCore::evict_piece(int v, int h, bool allow_plain) {
         x.dend = bk_write(h, x.end, end_bytes());
       }
     }
-    if (x.dend == Pool::kNone) x.end_pos = -1;
+    if (x.dend == Pool::kNone) x.end_pos = -1, ++tier_loss.cut_bookmarks;  // no image: the bookmark is gone
     give_nums(x.end);
     if (s.has_disk && !im) dev.disk_flush();
     return sc.ret(true);
   }
   if (!x.qend.empty()) {  // its slots go back; the whole image the split wrote stays (none: no room on the disk then, and it is dropped)
     qend_drop(x);
-    if (x.dend == Pool::kNone) x.end_pos = -1;
+    if (x.dend == Pool::kNone) x.end_pos = -1, ++tier_loss.cut_bookmarks;
     return sc.ret(true);
   }
   for (auto i = x.qsnaps.rbegin(); i != x.qsnaps.rend(); ++i) {
     const int pos = i->first;
     qsnap_drop(x, pos);
-    if (!x.dsnaps.count(pos)) x.snaps.erase(pos);
+    if (!x.dsnaps.count(pos)) x.snaps.erase(pos), ++tier_loss.cut_bookmarks;
     return sc.ret(true);
   }
   for (auto i = x.snaps.rbegin(); i != x.snaps.rend(); ++i) {
@@ -1327,6 +1328,7 @@ bool StoreCore::evict_piece(int v, int h, bool allow_plain) {
     }
     if (d == x.dsnaps.end()) {  // no room: the bookmark is gone
       STORE_CORE_COUNT(piece_snap_dropped);
+      ++tier_loss.cut_bookmarks;
       const int pos = i->first;
       give_nums(x.snaps.at(pos));
       x.snaps.erase(pos);
@@ -1354,6 +1356,7 @@ bool StoreCore::evict_piece(int v, int h, bool allow_plain) {
     const auto d = s.slot_disk.find(slot);
     if (d == s.slot_disk.end()) {  // no room on the disk (or no tier): the piece is dropped and v shrinks to below it
       STORE_CORE_COUNT(piece_cut);
+      ++tier_loss.cut_pieces;
       cut_at(v, bpos);
     } else {
       STORE_CORE_COUNT(piece_entry_written);
@@ -1374,6 +1377,7 @@ bool StoreCore::evict_piece(int v, int h, bool allow_plain) {
   }
   if (x.dl[bk][bi] == Pool::kNone) {
     STORE_CORE_COUNT(piece_cut);
+    ++tier_loss.cut_pieces;
     cut_at(v, bpos);  // no room on the disk: v keeps what lies below this entry
   } else {
     STORE_CORE_COUNT(piece_entry_written);
@@ -1491,6 +1495,7 @@ bool StoreCore::disk_resize(size_t bytes) {
     }
     for (const int h : drop) {
       if (rank == 0) std::printf("state: session %d dropped: the disk tier shrinks past its pieces\n", h);
+      ++tier_loss.freed_for_room;
       free_session(h);
       s.evicted.push_back(h);
     }
@@ -1533,8 +1538,7 @@ void StoreCore::spill(int h) {
   if (it->second.line >= 0) die("state: session %d spilled while unit %d holds it", h, it->second.line);
   // a split conversation's slots go to the disk tier as their quarter images (evict_piece); nothing is joined for it
   if (!s.has_disk) {
-    free_session(h);
-    s.evicted.push_back(h);
+    free_unwritten(h);
     return;
   }
   const size_t n0 = it->second.in_pool();
@@ -2899,6 +2903,14 @@ void StoreCore::drop(int h, int from) {
     }
 }
 
+// Session h freed whole because there is no disk tier:
+// counted (tier_loss), the server told as for any eviction.
+void StoreCore::free_unwritten(int h) {
+  ++tier_loss.freed_no_tier;
+  free_session(h);
+  store_of().evicted.push_back(h);
+}
+
 void StoreCore::free_session(int h) {
   store_trace::Scope sc(store_trace::Kind::free, this);
   sc.arg("h", h);
@@ -3130,8 +3142,7 @@ int StoreCore::vacate(uint32_t from) {
       if (busy) return fail(VacateWhy::kBusyHolder, 0, busy_h, busy_line);
       if (victim < 0) return fail(VacateWhy::kVictimNone);
       if (!s.has_disk) {
-        free_session(victim);
-        s.evicted.push_back(victim);
+        free_unwritten(victim);
       } else if (!evict_piece(victim, 0)) {
         return fail(VacateWhy::kVictimStuck, 0, victim);
       }
@@ -3150,8 +3161,7 @@ int StoreCore::vacate(uint32_t from) {
     if (pick.victim < 0 && !busy) break;
     if (busy || pick.victim < 0) return fail(VacateWhy::kQuarterBusy, 0, busy_h, busy_line);
     if (!s.has_disk) {
-      free_session(pick.victim);
-      s.evicted.push_back(pick.victim);
+      free_unwritten(pick.victim);
     } else if (!evict_piece(pick.victim, 0)) {
       return fail(VacateWhy::kQuarterStuck, 0, pick.victim);
     }
@@ -3551,6 +3561,22 @@ StoreCore::PoolStats StoreCore::pool_stats() const {
       for (const Refs& l : ss.lists)
         for (const Ref c : l) sh = sh || (c.is_number() && refs[c.num()] > 1);
       p.sharing += sh;
+      if (!st->has_disk) continue;
+      // its copies: what image_todo would still queue or has queued and not settled has none yet
+      bool with = false, without = false;
+      for (int kk = 0; kk < kKvSlots; ++kk)
+        for (size_t i = 0; i < ss.lists[kk].size(); ++i) {
+          const Ref r = ss.lists[kk][i];
+          if (r.on_ssd() || entry_image(ss, kk, i) != Pool::kNone || (r.is_number() && r.num() < st->ndisk.size() && st->ndisk[r.num()] != Pool::kNone)) with = true;
+          else if (written_entries(ss, kk, i) > 0) without = true;
+        }
+      for (const auto& [pos, b] : ss.snaps) {
+        if (ss.dsnaps.count(pos)) with = true;
+        else if ((!b.empty() || ss.qsnaps.count(pos)) && snap_usable(pos, ss.saved)) without = true;
+      }
+      if (ss.dend != Pool::kNone) with = true;
+      else if ((!ss.end.empty() || !ss.qend.empty()) && end_usable(ss.end_pos, ss.saved)) without = true;
+      p.written += with && !without, p.partly_written += with && without;
     }
   return p;
 }

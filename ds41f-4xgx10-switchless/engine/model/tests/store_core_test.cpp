@@ -2855,6 +2855,29 @@ void partly_row(World& w, const std::string& dir) {
        std::to_string(p.in_memory) + " " + std::to_string(p.partly) + " " + std::to_string(p.on_disk));
 }
 
+void written_row(World& w, const std::string& dir) {
+  auto x = imager_world(w, dir, 400, false);
+  idle_conversation(*x, 0, 1);  // no copy
+  idle_conversation(*x, 1, 2);  // some pieces copied
+  idle_conversation(*x, 2, 3);  // every piece copied, in memory
+  idle_conversation(*x, 3, 4);
+  NEED(x->core->image_some(2, 8) > 0 && x->core->image_todo(2) > 0, "premise: conversation 2 has some pieces copied and some not");
+  x->core->image_some(3, 1000);
+  x->core->image_some(4, 1000);
+  NEED(x->core->image_todo(3) == 0 && x->core->image_todo(4) == 0 && x->core->image_todo(1) > 0, "premise: 3 and 4 have nothing left to copy, 1 has all");
+  int steps = 0;
+  while (steps < 400 && x->core->evict_piece(4, 9)) ++steps;
+  NEED(x->sess(4).out() && x->sess(4).in_pool() == 0 && !x->sess(3).out(), "premise: 4 holds no number, 3 is whole in memory");
+  x->line(0, 5, 100000);
+  x->core->image_some(5, 1000);
+  NEED(x->sess(5).line >= 0 && x->core->image_todo(5) == 0, "premise: 5 is on a line with nothing left to copy");
+  const StoreCore::PoolStats p = x->core->pool_stats();
+  NEED(p.written == 3 && p.partly_written == 1, "red: written 3 (on a line, in memory, only on the SSD), partly written 1: " + std::to_string(p.written) + " [0], " +
+       std::to_string(p.partly_written) + " [0]");
+  NEED(p.on_lines == 1 && p.in_memory == 3 && p.on_disk == 1, "where they are is counted as before: on a line 1, in memory 3, on the SSD 1: " +
+       std::to_string(p.on_lines) + " " + std::to_string(p.in_memory) + " " + std::to_string(p.on_disk));
+}
+
 void add_held_rows(std::vector<Row>& v) {
   v.push_back({"held kinds: the held numbers by kind: each number in one kind, the sum is the pool's held, the zone's counts, the unnamed", Rule::kNone, held_kinds_row, 10, false});
   v.push_back({"held kinds: a line is running by its slot's reservation, not by the command's live list", Rule::kHeldByLive, held_kinds_row, 10, false});
@@ -2862,6 +2885,7 @@ void add_held_rows(std::vector<Row>& v) {
   v.push_back({"held kinds: a shared number is counted shared, not by its first name", Rule::kHeldSharedByFirst, held_kinds_row, 10, false});
   v.push_back({"held kinds: the zone's counts are those at or above it only", Rule::kHeldZoneIgnored, held_kinds_row, 10, false});
   v.push_back({"held kinds: a conversation partly on the SSD is its own class in pool_stats", Rule::kPartlyAsDisk, partly_row, 10, false});
+  v.push_back({"held kinds: pool_stats counts the conversations written to the SSD whole, in memory or not, and those partly written", Rule::kNone, written_row, 10, false});
 }
 
 
@@ -3053,6 +3077,132 @@ void add_park_rows(std::vector<Row>& v) {
                  NEED(w.core->digest() == d0, "the store is as it was");
                },
                80, false});
+}
+
+
+void add_tier_loss_rows(std::vector<Row>& v) {
+  v.push_back({"tier loss: the cache entries and bookmarks a full file cannot take are cut, and each cut is counted", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.core->disk(dir + "/rank0", 3 * Pool::round(w.g.image_bytes), 512 << 20, false, 7);
+                 w.line(0, 1, 40000);
+                 for (const int pos : {8192, 24576})
+                   if (const Nums* b = w.core->snap_buf(1, pos))
+                     for (const uint32_t n : *b) w.dev.wrote(n);
+                 if (const Nums* e = w.core->end_take(1, 40000))
+                   for (const uint32_t n : *e) w.dev.wrote(n);
+                 w.core->slot_release(0);
+                 NEED(w.core->tier_loss.cut_pieces == 0 && w.core->tier_loss.cut_bookmarks == 0, "nothing is cut before the eviction");
+                 w.core->spill(1);
+                 w.inv("spilled");
+                 const StoreCore::EvictCounts& e = w.core->evict_counts;
+                 NEED(e.piece_cut > 0 && e.piece_snap_dropped > 0, "premise: the eviction cut entries and dropped bookmarks");
+                 NEED(w.core->tier_loss.cut_pieces == e.piece_cut, "every cache entry the eviction cut is counted: " + std::to_string(w.core->tier_loss.cut_pieces) +
+                      " counted, " + std::to_string(e.piece_cut) + " cut");
+                 NEED(w.core->tier_loss.cut_bookmarks >= e.piece_snap_dropped && w.core->tier_loss.cut_bookmarks > 0,
+                      "every window bookmark dropped is counted: " + std::to_string(w.core->tier_loss.cut_bookmarks) + " counted, " + std::to_string(e.piece_snap_dropped) + " dropped");
+               },
+               60, false});
+  v.push_back({"tier loss: under the imager a plain piece whose image finds the file full is cut, and counted", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(400, false, w.core->test_rule);
+                 imager_on(x, false);
+                 x.core->disk(dir + "/rank0", 3 * Pool::round(sgeom::kQuarterDiskBytes), 512 << 20, false, 7);  // three quarter images
+                 idle_conversation(x, 0, 1);
+                 NEED(x.core->tier_loss.cut_pieces == 0, "nothing is cut before the eviction");
+                 int steps = 0;
+                 while (steps < 400 && x.core->evict_piece(1, 9, true)) ++steps;
+                 x.inv("evicted");
+                 const StoreCore::EvictCounts& e = x.core->evict_counts;
+                 NEED(e.piece_cut > 0, "premise: the file held three images and the conversation has more pieces");
+                 NEED(x.core->tier_loss.cut_pieces == e.piece_cut, "every cut is counted: " + std::to_string(x.core->tier_loss.cut_pieces) + " counted, " + std::to_string(e.piece_cut) + " cut");
+               },
+               400, false});
+  v.push_back({"tier loss: with no disk tier an eviction step and a spill free the conversation whole, and each is counted", Rule::kNone,
+               [](World& w, const std::string&) {
+                 for (const int h : {1, 2, 3}) {
+                   w.line(0, h, 20000);
+                   w.core->slot_release(0);
+                 }
+                 w.core->pin({}, {}, {});
+                 NEED(w.core->tier_loss.freed_no_tier == 0, "nothing is freed yet");
+                 NEED(w.core->evict_step(9), "an eviction step gives the least recently used session up");
+                 w.inv("stepped");
+                 NEED(w.core->tier_loss.freed_no_tier == 1, "the session freed with no tier is counted: " + std::to_string(w.core->tier_loss.freed_no_tier));
+                 w.core->spill(2);
+                 w.inv("spilled");
+                 NEED(w.core->tier_loss.freed_no_tier == 2, "so is the spilled one: " + std::to_string(w.core->tier_loss.freed_no_tier));
+                 NEED(w.core->tier_loss.cut_pieces == 0 && w.core->tier_loss.freed_for_room == 0, "no other loss is counted");
+               },
+               60, false});
+  v.push_back({"tier loss: a full tier frees the oldest stored conversation whole to make room, and counts it", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(20, dir);
+                 for (const int h : {1, 2}) {
+                   w.line(0, h, 20000);
+                   w.core->flush(h);
+                   w.core->slot_release(0);
+                   w.core->spill(h);
+                 }
+                 w.inv("sessions 1 and 2 on the disk");
+                 NEED(w.sess(1).out() && w.sess(2).out(), "premise: both are on the disk only");
+                 w.line(0, 3, 20000);
+                 w.core->flush(3);
+                 w.inv("session 3's images");
+                 NEED(w.core->store_of().sess.count(1) == 0, "the oldest stored conversation was freed for the room");
+                 NEED(w.core->store_of().sess.count(2) == 1 && w.sess(2).out(), "the newer one, on the disk only, is kept");
+                 NEED(w.core->tier_loss.freed_for_room == 1, "the conversation freed whole for the room is counted: " + std::to_string(w.core->tier_loss.freed_for_room));
+                 NEED(w.core->tier_loss.copies_for_room == 0 && w.core->tier_loss.cut_pieces == 0, "no other loss is counted");
+               },
+               300, false});
+  v.push_back({"tier loss: a full tier takes the images of a conversation that is in memory and keeps the conversation, and counts it", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(14, dir);  // 14 images: session 1's nine and session 2's five fill it
+                 w.line(0, 1, 20000);
+                 w.core->flush(1);
+                 w.core->slot_release(0);
+                 w.line(0, 2, 20000);
+                 w.core->flush(2);
+                 w.inv("session 2's images");
+                 NEED(w.core->store_of().sess.count(1) == 1 && !w.sess(1).out(), "premise: session 1 stays, its pieces in memory");
+                 size_t imaged1 = 0;
+                 for (const auto& d : w.sess(1).dl)
+                   for (const size_t o : d) imaged1 += o != Pool::kNone;
+                 NEED(imaged1 < 9, "premise: session 1 gave images up");
+                 NEED(w.core->tier_loss.copies_for_room == 1, "the conversation that gave its SSD images up is counted: " + std::to_string(w.core->tier_loss.copies_for_room));
+                 NEED(w.core->tier_loss.freed_for_room == 0 && w.core->tier_loss.cut_pieces == 0, "no other loss is counted");
+               },
+               300, false});
+  v.push_back({"tier loss: a smaller tier frees the conversations whose pieces lie past its new end, and counts them", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(20, dir);
+                 for (const int h : {1, 2}) {
+                   w.line(0, h, 20000);
+                   w.core->flush(h);
+                   w.core->slot_release(0);
+                   w.core->spill(h);
+                 }
+                 w.inv("both on the disk");
+                 NEED(w.core->tier_loss.freed_for_room == 0, "nothing is freed yet");
+                 NEED(w.core->disk_resize(w.dev.file_size / 2), "the tier is made smaller");
+                 w.inv("shrunk");
+                 NEED(w.core->store_of().sess.count(2) == 0, "premise: the conversation whose images lay past the new end is gone");
+                 NEED(w.core->tier_loss.freed_for_room >= 1, "the conversation freed by the smaller tier is counted: " + std::to_string(w.core->tier_loss.freed_for_room));
+               },
+               300, false});
+  v.push_back({"tier loss: a tier with room cuts nothing, frees nothing and counts nothing", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(400, dir);
+                 for (const int h : {1, 2}) {
+                   w.line(0, h, 20000);
+                   w.core->flush(h);
+                   w.core->slot_release(0);
+                   w.core->spill(h);
+                 }
+                 w.inv("both on the disk");
+                 const StoreCore::TierLoss& t = w.core->tier_loss;
+                 NEED(t.cut_pieces + t.cut_bookmarks + t.freed_for_room + t.copies_for_room + t.freed_no_tier == 0, "a tier with room counts no loss");
+               },
+               300, false});
 }
 
 std::vector<Row> rows() {
@@ -3453,14 +3603,17 @@ std::vector<Row> rows() {
   add_d417_rows(v);
   add_held_rows(v);
   add_park_rows(v);
+  add_tier_loss_rows(v);
   return v;
 }
 
 int run_rows() {
   const std::string dir = tmpdir();
   int n = 0;
+  const char* only = std::getenv("STORE_CORE_ROWS");
   for (const Row& r : rows()) {
     ++n;
+    if (only && std::string(r.name).find(only) == std::string::npos) continue;
     const std::string d1 = dir + "/n" + std::to_string(n), d2 = dir + "/c" + std::to_string(n);
     mkdir(d1.c_str(), 0700), mkdir(d2.c_str(), 0700);
     std::string err = "passed";
@@ -4698,6 +4851,10 @@ int main(int argc, char** argv) {
 
   const int nrows = run_rows();
   std::printf("%d unit rows run\n", nrows);
+  if (std::getenv("STORE_CORE_ROWS")) {
+    std::printf("store_core_test: %s\n", g_fail ? "FAILED" : "the rows asked for passed");
+    return g_fail ? 1 : 0;
+  }
 
   // the replay on traces recorded from the core itself, and on the committed ones
   const std::string dir = tmpdir();

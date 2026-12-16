@@ -905,6 +905,7 @@ pub fn sessions_json(s: &EngineStats, usable_window: u32) -> Value {
            "held": {"running": s.held_running, "idle": s.held_idle, "with_image": s.held_with_image, "without_image": s.held_without_image,
                     "unwritten": s.held_unwritten, "bookmarks": s.held_bookmarks, "image_rows": s.held_image_rows, "shared": s.held_shared},
            "conversations": {"on_lines": s.conv_on_lines, "in_memory": s.conv_in_memory, "on_disk": s.conv_on_disk,
+                             "written": s.conv_written, "partly_written": s.conv_partly_written,
                              "sharing": s.conv_sharing, "split": s.conv_split},
            "split": {"on": s.kv_split != 0, "quarter_slots": s.quarter_slots, "quarter_numbers": s.quarter_numbers,
                      "ghost_numbers": s.ghost_numbers, "pieces_total": s.split_pieces_total, "deferred_total": s.split_deferred_total,
@@ -968,7 +969,9 @@ pub fn tier_json(s: Option<&EngineStats>) -> (Value, Value) {
         "spill": [{"stored_bytes": s.disk_used_bytes, "cap_bytes": s.disk_cap_bytes, "points": s.conv_on_disk,
                    "writes_committed": s.spills_total, "written_bytes": s.spill_bytes_total, "writes_pending": s.spills_pending}],
         "restores_begun": s.restores_total, "disk_hits": s.restores_total, "restored_tokens": s.restored_tokens_total,
-        "restore_waits": s.restores_total, "restore_wait_ns": s.restore_wait_ns_total, "restore_wait_max_ns": s.restore_wait_max_ns});
+        "restore_waits": s.restores_total, "restore_wait_ns": s.restore_wait_ns_total, "restore_wait_max_ns": s.restore_wait_max_ns,
+        "losses": {"cut_pieces": s.tier_cut_pieces_total, "cut_bookmarks": s.tier_cut_bookmarks_total, "freed_for_room": s.tier_freed_total,
+                   "copies_for_room": s.tier_copies_given_total, "freed_no_tier": s.tier_none_freed_total}});
     (json!({"state": state}), cache)
 }
 
@@ -1866,6 +1869,9 @@ mod tests {
         let c = &ss["conversations"];
         assert_eq!((c["on_lines"].as_u64(), c["in_memory"].as_u64(), c["on_disk"].as_u64(), c["sharing"].as_u64()),
                    (Some(3), Some(7), Some(41), Some(2)));
+        let wr = sessions_json(&EngineStats { conv_written: 45, conv_partly_written: 4, ..s }, 1_048_576);
+        assert_eq!((wr["conversations"]["written"].as_u64(), wr["conversations"]["partly_written"].as_u64()), (Some(45), Some(4)),
+                   "the conversations with an SSD copy, whole and in part, in memory or not");
         // the held numbers by kind: eight counts, a zero for an engine that sends none of them
         assert_eq!(ss["held"], json!({"running": 0, "idle": 0, "with_image": 0, "without_image": 0, "unwritten": 0, "bookmarks": 0, "image_rows": 0, "shared": 0}));
         let hk = sessions_json(&EngineStats { held_running: 11, held_idle: 22, held_with_image: 33, held_without_image: 44, held_unwritten: 55,
@@ -1888,6 +1894,11 @@ mod tests {
         assert_eq!((t["writes_committed"].as_u64(), t["written_bytes"].as_u64(), t["writes_pending"].as_u64()), (Some(400), Some(9 << 30), Some(2)));
         assert_eq!((cache["restores_begun"].as_u64(), cache["restored_tokens"].as_u64()), (Some(10), Some(123456)));
         assert_eq!((cache["restore_wait_ns"].as_u64(), cache["restore_wait_max_ns"].as_u64()), (Some(50_000_000), Some(9_000_000)));
+        let (_, none) = tier_json(Some(&s));
+        assert_eq!(none["losses"], json!({"cut_pieces": 0, "cut_bookmarks": 0, "freed_for_room": 0, "copies_for_room": 0, "freed_no_tier": 0}));
+        let (_, lost) = tier_json(Some(&EngineStats { tier_cut_pieces_total: 12, tier_cut_bookmarks_total: 3, tier_freed_total: 5, tier_copies_given_total: 2,
+                                                       tier_none_freed_total: 1, ..s }));
+        assert_eq!(lost["losses"], json!({"cut_pieces": 12, "cut_bookmarks": 3, "freed_for_room": 5, "copies_for_room": 2, "freed_no_tier": 1}));
         // no disk tier, and no STATS yet
         assert_eq!(tier_json(Some(&EngineStats { disk_cap_bytes: 0, ..s })).0["state"], "off");
         assert_eq!(tier_json(None), (json!({"state": "unknown"}), Value::Null));
@@ -1987,7 +1998,7 @@ mod tests {
         assert_eq!(out, r#"["7","1.08 K","1.47 B","-"]"#);
         let page = include_str!("dashboard.html");
         assert!(page.contains("`${countText(e.lookups)} rows total${going}`"), "the Engram rows are a count, not token positions");
-        assert!(page.contains("`${countText(cv.on_disk)} saved to SSD`"));
+        assert!(page.contains("`${countText(cv.written)} saved to SSD`"));
     }
 
     #[test]
@@ -2016,9 +2027,29 @@ mod tests {
         let Some(out) = node(&src) else { eprintln!("no node here: the held kinds' text is checked where node runs"); return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let t = v[0].as_str().unwrap();
-        assert!(t.contains("1,200 on lines of requests in flight, 3 on idle lines, 4 of stored conversations with an image on the SSD and 5 without, 6 mapped ahead and not written yet, 7 in bookmarks, 8 in image rows, 9 shared"), "{t}");
+        assert!(t.contains("1,200 on lines of requests in flight, 3 on idle lines (with or without a copy on the SSD), 4 of stored conversations with a copy on the SSD and 5 without, 6 mapped ahead and not written yet, 7 in bookmarks, 8 in image rows, 9 shared"), "{t}");
         assert_eq!((v[1].as_str(), v[2].as_str()), (Some(""), Some("")), "an engine that sends none: no sentence");
         assert!(include_str!("dashboard.html").contains("${heldKindsText(ss.held)}`);"), "the tile's tip carries it");
+    }
+
+    #[test]
+    fn the_ssd_tile_says_what_the_tiers_lack_cost() {
+        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\nconsole.log(JSON.stringify([tierLossText({{cut_pieces: 12, cut_bookmarks: 1, freed_for_room: 5, copies_for_room: 2, freed_no_tier: 1}}), tierLossText({{cut_pieces: 0, cut_bookmarks: 0, freed_for_room: 0, copies_for_room: 3, freed_no_tier: 0}}), tierLossText({{cut_pieces: 0, cut_bookmarks: 0, freed_for_room: 0, copies_for_room: 0, freed_no_tier: 0}}), tierLossText(undefined), tierLossCount({{cut_pieces: 12, cut_bookmarks: 1, freed_for_room: 5, copies_for_room: 2, freed_no_tier: 1}}), tierLossCount({{copies_for_room: 3}}), tierLossCount(undefined)]));",
+            page_line("const pl ="), page_function("tierLossText"), page_function("tierLossCount"));
+        let Some(out) = node(&src) else { eprintln!("no node here: the tier's loss text is checked where node runs"); return };
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let t = v[0].as_str().unwrap();
+        for part in ["12 cache pieces and 1 bookmark cut for want of file space (each conversation keeps what lies below the cut)",
+                     "5 conversations freed whole to make room (the oldest first)", "2 conversations gave SSD copies up for room and stayed in memory",
+                     "1 conversation freed with no SSD tier to go to"] {
+            assert!(t.contains(part), "the tip lost: {part}: {t}");
+        }
+        assert!(v[1].as_str().unwrap().contains("3 conversations gave SSD copies up") && !v[1].as_str().unwrap().contains("cut for want"), "{}", v[1]);
+        assert_eq!((v[2].as_str(), v[3].as_str()), (Some(""), Some("")), "nothing lost, or no figures: no sentence");
+        assert_eq!((v[4].as_u64(), v[5].as_u64(), v[6].as_u64()), (Some(19), Some(0), Some(0)), "cut and freed are counted; copies given up stay in memory and are not");
+        let page = include_str!("dashboard.html");
+        assert!(page.contains("${tierLossText(pc.losses)}"), "the tile's tip carries it");
+        assert!(page.contains("tierLossCount(pc.losses)"), "the tile's qualifier counts it");
     }
 
     #[test]
@@ -2091,7 +2122,7 @@ mod tests {
         let page = include_str!("dashboard.html");
         assert!(!page.contains("store-ssd") && !page.contains("SSD CACHE HELD"));
         assert_eq!(page.matches("etile('ssd', 'SSD CACHE', ").count(), 1);
-        assert!(page.contains("ssd.set(gib(Number(t.stored_bytes)), `of ${whole.format(capGib)} GiB/Spark`, ssdQual(SPARKS, Number(t.stored_bytes)),"));
+        assert!(page.contains("ssd.set(gib(Number(t.stored_bytes)), `of ${whole.format(capGib)} GiB/Spark`, ssdQual(SPARKS, Number(t.stored_bytes)) + (lost > 0 ? ` · ${whole.format(lost)} lost` : ''),"));
         assert!(page.contains("const state = sp.state === 'on' ? 'on' : sp.state === 'off' ? 'off' : String(sp.state);"), "one wording for the state");
         assert!(!page.contains("'Enabled'") && !page.contains("'Disabled'"));
         assert!(page.contains("ssd_gib: (v) => v + ' GiB a Spark'"), "the size setting says a Spark too");
@@ -2863,10 +2894,12 @@ mod tests {
     #[test]
     fn the_conversations_tile_says_saved_and_the_tokens_lists_are_in_its_hover() {
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${countText(cv.on_disk)} saved to SSD`"));
+        assert!(page.contains("`${countText(cv.written)} saved to SSD`"));
         assert!(page.contains("each Spark keeps its quarter"));
         assert!(page.contains("a returning conversation takes it back at once, with no read"));
-        assert!(page.contains("A conversation counts as saved from its first saved piece."));
+        assert!(page.contains("has a copy there, whether it is still in memory or not"), "the count is of copies, not of memory given up");
+        assert!(page.contains("partly saved"));
+        assert!(!page.contains("from its first saved piece"));
         assert!(page.contains("Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1"));
         assert!(page.contains("conversations' token lists are in files"), "the files are named only when there are some");
     }

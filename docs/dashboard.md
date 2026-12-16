@@ -61,8 +61,9 @@ and polls no sampler.
   conversations. `lines` = `lines`, `usable_window` = `STATS` `ctx_limit` (the longest context a request may use at that
   moment: it follows `extend`; HELLO `max_context` from an engine that does not send it), `ranks` = `STATS` `ranks`;
   `pool: {numbers, free, held, shared, reserved, number_bytes, positions}` = `STATS`' `pool_*` and `number_bytes`;
-  `conversations: {on_lines, in_memory, on_disk, sharing}` = `STATS`' `conv_*` (a stored conversation with some pieces on the SSD and
-  some chunks held counts in neither `in_memory` nor `on_disk`); `held: {running, idle, with_image, without_image, unwritten, bookmarks,
+  `conversations: {on_lines, in_memory, on_disk, written, partly_written, sharing}` = `STATS`' `conv_*` (a stored conversation with some
+  pieces only on the SSD and some chunks held counts in neither `in_memory` nor `on_disk`; `written` and `partly_written` count SSD copies,
+  wherever the conversation is, so `written` includes every `on_disk` one); `held: {running, idle, with_image, without_image, unwritten, bookmarks,
   image_rows, shared}` = `STATS`' `held_*` (the CONTEXT CACHE tile's tip names them while any is above 0). The ENGINE strip's tiles are described [below](#the-tiles-and-the-cache-chart). The header shows `live`'s decode
   and prefill rates; the charts draw their history. NODE HEALTH's memory split counts the whole pool as its KV part (the
   ledger's `store` is only the store's share of it).
@@ -70,7 +71,11 @@ and polls no sampler.
   `conv_on_disk`, `writes_committed` = `spills_total`, `written_bytes` = `spill_bytes_total`,
   `writes_pending` = `spills_pending`, `restores_begun` = `disk_hits` = `restore_waits` = `restores_total`,
   `restored_tokens` = `restored_tokens_total`, `restore_wait_ns` = `restore_wait_ns_total`,
-  `restore_wait_max_ns` as sent. `spill.state` is `on` when `disk_cap_bytes > 0`.
+  `restore_wait_max_ns` as sent. `losses: {cut_pieces, cut_bookmarks, freed_for_room, copies_for_room, freed_no_tier}` =
+  `STATS`' `tier_cut_pieces_total`, `tier_cut_bookmarks_total`, `tier_freed_total`, `tier_copies_given_total`, `tier_none_freed_total`: what a
+  full or missing tier cost since the engine started (zeros when nothing). The SSD CACHE tile's tip names each kind that happened and its
+  qualifier adds "· N lost", the pieces cut and the conversations freed (copies given up are in the tip only: the conversation stayed in
+  memory); with any, the qualifier is in the warning colour. `spill.state` is `on` when `disk_cap_bytes > 0`.
 - A request's `state` is `queued` until the first `PROGRESS`, `prefill` until the first token, then
   `decode`; it is `waiting` while the engine says it waits for memory (`WAIT`), and then `wait` is `{kind, reason, seconds}` (else null;
   `kind` is `window`, `pool`, `slot` or `parked`, `seconds` whole seconds): LINES shows WAITING with the seconds, and the reason in the
@@ -102,7 +107,7 @@ engine's Sparks together (`ranks`):
 | GENERATED | every token generated since the front-end started, thinking included, a running request's counted as they arrive; shown with K, M, B and T (`status.health.live.generated_tokens`) |
 | CONTEXT CACHE | the chunks taken of the whole store (held by anything: conversations and their bookmarks, the images of running requests, the lines' own chunks, the split cache's pieces), and the tokens they hold of the tokens the pool holds |
 | MAX CONTEXT | the longest context one request may use now; it follows the header's ALLOW 4M CONTEXT switch |
-| CONVERSATIONS | conversations whose cache is in the pool (running, or waiting for their next turn), and those with a piece only on the SSD cache |
+| CONVERSATIONS | conversations whose cache is in the pool (running, or waiting for their next turn), and those whose whole cache has a copy on the SSDs, in memory or not; the tip adds how many are on the SSDs only and how many are partly saved |
 | SHARED PREFIXES | the memory kept once for the beginnings conversations share, and how many share one |
 | ENGRAM CACHE | the Engram row cache's size on each Spark, the groups it borrows from the store, and its hit rate over the last minute (`status.engram`) |
 | LENT OUT | what the store lent to each borrower, on all the Sparks: the Engram cache, the images, the windows past 1M (`status.memory`, the engine's tenant table) |
