@@ -24,6 +24,8 @@ struct Read {
   bool ok = false;
   std::string worker_id;
   uint64_t worker_limit = 0, worker_anon_shmem = 0, front_high = 0;
+  uint64_t front_anon_shmem = 0;
+  uint64_t front_current = 0;
 };
 inline bool answer_ok(const std::string& line) { return line.rfind("ok", 0) == 0 && (line.size() == 2 || line[2] == ' ' || line[2] == '\n'); }
 inline Read parse_read(const std::string& line) {
@@ -42,6 +44,8 @@ inline Read parse_read(const std::string& line) {
       else if (k == "worker_limit") r.worker_limit = n;
       else if (k == "worker_anon_shmem") r.worker_anon_shmem = n;
       else if (k == "front_high") r.front_high = n;
+      else if (k == "front_anon_shmem") r.front_anon_shmem = n;
+      else if (k == "front_current") r.front_current = n;
     }
     i = end;
   }
@@ -57,6 +61,18 @@ inline uint64_t worker_limit(uint64_t idle, uint64_t tenant_bytes, uint64_t s_sl
 }
 // A lower goes to the target or to what the cgroup holds, whichever is larger (rounded up to the page): never under its anon + shmem
 inline uint64_t lower_to(uint64_t target, uint64_t anon_shmem) { return page_up(target > anon_shmem ? target : anon_shmem); }
+// The line dsfront's MemoryHigh goes to when the engine stops: --front-mib, never under what dsfront holds,
+// taken from memory.current (front_current); an older helper gives anon + shmem.
+inline uint64_t front_floor(uint64_t front_base, const Read& r) {
+  if (!r.ok) return page_up(front_base);
+  return lower_to(front_base, r.front_current ? r.front_current : r.front_anon_shmem);
+}
+// The top of the helper's range, from its refusal of a line past it; 0 for any other answer
+inline uint64_t range_max(const std::string& answer) {
+  const size_t a = answer.find("out of range ["), c = answer.find(',', a), e = answer.find(']', c);
+  if (a == std::string::npos || c == std::string::npos || e == std::string::npos) return 0;
+  return std::strtoull(answer.c_str() + c + 1, nullptr, 10);
+}
 
 // Rank 0's tenant-2 bytes T split between its front-and-engine slice S (the leases' F + E, dsfront and rank 0) and its worker (W), and
 // what of T a grant may count on there (cover). fe_want: the open and waiting leases' F + E; fe_held: the granted ones'; held_all: every
@@ -108,6 +124,16 @@ constexpr double kDownS = 5.0;
 // While a helper is reported down and asks wait, the limits are gathered again (kCmdLimits) at most this often, not on every pass
 constexpr double kDownRereadS = 0.2;
 inline bool down_reread_due(bool down, bool asks_wait, double now, double last) { return down && asks_wait && now - last >= kDownRereadS; }
+// The next gather of the limits (kCmdLimits): an ask that waits only for the
+// read-back of a raise is read again kCoverRereadS on, else once a second;
+// each gather in a row that still lags doubles the wait, up to the second.
+constexpr double kCoverRereadS = 0.05;
+inline double limits_next_at(double now, bool cover_waits, int reads) {
+  if (!cover_waits) return now + 1.0;
+  double d = kCoverRereadS;
+  for (int i = 0; i < reads && d < 1.0; ++i) d *= 2.0;
+  return now + (d < 1.0 ? d : 1.0);
+}
 inline bool down(double since_read_s, double since_raise_refused_s, bool raise_refused) {
   (void)since_raise_refused_s;
   return since_read_s >= kDownS || raise_refused;

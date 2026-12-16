@@ -189,7 +189,9 @@ where
             }
         }
     }
-    serve::<T>(app, headers, body, api, lease).await
+    let leased = lease.is_some();
+    let reply = serve::<T>(app, headers, body, api, lease).await;
+    if leased { crate::memory::trim_after_reply(reply) } else { reply }
 }
 
 /// Anthropic's token count: the prompt the request would render, tokenised (an image counts as its one placeholder: its

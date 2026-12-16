@@ -85,6 +85,8 @@ class HelperTests(unittest.TestCase):
             os.makedirs(root + "/user.slice/pico-front.service")
             high = root + "/user.slice/pico-front.service/memory.high"
             open(high, "w").write("max")
+            open(root + "/user.slice/pico-front.service/memory.current", "w").write("%d\n" % (913 * MiB))
+            open(root + "/user.slice/pico-front.service/memory.stat", "w").write("anon %d\nfile 999999999\nshmem %d\n" % (700 * MiB, 12 * MiB))
             script = os.path.join(tempfile.mkdtemp(), "systemctl")
             open(script, "w").write("#!/bin/sh\n"
                                     "if [ \"$2\" = set-property ]; then echo \"${5#MemoryHigh=}\" > %s; exit 0; fi\n"
@@ -168,6 +170,25 @@ class HelperTests(unittest.TestCase):
         b = 1024 * MiB
         self.assertEqual(h.handle("set front %d" % b), "ok front %d" % b)
         self.assertTrue(h.handle("set front %d" % (100 * MiB)).startswith("err out of range"))
+
+    def test_the_read_says_the_fronts_current_usage(self):
+        h = self.helper(fake_cgroup(0, 0, 128 * MiB), "/nonexistent", front=True)
+        h.worker = None
+        r = h.handle("read")
+        self.assertTrue(r.startswith("ok "), r)
+        self.assertIn("front_current=%d" % (913 * MiB), r.split(), r)
+        self.assertIn("front_anon_shmem=%d" % (712 * MiB), r.split(), r)
+
+    def test_the_fronts_usage_fields_are_absent_when_its_cgroup_cannot_be_read(self):
+        h = self.helper(fake_cgroup(0, 0, 128 * MiB), "/nonexistent", front=True)
+        h.worker = None
+        cg = h.cgroup_root + "/user.slice/pico-front.service"
+        for f in ("memory.current", "memory.stat"):
+            os.remove(os.path.join(cg, f))
+        r = h.handle("read")
+        self.assertTrue(r.startswith("ok "), r)
+        self.assertFalse(any(t.startswith(("front_current=", "front_anon_shmem=")) for t in r.split()), r)
+        self.assertIn("front_high=max", r.split(), r)
 
     def test_the_socket_answers_one_line(self):
         cg = fake_cgroup(0, 0, 128 * MiB)

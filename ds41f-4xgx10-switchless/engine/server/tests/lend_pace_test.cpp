@@ -180,6 +180,26 @@ int main() {
     std::printf("     the next request's first failure counts as %d\n", f);
     check(f == 1 && !lendpace::image_fails_over(f), "red: the next request is not refused at its first failure: 1 [3, refused]");
   }
+  {
+    double t = 0;
+    lendpace::IdleDue d;
+    d.asks = true, d.again = true;  // the change just ended
+    t += 1e-3 * lendpace::idle_ms(d, t, 250);
+    d.again = false, d.limits_at = t + 0.05;  // this pass sent the raise
+    t += 1e-3 * lendpace::idle_ms(d, t, 250);
+    std::printf("     the grow's end to the read-back: %.0f ms\n", 1e3 * t);
+    check(t < 0.052, "red: a solo image request: the raise is read back 50 ms after the grow ended [500]");
+    lendpace::IdleDue c;
+    c.changing = true, c.poll_at = 10.05;
+    check(lendpace::idle_ms(c, 10, 250) <= 51, "red: a change in flight is polled at its time: 50 ms [250]");
+    lendpace::IdleDue far;
+    far.asks = true, far.limits_at = 1e18, far.media_at = 70, far.work_at = 0;
+    check(lendpace::idle_ms(far, 10, 250) == 250 && lendpace::idle_ms({}, 10, 250) == 250 && lendpace::idle_ms({}, 10, 50) == 50, "nothing due sooner: the full sleep");
+    far.media_at = 10, far.work_at = 9;
+    check(lendpace::idle_ms(far, 10, 250) == 250, "an ask whose time has passed waits for room, not for the clock: the loop does not turn without a pause");
+    far.limits_at = 9.9;
+    check(lendpace::idle_ms(far, 10, 250) == 1, "red: a gather overdue goes at the next pass: 1 ms [250]");
+  }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;
 }

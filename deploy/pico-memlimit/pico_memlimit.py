@@ -8,7 +8,9 @@ exactly these lines and nothing else:
 
     set worker <bytes>     the worker container's Memory and MemorySwap, both <bytes>
     set front <bytes>      MemoryHigh of the front-end's unit (only where the config names a front unit)
-    read                   the read-back values, one line
+    read                   the read-back values, one line: ok worker_id=.. worker_limit=.. worker_max=..
+                           worker_anon_shmem=.. [front_high=.. front_cg_high=.. [front_current=..]]
+                           [front_anon_shmem=<its memory.stat anon + shmem>]]
 
 and answers one line: "ok ..." or "err <reason>". The container's and the unit's names, the allowed ranges, the docker socket
 and the timeout come from its config file at start, never from a request. Each request is bounded by the timeout (2 s by
@@ -170,14 +172,28 @@ class Helper:
         unit = self.front["unit"]
         high = self.systemctl(["show", "-p", "MemoryHigh", "--value", unit], deadline)
         cg = self.systemctl(["show", "-p", "ControlGroup", "--value", unit], deadline)
-        cg_high = ""
+        cg_high, current, anon_shmem = "", None, None
         if cg:
             try:
                 with open(self.cgroup_root + cg + "/memory.high") as f:
                     cg_high = f.read().strip()
             except OSError:
                 cg_high = "unreadable"
-        return {"high": high, "cg_high": cg_high}
+            try:
+                with open(self.cgroup_root + cg + "/memory.current") as f:
+                    current = int(f.read().strip())
+            except (OSError, ValueError):
+                current = None
+            try:
+                stat = {}
+                with open(self.cgroup_root + cg + "/memory.stat") as f:
+                    for line in f:
+                        k, _, v = line.partition(" ")
+                        stat[k] = int(v)
+                anon_shmem = stat.get("anon", 0) + stat.get("shmem", 0)
+            except (OSError, ValueError):
+                anon_shmem = None
+        return {"high": high, "cg_high": cg_high, "current": current, "anon_shmem": anon_shmem}
 
     def set_front(self, b, deadline):
         f = self.front
@@ -202,6 +218,10 @@ class Helper:
         if self.front is not None:
             i = self.front_info(deadline)
             parts += ["front_high=%s" % i["high"], "front_cg_high=%s" % i["cg_high"]]
+            if i["current"] is not None:
+                parts.append("front_current=%d" % i["current"])
+            if i["anon_shmem"] is not None:
+                parts.append("front_anon_shmem=%d" % i["anon_shmem"])
         return " ".join(parts)
 
     def handle(self, line):

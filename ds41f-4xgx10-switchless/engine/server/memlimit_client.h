@@ -61,8 +61,9 @@ class Limiter {
   Limiter(std::string socket, uint64_t idle, bool node1, uint64_t front_base) : sock_(std::move(socket)), idle_(idle), node1_(node1), front_base_(front_base) {
     if (!sock_.empty()) th_ = std::thread([this] { loop(); });
   }
-  // The engine stops: the side thread ends, then the worker's limit goes back to its idle line (never under what its cgroup holds) and, on
-  // rank 0's Spark, dsfront's MemoryHigh to --front-mib: a stopped engine leaves no limit raised for memory it no longer lends
+  // The engine stops: the worker's limit goes back to its idle line and, on rank
+  // 0, dsfront's MemoryHigh to --front-mib, each never under what its cgroup
+  // holds, so no limit stays raised for memory the engine no longer lends.
   ~Limiter() {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -73,7 +74,12 @@ class Limiter {
     if (sock_.empty()) return;
     const Read r = parse_read(call(read_line()));
     (void)call(set_line("worker", lower_to(idle_, r.ok ? r.worker_anon_shmem : 0)));
-    if (node1_ && front_base_ && !front_unmanaged_) (void)call(set_line("front", page_up(front_base_)));
+    if (node1_ && front_base_ && !front_unmanaged_) {
+      const uint64_t to = front_floor(front_base_, r);
+      // a floor past the helper's range: the top, never the lent line left in place
+      if (const std::string a = call(set_line("front", to)); !answer_ok(a))
+        if (const uint64_t top = range_max(a) / kPage * kPage; top > 0 && top < to) (void)call(set_line("front", top));
+    }
   }
   bool on() const { return !sock_.empty(); }
   // the target: tenant 2's bytes on this rank (T) and, rank 0 only, the leases' F + E (rank 0's slice S: node1_split)

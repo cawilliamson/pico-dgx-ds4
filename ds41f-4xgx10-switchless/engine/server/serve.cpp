@@ -1089,7 +1089,7 @@ class Server {
         run();
         burst_.step_ran();  // the arrival's one step: it is taken next (turns::BurstStep), whatever the estimate says
         if (dec_end_ == d0) burst_blocked_ = now_s() + 0.05;  // it decoded nothing (the pool): the prompt goes on
-      } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
+      } else if (io_.pop(e, rot_.empty() ? idle_ms(250) : 0)) {
         const double t_p = now_s();
         if (!e.release) burst_.arrival_taken();  // the next arrival gets its own step
         if (e.release) {
@@ -2893,10 +2893,22 @@ class Server {
     }
   }
 
+  // The loop's sleep on the io queue, at most `most` ms, until the nearest step the store has due.
+  int idle_ms(int most) {
+    lendpace::IdleDue d;
+    d.again = std::exchange(lend_again_, false);
+    d.changing = m_.tenant_active(), d.poll_at = engram_poll_at_;
+    d.asks = o_.leases && (table_.book().waiting() > 0 || !lease_wait_.empty());
+    d.limits_at = g_limiter ? limits_at_ : 1e18;
+    d.media_at = std::max(media_next_, media_fence_), d.work_at = std::max(work_next_, work_fence_);
+    return lendpace::idle_ms(d, now_s(), most);
+  }
+  bool lend_again_ = false;
+
   void idle_wait() {
     publish();  // a long prompt waits for a line: the loop's own publish is off while prompts are queued
     Event e;
-    if (io_.pop(e, 50)) {
+    if (io_.pop(e, idle_ms(50))) {
       if (!e.release) burst_.arrival_taken();
       if (e.release) {
         if (flying_.count(e.session)) later_.insert(e.session);
@@ -6625,6 +6637,8 @@ class Server {
         room_at_[id & 15] = t + 1.0, room_ok_[id & 15] = false, room_nums_[id & 15] = false;
         return;
       }
+      if (g_log_detail)
+        std::printf("serve: lend: %s's change to %d MiB asked (it holds %lld MiB)\n", model::lend::tenant_name(id), (int)c.pos0, (long long)tenant_size_mib(id));
     }
     c.tenant = id;
     const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill, media = id == model::lend::kTenantMedia;
@@ -6659,7 +6673,9 @@ class Server {
       engram_poll_at_ = now_s() + 0.05;
     } else if (st == M::kLendDone) {
       win_retry_at_ = 0;  // groups came back to the pool: a consumer that waited for them asks again at once
+      lend_again_ = true;
       if (media) media_fails_ = 0, media_fence_ = 0;
+      if (media && image_grow) limits_at_ = 0;
       if (areas) work_fails_ = 0, work_fence_ = 0;
     } else if (st == M::kLendBusy) {
       ++lend_busy_total_;  // STATS: a tenant change answered busy
@@ -7223,6 +7239,7 @@ class Server {
       limits_at_ = t, down_reread_at_ = t;
     if (g_limiter && (table_.open() > 0 || have > 0) && t >= limits_at_) {
       limits_at_ = t + 1.0;
+      lease_goals(t);  // the target counts the groups tenant 2 holds now: one sent from before its grow would raise nothing
       Cmd c{};
       c.op = kCmdLimits;
       c.pos0 = (int32_t)media_limit_mib_;
@@ -7253,6 +7270,12 @@ class Server {
           else
             std::printf("serve: the media workers' memory limits can be set again on every rank\n");
         }
+        const bool lags = !limiter_down_ && bk.grantable(have) && !bk.grantable(std::min(have, limit_cover_));
+        const std::pair<int64_t, uint64_t> target{media_limit_mib_, bk.fe_want()};
+        if (!lags || target != cover_target_) cover_reads_ = 0;
+        cover_target_ = target;
+        limits_at_ = memlimit::limits_next_at(t, lags, cover_reads_);
+        if (lags) ++cover_reads_;
       }
     }
     if (limiter_down_) table_.unavailable(t, down_since_);  // a down helper refuses what waits on it (503); no group is lent for it
@@ -7274,7 +7297,9 @@ class Server {
     }
     m_.tenant_mark_idle(model::lend::kTenantMedia, table_.open() == 0);
   }
-  double limits_at_ = 0;                          // the next kCmdLimits (at most one a second)
+  double limits_at_ = 0;                          // the next kCmdLimits
+  int cover_reads_ = 0;
+  std::pair<int64_t, uint64_t> cover_target_{-1, 0};
   uint64_t limit_cover_ = ~0ull, limit_hold_ = 0;  // the tenant-2 bytes every rank's limit covers / the most any still holds
   lease::Table table_{o_.lease_max_bytes};    // every lease, one state machine (lease_table.h)
   std::map<uint64_t, ConnP> lease_conns_;      // the connections that staged: a key's ConnP for the table's effects; gone when dead

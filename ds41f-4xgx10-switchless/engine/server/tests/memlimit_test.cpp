@@ -20,6 +20,24 @@ int main() {
   const memlimit::Read r = memlimit::parse_read("ok worker_id=abc123def456 worker_limit=536870912 worker_max=536870912 worker_anon_shmem=104857600 front_high=880803840 front_cg_high=880803840");
   check(r.ok && r.worker_id == "abc123def456" && r.worker_limit == 512 * MiB && r.worker_anon_shmem == 100 * MiB && r.front_high == 840 * MiB,
         "the read answer's fields");
+  check(r.front_anon_shmem == 0, "an answer with no front_anon_shmem (an older helper): 0, the stop sets --front-mib as before");
+  check(memlimit::parse_read("ok front_high=880803840 front_cg_high=880803840 front_anon_shmem=1258291200").front_anon_shmem == 1200 * MiB,
+        "the front's anon + shmem from the read answer (front_anon_shmem)");
+  {
+    const uint64_t base = 840 * MiB;
+    const memlimit::Read all = memlimit::parse_read("ok front_high=1 front_current=1300000000 front_anon_shmem=1200000000");
+    check(all.front_current == 1300000000ull, "the front's memory.current from the read answer (front_current)");
+    check(memlimit::front_floor(base, all) == memlimit::page_up(1300000000ull), "red: the floor is memory.current (1,300,000,000), not anon + shmem");
+    check(memlimit::front_floor(base, memlimit::parse_read("ok front_high=1 front_anon_shmem=1200000000")) == memlimit::page_up(1200000000ull),
+          "an answer without front_current: anon + shmem");
+    check(memlimit::front_floor(base, memlimit::parse_read("ok front_high=1")) == memlimit::page_up(base) &&
+              memlimit::front_floor(base, memlimit::parse_read("err timeout")) == memlimit::page_up(base),
+          "neither field, or no answer: --front-mib, as before");
+    check(memlimit::front_floor(base, memlimit::parse_read("ok front_current=300000000")) == memlimit::page_up(base), "under --front-mib: --front-mib");
+    check(memlimit::range_max("err out of range [134217728, 4294967296]") == 4294967296ull && memlimit::range_max("err timeout") == 0 &&
+              memlimit::range_max("ok front 1") == 0,
+          "red: a refusal for a line past the helper's range names its top (the stop sets that)");
+  }
   check(!memlimit::parse_read("err timeout").ok && !memlimit::answer_ok("err below usage: anon+shmem 1") && memlimit::answer_ok("ok worker 536870912"),
         "an err answer is not ok");
   check(memlimit::worker_limit(32 * MiB, 1024 * MiB, 0, false) == 1056 * MiB, "ranks 1-3: the worker's limit is idle + T");
@@ -109,6 +127,26 @@ int main() {
     f.reading(false, false, 17.0);
     f.reading(false, false, 18.0);
     check(f.since == 0, "two up readings in a row: up again");
+  }
+  {
+    char m[160];
+    std::snprintf(m, sizeof m, "an ask waiting only for the limits' read-back is read again 50 ms on: %.2f", memlimit::limits_next_at(10, true, 0));
+    check(memlimit::limits_next_at(10, true, 0) == 10.05, m);
+    check(memlimit::limits_next_at(10, false, 0) == 11 && memlimit::limits_next_at(10, false, 9) == 11, "no ask waits on the read-back: once a second, 11");
+    const auto seen = [](double lat, int* gathers) {
+      double t = 0;
+      for (*gathers = 1; t < lat || *gathers == 1; ++*gathers) t = memlimit::limits_next_at(t, true, *gathers - 1);
+      return t;
+    };
+    int n = 0;
+    seen(60.0, &n);
+    std::snprintf(m, sizeof m, "red: a read-back that lags for a minute (a tight store): at most 66 gathers, each a pause of the decoders: %d [1202]", n);
+    check(n <= 66, m);
+    for (const double lat : {0.02, 0.1, 0.3, 0.7, 1.2}) {
+      const double at = seen(lat, &n);
+      std::snprintf(m, sizeof m, "a raise that takes %.0f ms is seen %.0f ms after it was sent, %d gathers: within twice its time and 50 ms", 1e3 * lat, 1e3 * at, n);
+      check(at <= 2 * lat + 0.0501 && at - lat <= 1.0001, m);
+    }
   }
   std::printf("memlimit_test: %s\n", fails ? "FAIL" : "PASS");
   return fails ? 1 : 0;

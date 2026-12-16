@@ -28,6 +28,8 @@ const TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const TRIM_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
 static TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A reply ended while a trim was due: it may run before the reply's last frees, so one more follows.
+static TRIM_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -58,5 +60,65 @@ pub fn trim_soon() {
             LAST_TRIM_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         })
         .await;
+        if TRIM_AGAIN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            trim_soon();
+        }
     });
+}
+
+/// The reply to an image request, its body ending with a trim of its own: the lease
+/// ends before the client has the reply, and the trim asked there can run before
+/// the request's last frees. At most one more trim a request, under TRIM_EVERY.
+pub fn trim_after_reply(r: axum::response::Response) -> axum::response::Response {
+    r.map(|body| axum::body::Body::new(ReplyBody { body, _end: ReplyEnd }))
+}
+
+struct ReplyEnd;
+
+impl Drop for ReplyEnd {
+    fn drop(&mut self) {
+        if TRIM_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+            TRIM_AGAIN.store(true, std::sync::atomic::Ordering::Release);
+        }
+        trim_soon();
+    }
+}
+
+/// A body that says when it was let go: its last bytes sent, or its client gone
+struct ReplyBody {
+    body: axum::body::Body,
+    _end: ReplyEnd,
+}
+
+impl axum::body::HttpBody for ReplyBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::HttpBody;
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn the_reply_keeps_its_length_and_its_bytes() {
+        let r = super::trim_after_reply("hello".into_response());
+        assert_eq!(r.body().size_hint().exact(), Some(5), "a reply with a known length is not sent in chunks");
+        assert_eq!(&axum::body::to_bytes(r.into_body(), 64).await.unwrap()[..], b"hello");
+    }
 }

@@ -14,6 +14,8 @@
 // PICO_OLD_RULES builds the run that pauses for the watch as well (and publishes only at the loop's top).
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace lendpace {
@@ -164,6 +166,29 @@ inline int64_t ssd_pending_after(int64_t asked, uint64_t cap_bytes, int64_t pend
 #else
   return 0;
 #endif
+}
+
+// How long the loop may sleep on the io queue, at most `most` ms: to the nearest due step of the store;
+// `again`: the next step is due at once.
+struct IdleDue {
+  bool again = false;
+  bool changing = false;  // a tenant's change is in flight
+  double poll_at = 0;
+  bool asks = false;
+  double limits_at = 0;   // the limits' next gather
+  double media_at = 0, work_at = 0;
+};
+inline int idle_ms(const IdleDue& d, double now, int most) {
+  if (d.again) return 0;
+  double at = now + most / 1e3;
+  if (d.changing) at = std::min(at, d.poll_at);
+  if (d.asks) {
+    at = std::min(at, d.limits_at);
+    if (d.media_at > now) at = std::min(at, d.media_at);
+    if (d.work_at > now) at = std::min(at, d.work_at);
+  }
+  const int ms = (int)std::ceil(1e3 * (at - now) - 1e-3);
+  return ms < 1 ? 1 : ms > most ? most : ms;
 }
 
 }  // namespace lendpace

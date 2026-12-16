@@ -527,7 +527,7 @@ pub struct EngineStats {
     pub lease_asks_waiting: u64,
     /// tenant 2's groups
     pub lease_groups: u64,
-    /// the SSD copies made at requests' ends and arrivals: the pauses that wrote something, their units, the microseconds they added, the longest
+    /// the SSD copies made in pauses: how many, their units, the microseconds they added, the longest
     pub rest_copies_total: u64,
     pub rest_copy_units_total: u64,
     pub rest_copy_us_total: u64,
