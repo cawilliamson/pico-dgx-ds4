@@ -754,6 +754,36 @@ impl StreamDecoder {
     }
 }
 
+/// The file `DSFRONT_TOKENIZER` names: the checkpoint's tokenizer.json, for the tests that need its own
+/// ids. Unset, the test fails; `DSFRONT_SKIP_TOKENIZER_TESTS=1` skips it on purpose. `var` and `skip` are
+/// the two variables' values.
+#[cfg(test)]
+pub(crate) fn checkpoint_tokenizer_path(var: Option<&str>, skip: Option<&str>) -> Result<Option<String>, String> {
+    match var.filter(|v| !v.is_empty()) {
+        Some(path) => Ok(Some(path.to_string())),
+        None if skip == Some("1") => Ok(None),
+        None => Err("DSFRONT_TOKENIZER is not set: this test reads the checkpoint's tokenizer.json (DeepSeek-V4.1-Flash-1214's, which is the \
+            1017 file byte for byte). Set DSFRONT_TOKENIZER to its path to run it, or set DSFRONT_SKIP_TOKENIZER_TESTS=1 to skip the tests \
+            that need it on purpose"
+            .to_string()),
+    }
+}
+
+/// `checkpoint_tokenizer_path` on the environment: the path, or None when skipped on purpose; panics when
+/// the variable is unset and not skipped.
+#[cfg(test)]
+pub(crate) fn checkpoint_tokenizer(test: &str) -> Option<String> {
+    let (var, skip) = (std::env::var("DSFRONT_TOKENIZER").ok(), std::env::var("DSFRONT_SKIP_TOKENIZER_TESTS").ok());
+    match checkpoint_tokenizer_path(var.as_deref(), skip.as_deref()) {
+        Ok(Some(path)) => Some(path),
+        Ok(None) => {
+            eprintln!("{test}: DSFRONT_SKIP_TOKENIZER_TESTS=1 and DSFRONT_TOKENIZER is not set: 0 cases checked");
+            None
+        }
+        Err(e) => panic!("{test}: {e}"),
+    }
+}
+
 /// A byte-level tokenizer with no merges and the chat encoding's added tokens, for tests and for the mock
 /// engine's smoke runs where the checkpoint's tokenizer.json is not at hand (tools/make_test_tokenizer.py
 /// writes the same file). Ids 0 and 1 are BOS and EOS as in the checkpoint; the byte tokens follow `ADDED`;
@@ -870,7 +900,19 @@ pub mod synthetic {
 
 #[cfg(test)]
 mod tests {
-    use super::{synthetic, Rendered, Tokenizer};
+    use super::{checkpoint_tokenizer_path, synthetic, Rendered, Tokenizer};
+
+    #[test]
+    fn the_checkpoint_tokenizer_is_required_unless_skipped_on_purpose() {
+        assert_eq!(checkpoint_tokenizer_path(Some("/x/tokenizer.json"), None), Ok(Some("/x/tokenizer.json".to_string())));
+        assert_eq!(checkpoint_tokenizer_path(Some("/x/tokenizer.json"), Some("1")), Ok(Some("/x/tokenizer.json".to_string())), "a set path is used even when skipping");
+        for (var, skip) in [(None, None), (Some(""), None), (None, Some("0")), (None, Some("")), (None, Some("yes")), (Some(""), Some("true"))] {
+            let e = checkpoint_tokenizer_path(var, skip).expect_err(&format!("{var:?} {skip:?}: unset and not skipped on purpose"));
+            assert!(e.contains("DSFRONT_TOKENIZER") && e.contains("DSFRONT_SKIP_TOKENIZER_TESTS=1"), "the error names both variables: {e}");
+        }
+        assert_eq!(checkpoint_tokenizer_path(None, Some("1")), Ok(None));
+        assert_eq!(checkpoint_tokenizer_path(Some(""), Some("1")), Ok(None));
+    }
 
     /// A prompt of 400 KiB that quotes the test tokenizer's spellings in plain text and holds them as ranges, with newlines, words that
     /// merge and spellings on both sides of every place a cut can fall.

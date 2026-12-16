@@ -9,6 +9,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import re
 import sys
 from types import SimpleNamespace
 
@@ -50,7 +51,8 @@ PREVIOUS = enc.encode_messages([{"role": "user", "content": "hello"}], thinking_
 CASES = []
 
 
-def case(name, messages, thinking=False, tools=None, tool_choice=None):
+def case(name, messages, thinking=False, tools=None, tool_choice=None, reference_tools=None):
+    """The tools as the reference reads them (a number kept as the client wrote it, see `RAW`)."""
     req = {"model": "m", "messages": messages}
     if thinking:
         req["thinking"] = {"type": "enabled"}
@@ -58,7 +60,11 @@ def case(name, messages, thinking=False, tools=None, tool_choice=None):
         req["tools"] = tools
     if tool_choice:
         req["tool_choice"] = tool_choice
-    CASES.append({"name": name, "request": req, "thinking_mode": "thinking" if thinking else "chat"})
+    CASES.append({"name": name, "request": req, "thinking_mode": "thinking" if thinking else "chat", "reference_tools": reference_tools})
+
+
+# A number as a JS client writes it: the request carries `"@@text@@"` and the file is written with it bare.
+RAW = "@@{}@@"
 
 
 case("literal_user_tokens_keep_template_boundaries",
@@ -155,17 +161,32 @@ with_arguments("arguments_encoded_three_times_are_one_value", dumps(dumps(dumps(
 with_arguments("arguments_that_are_a_json_string_are_one_value", dumps("plain <｜box｜>text"))
 with_arguments("arguments_that_are_a_json_array_are_one_value", dumps([1, "<｜point｜>"]))
 
+# --- numbers: the reference rewrites them as Python does; a client's own spelling would be kept ---
+NUMBERS = ('{"a": 1e-7, "b": 0.00001, "c": 1.50, "d": 1E5, "e": 1.0e2, "f": -0, "g": {"h": [1e-7, 2.50]}, "i": 1e-05, "j": 1e+21, '
+           '"k": 0.1, "l": 12345678901234567890, "m": 1e22, "n": 123456789012345678.0, "o": 100, "p": 0.5, "q": 3.14159, "r": "1e-7"}')
+with_arguments("numbers_in_arguments_are_written_as_python_writes_them", NUMBERS)
+SCHEMA_NUMBERS = {"type": "object", "properties": {"eps": {"type": "number", "minimum": 0.00001, "maximum": 1e22, "default": 1.50},
+                                                    "n": {"type": "integer", "minimum": 0, "maximum": 100}, "w": {"type": "number", "multipleOf": 0.25}}}
+SCHEMA_RAW = {"type": "object", "properties": {"eps": {"type": "number", "minimum": RAW.format("0.00001"), "maximum": RAW.format("1e22"),
+                                                        "default": RAW.format("1.50")},
+                                               "n": {"type": "integer", "minimum": 0, "maximum": 100}, "w": {"type": "number", "multipleOf": 0.25}}}
+case("numbers_in_tool_schemas_are_written_as_python_writes_them",
+     [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}],
+     tools=[{"type": "function", "function": {"name": "lookup", "description": "d", "parameters": SCHEMA_RAW}}],
+     reference_tools=[{"type": "function", "function": {"name": "lookup", "description": "d", "parameters": SCHEMA_NUMBERS}}])
+
 GROUND_IDS = {tokenizer.backend_tokenizer.token_to_id(t) for t in GROUNDING}
 print("grounding ids:", {t: tokenizer.backend_tokenizer.token_to_id(t) for t in GROUNDING})
 out = []
 for c in CASES:
     req = c["request"]
     messages = copy.deepcopy(req["messages"])
-    if req.get("tools") and req.get("tool_choice") != "none":
+    tools = c.get("reference_tools") or req.get("tools")
+    if tools and req.get("tool_choice") != "none":
         if messages[0]["role"] == "system":
-            messages[0]["tools"] = copy.deepcopy(req["tools"])
+            messages[0]["tools"] = copy.deepcopy(tools)
         else:
-            messages.insert(0, {"role": "system", "content": "", "tools": copy.deepcopy(req["tools"])})
+            messages.insert(0, {"role": "system", "content": "", "tools": copy.deepcopy(tools)})
     images = None
     if c["name"] == "real_image_placeholders_stay_control_tokens":
         py_messages = copy.deepcopy(messages)
@@ -181,8 +202,14 @@ for c in CASES:
         rec["images"] = images
     out.append(rec)
 
+
+def written(r):
+    text = json.dumps(r, ensure_ascii=False)
+    return re.sub(r'"@@(.*?)@@"', r"\1", text)
+
+
 with open(args.out, "w", encoding="utf-8") as f:
-    f.write("[\n" + ",\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n]\n")
+    f.write("[\n" + ",\n".join(written(r) for r in out) + "\n]\n")
 for r in out:
     g = [i for i in r["ids"] if i in GROUND_IDS]
     print(f'{r["name"]}: {len(r["ids"])} ids, {len(r["spans"])} spans, grounding ids {g}')

@@ -708,7 +708,6 @@ fn an_image_is_the_placeholder_and_a_typed_one_is_text() {
 }
 
 /// Parity with deepseek-recipe-encoding's own encoder (`PromptTokenizer`, built on the `tokenizers` crate) on the checkpoint's
-/// tokenizer.json, named by `DSFRONT_TOKENIZER` (set: the file must load; unset: the test says it compared nothing):
 /// - texts that quote spellings of every class of added token (special and not, `<dsml:`, `<|EOT|>`, an image-span placeholder, a
 ///   grounding token), each quote marked as a range or left plain at random: `Tokenizer::encode_ids` gives the reference's ids, and
 ///   `encode_ids_parallel` the same on a long text with thousands of ranges;
@@ -717,10 +716,7 @@ fn an_image_is_the_placeholder_and_a_typed_one_is_text() {
 #[test]
 fn encode_ids_is_the_references_on_the_checkpoints_tokenizer() {
     use deepseek_recipe_encoding::{PromptEncoding, PromptTokenizer, TokenizerEncoder};
-    let Ok(path) = std::env::var("DSFRONT_TOKENIZER") else {
-        eprintln!("encode_ids parity: DSFRONT_TOKENIZER is not set, 0 cases compared");
-        return;
-    };
+    let Some(path) = crate::tokenizer::checkpoint_tokenizer("encode_ids parity") else { return };
     let ours = std::sync::Arc::new(crate::tokenizer::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("DSFRONT_TOKENIZER {path}: {e}")));
     let theirs = std::sync::Arc::new(PromptTokenizer::new(&tokenizers::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("{path}: {e}"))));
     let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -847,22 +843,9 @@ fn the_prompts_special_ranges_are_the_references() {
     assert!(wrong.is_empty(), "{} of {} cases differ from the reference:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
 }
 
-/// The prompt's ids are those of 1214's `tokenize_prompt` on the checkpoint's tokenizer.json, named by `DSFRONT_TOKENIZER` (set: the file
-/// must load; unset: the test says it compared nothing). Each case of the golden file is encoded from our rendering, and its ids are the
-/// reference's; the five tokenizer tests of the checkpoint's test_encoding.py then hold on ours as they assert them there: a quoted
-/// control spelling in user or tool text is its characters (no `<think>`, `｜DSML｜` or grounding id), the template's tokens keep their
-/// ids, a quoted whole prompt adds no role token, the grounding ids stand once each where the assistant wrote them (content and
-/// arguments), an image is its placeholder, and a text is the same ids whatever batch padding or truncation a caller's backend has
-/// (ours has none: the ids are the whole text's). Two of those cases differ from the checkpoint's in their request, not in what is
-/// asserted: its tool message has no id and follows an assistant message with no call (recipe's schema asks for an id, and it refuses a
-/// tool message that answers no call), and its third image is in an assistant message (recipe refuses that: "Image in assistant message
-/// is not supported"; its conversation also ends there, where the chat route opens the next turn).
 #[test]
 fn the_prompts_ids_are_1214s_tokenize_prompt() {
-    let Ok(path) = std::env::var("DSFRONT_TOKENIZER") else {
-        eprintln!("1214 tokenize_prompt parity: DSFRONT_TOKENIZER is not set, 0 cases compared");
-        return;
-    };
+    let Some(path) = crate::tokenizer::checkpoint_tokenizer("1214 tokenize_prompt parity") else { return };
     let tok = crate::tokenizer::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("DSFRONT_TOKENIZER {path}: {e}"));
     let count = |ids: &[u32], id: u32| ids.iter().filter(|&&x| x == id).count();
     let has = |ids: &[u32], set: &[u32]| ids.iter().any(|x| set.contains(x));
@@ -928,3 +911,7 @@ fn the_conversation_lets_its_images_go_once_rendered() {
     forget_image_payloads(&mut a.cr);
     assert_eq!(image_payload_bytes(&a.cr), 0, "the conversation still holds the image's text");
 }
+
+#[cfg(test)]
+#[path = "parallel_calls_test.rs"]
+mod parallel_calls;

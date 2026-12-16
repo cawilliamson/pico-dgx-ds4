@@ -12,15 +12,16 @@
 //! request names none, with DeepSeek's sampling rules for the mode (recipe's) applied to them as to a request's; recipe's image
 //! token spelled as this checkpoint's placeholder (recipe's own special-token mapping); the rendered prompt kept with recipe's
 //! special ranges, so a control token's spelling in a client's text stays text (`TokenizerEncoder::encode_ids`'s contract);
-//! recipe's image sources as the media worker's records; the reply's text, its token counts and the engine's usage handed to
-//! recipe; each protocol's errors.
+//! recipe's image sources as the media worker's records; the numbers of tool-call arguments and tool schemas written as Python
+//! writes them (the reference encoder's); the reply's text, its token counts and the engine's usage handed to recipe; each
+//! protocol's errors.
 
 use super::*;
 use deepseek_recipe::anthropic::MessagesRequest;
 use deepseek_recipe::openai::{ChatCompletionRequest, ResponsesRequest};
 use deepseek_recipe::request::{ConversationRequest, ConversionError, ConversionOptions, ModelVersion, ProtocolRequest, WebSearchBehavior};
 use deepseek_recipe::response::{Accumulate, ProtocolResponse};
-use deepseek_recipe::stream::{ChunkGenerator, InferenceChunk, InferenceFinishReason, OutputChunk, PromptUsage, StreamProcessor, ThinkingInitialStage, TokenLogprob};
+use deepseek_recipe::stream::{ChunkGenerator, FinishReason, InferenceChunk, InferenceFinishReason, OutputChunk, PromptUsage, StreamProcessor, ThinkingInitialStage, TokenLogprob};
 use deepseek_recipe_core::multimodal::ImageSource;
 use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
@@ -237,6 +238,7 @@ struct Asked {
     /// The reply's log-probabilities asked for: how many alternatives a token (0 to 20)
     logprobs: Option<u32>,
     dump: Value,
+    single_call: bool,
 }
 
 /// recipe's conversion settings for this server: its served names, its thinking default and reply cap; a server-side
@@ -255,6 +257,18 @@ fn options(cfg: &ServerConfig) -> ConversionOptions {
         .with_messages_web_search(WebSearchBehavior::Drop)
         .with_responses_web_search(WebSearchBehavior::Drop)
         .with_special_tokens(SpecialTokensMap { image: crate::encoding::IMAGE_PLACEHOLDER.into(), ..Default::default() })
+}
+
+/// Whether the client turned parallel tool calls off, read as written (recipe 0.2.0 drops the
+/// field). OpenAI (developers.openai.com function-calling): `parallel_tool_calls: false`
+/// means zero or one call. Anthropic (platform.claude.com parallel-tool-use):
+/// `tool_choice.disable_parallel_tool_use: true` means at most one call under `auto`, exactly
+/// one under `any` or `tool`. Only a literal `false` (OpenAI) or `true` (Anthropic) counts.
+fn switch_off(api: Api, r: &serde_json::Map<String, Value>) -> bool {
+    match api {
+        Api::Messages => r.get("tool_choice").and_then(|c| c.get("disable_parallel_tool_use")) == Some(&Value::Bool(true)),
+        Api::Chat | Api::Responses => r.get("parallel_tool_calls") == Some(&Value::Bool(false)),
+    }
 }
 
 fn convert<T: ProtocolRequest + DeserializeOwned>(
@@ -276,6 +290,7 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     let asked_top_p = fnum("top_p").map_err(bad)?;
     // OpenAI's Responses API: `include` names the output text's log-probabilities
     let include_logprobs = r.get("include").and_then(Value::as_array).is_some_and(|i| i.iter().any(|v| v.as_str() == Some("message.output_text.logprobs")));
+    let single_call = switch_off(api, r);
     let dump = if cfg.dump_dir.is_some() { req.clone() } else { Value::Null };
     req.as_object_mut().unwrap().insert("model".into(), json!(model));
     let typed: T = serde_json::from_value(req).map_err(|e| bad(format!("invalid request body: {e}")))?;
@@ -284,6 +299,8 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
         let r = e.into_error_response();
         ApiError(status, r.error.r#type, r.error.message)
     })?;
+    let mut cr = cr;
+    numbers_as_python_writes_them(&mut cr);
     if api == Api::Chat && lone_reasoning_prefix(&cr) {
         return Err(bad("a prefix that continues a reasoning needs a message before it: the template renders no reasoning for the first message".into()));
     }
@@ -304,7 +321,7 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
         Api::Messages => false,
     };
     let logprobs = on.then(|| io.top_logprobs.unwrap_or(0) as u32);
-    Ok((cr, Asked { model, ablit, key_label, temperature, top_p, logprobs, dump }))
+    Ok((cr, Asked { model, ablit, key_label, temperature, top_p, logprobs, dump, single_call }))
 }
 
 /// A chat prefix that starts in the reasoning with nothing rendered before it, judged on recipe's own conversion: its parser starts in
@@ -337,6 +354,7 @@ struct ChatExtras {
     /// the continued reasoning ends where it stands and the reply is the answer (this front end's prefix-continuation extension, for
     /// Loop Repair's clients): `</think>` closes the prompt and recipe's parser starts in the content
     close_reasoning: bool,
+    single_call: bool,
 }
 
 /// The chat route's translation onto recipe's request: what OpenAI's and DeepSeek's APIs accept and
@@ -375,7 +393,7 @@ fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<Cha
         x.stop_ids = a.iter().filter_map(|v| num_i64(v).map(|i| i as u32)).collect();
     }
     x.ignore_eos = truthy(r.remove("ignore_eos").as_ref());
-    // accepted without effect (recipe 0.2.0 would refuse some of them)
+    x.single_call = switch_off(Api::Chat, r);
     for k in ["parallel_tool_calls", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p"] {
         r.remove(k);
     }
@@ -606,6 +624,38 @@ pub(crate) fn forget_image_payloads(cr: &mut ConversationRequest) {
     }
 }
 
+/// Tool-call arguments and tool schemas with numbers written as Python writes them (`json.dumps`):
+/// `0.00001` is `1e-05`, `1E5` is `100000.0`, `-0` is `0`. Non-object arguments stay.
+pub(crate) fn numbers_as_python_writes_them(cr: &mut ConversationRequest) {
+    use deepseek_recipe_core::messages::InputMessage;
+    use deepseek_recipe_core::tools::ToolDefinition;
+    let tools = |tools: &mut [ToolDefinition]| {
+        for t in tools {
+            if let Ok(v) = serde_json::from_str(&crate::pyjson::dumps(&t.parameters)) {
+                t.parameters = v;
+            }
+        }
+    };
+    for m in &mut cr.conversation.messages {
+        match m {
+            InputMessage::Assistant { tool_calls: Some(calls), .. } => {
+                for c in calls {
+                    let mut v = crate::pyjson::loads(&c.arguments);
+                    if let Some(Value::String(inner)) = &v {
+                        v = crate::pyjson::loads(inner);
+                    }
+                    if let Some(v @ Value::Object(_)) = v {
+                        c.arguments = crate::pyjson::dumps(&v);
+                    }
+                }
+            }
+            InputMessage::System { tools: Some(t), .. } => tools(t),
+            _ => {}
+        }
+    }
+    tools(&mut cr.conversation.tools);
+}
+
 /// The prompt as recipe renders it, with its special ranges, and the media worker's image records in prompt order. A range whose
 /// spelling is no added token of `tok` is refused here (500): past this, encoding the prompt cannot fail.
 fn render(cr: &ConversationRequest, tok: &crate::tokenizer::Tokenizer) -> Result<(Rendered, Vec<Value>), ApiError> {
@@ -736,6 +786,7 @@ where
         Ok(w) => w,
         Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
+    asked.single_call |= extras.single_call;
     if let Some(r) = received {
         asked.dump = r;
     }
@@ -783,7 +834,7 @@ where
     // the request's share of the image memory (it waits for room in the images' own budget at its start; never refused)
     hold_images(&app.image_mem, &mut p);
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream::<T>(app, api, p, cr, asked.dump, Begin::Wait);
+        return stream::<T>(app, api, p, cr, asked.dump, asked.single_call, Begin::Wait);
     }
     let pass = match app.gate.enter(&app.engine).await {
         Ok(pass) => pass,
@@ -808,9 +859,9 @@ where
                 dump(&app, &asked.dump, &p, &gen);
                 return gen_error(api, e);
             }
-            return stream::<T>(app, api, p, cr, asked.dump, Begin::Started(gen));
+            return stream::<T>(app, api, p, cr, asked.dump, asked.single_call, Begin::Started(gen));
         }
-        return stream::<T>(app, api, p, cr, asked.dump, Begin::Pass(pass));
+        return stream::<T>(app, api, p, cr, asked.dump, asked.single_call, Begin::Pass(pass));
     }
     // not streamed: the whole reply's chunks, then recipe's processor over them into the protocol's response
     let mut gen = match start(&app, &p, pass).await {
@@ -838,7 +889,7 @@ where
     chunks.push(last_chunk(finish));
     let id = response_id(&app, api);
     let mut response = T::Response::new(id.clone(), p.model.clone(), now_secs(), usage.prompt, usage.cached as usize);
-    let calls = Arc::new(std::sync::Mutex::new(Calls::default()));
+    let calls = Arc::new(std::sync::Mutex::new(Calls { single: asked.single_call, ..Calls::default() }));
     let generator = Watch::new(T::chunk_generator(&cr, id, p.model.clone()), &calls);
     let processor = StreamProcessor::new(generator, without_stops(&cr)).with_tokenizer(RecipeTokens(app.tok.clone()));
     let mut events = std::pin::pin!(processor.into_protocol_stream(tokio_stream::iter(chunks)));
@@ -871,6 +922,7 @@ where
     if let Some(u) = body.get_mut("usage") {
         engine_usage(api, u, &usage);
     }
+    echo_switch(api, asked.single_call, &mut body);
     report_stop(api, &mut body, gen.stop_seq.as_deref());
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -891,6 +943,7 @@ struct Calls {
     calls: Vec<(String, bool)>,
     /// the reply's finish reached the protocol layer
     finished: bool,
+    single: bool,
 }
 
 impl Calls {
@@ -938,11 +991,15 @@ struct Watch<G> {
     calls: Arc<std::sync::Mutex<Calls>>,
     /// the log-probabilities let through last
     given: Option<Arc<[TokenLogprob]>>,
+    /// the client turned parallel calls off: the reply keeps its first call; `first_ended`: that call ended
+    single: bool,
+    first_ended: bool,
 }
 
 impl<G> Watch<G> {
     fn new(inner: G, calls: &Arc<std::sync::Mutex<Calls>>) -> Self {
-        Watch { inner, calls: calls.clone(), given: None }
+        let single = calls.lock().unwrap().single;
+        Watch { inner, calls: calls.clone(), given: None, single, first_ended: false }
     }
 }
 
@@ -950,6 +1007,20 @@ impl<G: ChunkGenerator> ChunkGenerator for Watch<G> {
     type Chunk = G::Chunk;
 
     async fn generate(&mut self, mut chunk: OutputChunk) -> Vec<Self::Chunk> {
+        if self.single {
+            match &mut chunk {
+                // the switch is off: a call after the first never reaches the client; usage still counts it
+                OutputChunk::ToolCallBegin | OutputChunk::ToolCallNamed { .. } | OutputChunk::ToolCallArgumentsDelta { .. } | OutputChunk::ToolCallArgumentsEnd { .. }
+                    if self.first_ended =>
+                {
+                    return Vec::new();
+                }
+                OutputChunk::ToolCallArgumentsEnd { .. } => self.first_ended = true,
+                // the limit cut the reply after the first call ended: the client sees one whole call
+                OutputChunk::Finish { finish_reason, .. } if self.first_ended && *finish_reason == FinishReason::Length => *finish_reason = FinishReason::ToolCalls,
+                _ => {}
+            }
+        }
         self.calls.lock().unwrap().see(&chunk);
         if let OutputChunk::Content { logprobs, .. } | OutputChunk::Reasoning { logprobs, .. } = &mut chunk {
             let again = matches!((&*logprobs, &self.given), (Some(now), Some(given)) if Arc::ptr_eq(now, given));
@@ -1065,6 +1136,17 @@ fn ends_reply(api: Api, ev: &mut Value) -> bool {
     }
 }
 
+/// The Responses object echoes `parallel_tool_calls`: with the switch off every event says `false`.
+fn echo_switch(api: Api, single: bool, v: &mut Value) {
+    if api == Api::Responses && single {
+        let whole = v.get("object").and_then(Value::as_str) == Some("response");
+        let target = if whole { Some(&mut *v) } else { v.get_mut("response") };
+        if let Some(Value::Object(r)) = target {
+            r.insert("parallel_tool_calls".into(), Value::Bool(false));
+        }
+    }
+}
+
 /// The prompt's usage as planned when the request starts: its size and the prefix the engine is asked to reuse. recipe
 /// reports these (its first `Ready`) and no later ones; the engine's own numbers are written over them as the reply goes out
 /// (`engine_usage`).
@@ -1144,7 +1226,7 @@ fn records_to_source(p: &mut Prepared) {
     }
 }
 
-fn stream<T>(app: Arc<App>, api: Api, mut p: Prepared, cr: ConversationRequest, dump_req: Value, begin: Begin) -> Response
+fn stream<T>(app: Arc<App>, api: Api, mut p: Prepared, cr: ConversationRequest, dump_req: Value, single_call: bool, begin: Begin) -> Response
 where
     T: ProtocolRequest,
     ChunkOf<T>: Serialize + Send,
@@ -1189,7 +1271,7 @@ where
         };
         dump(&app, &dump_req, &p, &gen);
         let id = response_id(&app, api);
-        let calls = Arc::new(std::sync::Mutex::new(Calls::default()));
+        let calls = Arc::new(std::sync::Mutex::new(Calls { single: single_call, ..Calls::default() }));
         let generator = Watch::new(T::chunk_generator(&cr, id, p.model.clone()), &calls);
         let processor = StreamProcessor::new(generator, without_stops(&cr)).with_tokenizer(RecipeTokens(app.tok.clone()));
         let (itx, irx) = mpsc::unbounded_channel::<InferenceChunk>();
@@ -1285,6 +1367,7 @@ where
 {
     let mut events = std::pin::pin!(events);
     let checked = api != Api::Chat; // chat sends a call as the parser wrote it (OpenAI: the client validates the arguments)
+    let single = calls.lock().unwrap().single;
     while let Some(c) = events.next().await {
         let c = c.map_err(|e| format!("the reply could not be read: {e:?}"))?;
         let mut v = serde_json::to_value(&c).map_err(|e| e.to_string())?;
@@ -1298,6 +1381,7 @@ where
         if let (Some(u), Some((usage, _, _))) = (final_usage(api, &mut v), &ended) {
             engine_usage(api, u, usage);
         }
+        echo_switch(api, single, &mut v);
         report_stop(api, &mut v, ended.as_ref().and_then(|(_, stop, _)| stop.as_deref()));
         if let Some(n) = v.get("sequence_number").and_then(Value::as_u64) {
             seq.store(n + 1, Ordering::SeqCst);

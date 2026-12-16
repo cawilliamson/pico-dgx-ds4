@@ -282,16 +282,15 @@ impl ResponsesToolCallGroup {
         self.outputs.len() >= self.calls.len()
     }
 
-    /// Sort the calls by call ID and append them to the tool calls of the last
-    /// message when it is an assistant message, or of a new empty assistant
-    /// message otherwise. Then append the output messages of each call in the
-    /// same order.
+    /// Append the calls, in the order the client sent them, to the tool calls
+    /// of the last message when it is an assistant message, or of a new empty
+    /// assistant message otherwise. Then append the output messages of each
+    /// call in the same order (the outputs may have arrived in any order).
     fn append_messages(self, messages: &mut Vec<InputMessage>) {
         if self.calls.is_empty() {
             return;
         }
-        let mut calls = self.calls;
-        calls.sort_by(|a, b| a.id.cmp(&b.id));
+        let calls = self.calls;
         let mut outputs = self.outputs;
         let tool_results: Vec<InputMessage> = calls
             .iter()
