@@ -126,6 +126,119 @@ class LeaseTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 0.5)
         self.assertEqual((h.get("ok"), h.get("code"), h.get("charge")), (False, "over_lease", need), h)
 
+    def held_reply(self, mw, kind="image"):
+        """The worker's first reply of `kind` stops in its send until `gate` is set, its call keeping its
+        charge. `entered` is set when it stops."""
+        gate, entered = threading.Event(), threading.Event()
+        real = mw.send_frame
+
+        def held(s, hdr, data=b""):
+            if hdr.get("ok") and kind in hdr and not entered.is_set():
+                entered.set()
+                gate.wait(10)
+            return real(s, hdr, data)
+        mw.send_frame = held
+        self.addCleanup(gate.set)
+        return gate, entered
+
+    def test_a_call_arriving_while_the_leases_previous_call_sends_its_reply_waits_for_its_charge(self):
+        # the next call fits once the first has given back its charge, so it waits for that, never over_lease
+        mw = worker()
+        gate, entered = self.held_reply(mw)
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        raw = encoded(90, 70, "PNG")
+        need = mw.charge_of(mw.charge_fields(raw))["look"]
+        call = {"plan": {"raw": len(raw)}, "lease": {"id": 1, "w": need}, "charge": need}
+        first = []
+        t = threading.Thread(target=lambda: first.append(frame_call(srv.port, {"req": 1, **call}, raw, timeout=20)))
+        t.start()
+        self.assertTrue(entered.wait(10), "the first call never reached its reply")
+        self.assertEqual(mw.lease_charged(1), need, "the first call holds its charge while its reply is sent")
+        threading.Timer(0.3, gate.set).start()
+        h, _ = frame_call(srv.port, {"req": 2, **call}, raw, timeout=20)
+        t.join(10)
+        self.assertTrue(h.get("ok"), "the second call was answered %r" % (h,))
+        self.assertTrue(first and first[0][0].get("ok"), first)
+        t0 = time.monotonic()
+        while mw.lease_charged(1) and time.monotonic() - t0 < 2:
+            time.sleep(0.01)
+        self.assertEqual(mw.lease_charged(1), 0, "both charges are given back")
+
+    def test_the_containers_limit_waits_for_a_sending_call_too(self):
+        # the same for the container's limit
+        mw = worker("--idle-mib", "16")
+        raw = encoded(90, 70, "PNG")
+        need = mw.charge_of(mw.charge_fields(raw))["look"]
+        mw.memory_max = lambda: (16 << 20) + need + 10  # room for one call
+        gate, entered = self.held_reply(mw)
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        first = []
+        t = threading.Thread(target=lambda: first.append(frame_call(
+            srv.port, {"req": 1, "plan": {"raw": len(raw)}, "lease": {"id": 1, "w": 10 * need}, "charge": need}, raw, timeout=20)))
+        t.start()
+        self.assertTrue(entered.wait(10), "the first call never reached its reply")
+        threading.Timer(0.3, gate.set).start()
+        h, _ = frame_call(srv.port, {"req": 2, "plan": {"raw": len(raw)}, "lease": {"id": 2, "w": 10 * need}, "charge": need}, raw, timeout=20)
+        t.join(10)
+        self.assertTrue(h.get("ok"), "the second call was answered %r" % (h,))
+
+    def test_a_call_that_does_not_fit_even_when_the_sending_calls_give_back_is_answered_at_once(self):
+        # control: a call too big even for what the sending calls give back is answered over_lease at once
+        mw = worker()
+        gate, entered = self.held_reply(mw)
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        raw = encoded(90, 70, "PNG")
+        need = mw.charge_of(mw.charge_fields(raw))["look"]
+        t = threading.Thread(target=lambda: frame_call(
+            srv.port, {"req": 1, "plan": {"raw": len(raw)}, "lease": {"id": 1, "w": need}, "charge": need}, raw, timeout=20))
+        t.start()
+        self.assertTrue(entered.wait(10), "the first call never reached its reply")
+        t0 = time.monotonic()
+        h, _ = frame_call(srv.port, {"req": 2, "plan": {"raw": len(raw)}, "lease": {"id": 1, "w": need}, "charge": 2 * need}, raw, timeout=20)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual((h.get("code"), h.get("charge")), ("over_lease", 2 * need), h)
+        gate.set()
+        t.join(10)
+
+    def test_a_call_over_the_lease_while_another_runs_is_answered_at_once(self):
+        # control: a call whose work is still being done is waited for by nobody: over_lease at once
+        mw = worker()
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        raw = encoded(90, 70, "PNG")
+        need = mw.charge_of(mw.charge_fields(raw))["look"]
+        self.assertTrue(mw.lease_take(1, need, need), "a call of lease 1 in flight, doing its work")
+        t0 = time.monotonic()
+        h, _ = frame_call(srv.port, {"req": 2, "plan": {"raw": len(raw)}, "lease": {"id": 1, "w": need}, "charge": need}, raw, timeout=20)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual((h.get("code"), h.get("charge")), ("over_lease", need), h)
+        mw.lease_give(1, need)
+
+    def test_the_wait_for_a_sending_call_is_bounded(self):
+        # a reply that never ends holds its charge: the waiting call is answered over_lease after the bound
+        mw = worker()
+        mw.LEASE_GIVE_WAIT_S = 0.4
+        gate, entered = self.held_reply(mw)
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        raw = encoded(90, 70, "PNG")
+        need = mw.charge_of(mw.charge_fields(raw))["look"]
+        call = {"plan": {"raw": len(raw)}, "lease": {"id": 1, "w": need}, "charge": need}
+        t = threading.Thread(target=lambda: frame_call(srv.port, {"req": 1, **call}, raw, timeout=20))
+        t.start()
+        self.assertTrue(entered.wait(10), "the first call never reached its reply")
+        t0 = time.monotonic()
+        h, _ = frame_call(srv.port, {"req": 2, **call}, raw, timeout=20)
+        waited = time.monotonic() - t0
+        self.assertEqual(h.get("code"), "over_lease", h)
+        self.assertGreaterEqual(waited, 0.3, "it did not wait for the sending call")
+        self.assertLess(waited, 3)
+        gate.set()
+        t.join(10)
+
     def test_a_call_within_its_lease_runs(self):
         mw = worker()
         srv = Served(mw)

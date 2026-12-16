@@ -178,18 +178,26 @@ groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
 - **What it charges.** Every media worker call under the lease names it and its charge, an upper bound from the image's header by
   format (`frontend/src/charge.rs`; the worker's `charge_of` is the same rule, both held to `tools/vision/charge_cases.json`): a first
   look (PLAN) and a pixel call (PIXELS) of a PNG, JPEG (progressive or baseline), GIF or WebP, a fetch-only call (34 MiB) and a clip
-  (234 MiB). The sides a header claims are checked against DeepSeek's before anything is charged for them. W grows to cover two calls of
-  the request on one worker (each request has at most two calls in flight on each worker) before a call goes; F grows by 32 MiB for a URL
-  image's download, then to what came. Asks made at once by one request's calls are computed and sent under one lock.
+  (234 MiB). The sides a header claims are checked against DeepSeek's before anything is charged for them. Each request has at most two
+  calls in flight on each worker, so before a first look goes W grows to the sum of the two largest first looks the request has read
+  the headers of so far (one look when it has one image): a large still WebP beside a small image asks for the two looks' sum, never
+  twice its own. When that sum, with F and E, passes the engine's largest lease, W is what the lease has room for instead (the largest
+  look at the least: one that does not fit alone is refused), and a first look that does not fit beside those in flight waits for them,
+  so two large WebPs are served one after the other where they were refused. A WebP is charged 16 bytes a pixel and its file twice
+  (Pillow's WebP plugin holds a second copy of it). F grows by 32 MiB for a URL image's download, then to what came. Asks made at once by one request's calls are computed
+  and sent under one lock.
 - **The final size**, right before the `SUBMIT`: F its records, its URL images' bytes and two pixel answers on their way, E the engine's
   pull window, W the two largest pixel charges (the engine pulls two images at once). A clip's call grows W to a clip's charge and F to
   its answer's size.
 - **The worker** charges every call against its lease's W and its container's limit less its idle line, before it decodes anything; a
-  call that does not fit is answered `over_lease` at once with its charge, never waited for. A first look's claim is checked against the
-  worker's own rule once the header is read. Before the `SUBMIT` the front-end grows W to that charge and sends the call again; after it
-  the request ends with an error. A lease's end is sent to every worker its calls reached (`{"lease": id, "end": true}`), and every 30 s
-  each worker gets the leases open on the front-end (`{"leases": [ids]}`): it drops a record two lists running left out with nothing
-  charged.
+  call that does not fit is answered `over_lease` at once with its charge. The one wait: a call that would fit once the calls that are
+  only sending their answers have given their charges back (the front-end sends its next call on the answer it has read, a moment before
+  the worker's thread ends the call before it) waits for them, at most 5 s and never past its own deadline. A first look's claim is
+  checked against the worker's own rule once the header is read. Before the `SUBMIT` the front-end grows W to that charge and sends the
+  call again; after it the request ends with an error. The front-end calls an `over_lease` answer "a charge bug" only when the worker's
+  charge is more than the call's claim; an answer that names the claim itself says the lease was full for the call just then. A lease's
+  end is sent to every worker its calls reached (`{"lease": id, "end": true}`), and every 30 s each worker gets the leases open on the
+  front-end (`{"leases": [ids]}`): it drops a record two lists running left out with nothing charged.
 - **dsfront's own memory** for an image request is what F counts: the body's copies, the records, the downloads and two pixel answers
   on their way. Blocks of 1 MiB or more are their own
   mappings, given back to the system when freed; after an image request's lease ends, `malloc_trim` gives the free pages of every arena

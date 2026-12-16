@@ -54,6 +54,28 @@ pub struct Lease {
     state: std::sync::Mutex<State>,
     /// the media workers a call under this lease reached: told the lease ended when it ends (each keeps a record of it till then)
     workers: std::sync::Mutex<Option<Arc<crate::vision::Workers>>>,
+    /// first look's charge of each image that has read its header (`need_looks`)
+    looks: std::sync::Mutex<std::collections::BTreeMap<usize, u64>>,
+    /// set once the first looks could not all be given room within
+    /// the largest lease: W is held to what it has room for
+    serial_looks: std::sync::atomic::AtomicBool,
+    looks_in_flight: std::sync::Mutex<u64>,
+    look_room: tokio::sync::Notify,
+}
+
+/// A first look's place among the request's looks in flight (`Lease::look_slot`).
+pub struct LookSlot<'a> {
+    lease: &'a Lease,
+    charge: u64,
+}
+
+impl Drop for LookSlot<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.lease.looks_in_flight.lock().unwrap();
+        *in_flight = in_flight.saturating_sub(self.charge);
+        drop(in_flight);
+        self.lease.look_room.notify_waiters();
+    }
 }
 
 /// The message of an ask past the engine's largest lease (a request error: 400, nothing staged).
@@ -73,6 +95,10 @@ impl Lease {
             w_now: AtomicU64::new(0),
             state: std::sync::Mutex::new(State::Asked),
             workers: std::sync::Mutex::new(None),
+            looks: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            serial_looks: std::sync::atomic::AtomicBool::new(false),
+            looks_in_flight: std::sync::Mutex::new(0),
+            look_room: tokio::sync::Notify::new(),
         });
         engine.register_lease(&l);
         l.ask_with(|s| Stage { f, e, w: 0, ..*s }).await?;
@@ -166,6 +192,51 @@ impl Lease {
             return Ok(());
         }
         self.ask_with(|s| Stage { w: s.w.max(w), ..*s }).await
+    }
+
+    /// W for the first looks that can run at once on one worker: it grows to the sum of the `at_once`
+    /// largest looks noted so far, never lowered; past the engine's largest lease it is what the lease has
+    /// room for, and the looks run one after the other (`look_slot`).
+    pub async fn need_looks(&self, i: usize, charge: u64, at_once: usize) -> Result<(), String> {
+        let (sum, largest) = {
+            let mut looks = self.looks.lock().unwrap();
+            looks.insert(i, charge);
+            let mut all: Vec<u64> = looks.values().copied().collect();
+            all.sort_unstable_by(|a, b| b.cmp(a));
+            (all.iter().take(at_once.max(1)).fold(0u64, |a, &x| a.saturating_add(x)), all[0])
+        };
+        if sum > self.w_now.load(Ordering::Relaxed) {
+            let max = self.engine.caps().map_or(0, |c| c.lease_max_bytes);
+            self.ask_with(|s| {
+                let room = if max > 0 { max.saturating_sub(s.f).saturating_sub(s.e) } else { u64::MAX };
+                let w = if sum > room {
+                    self.serial_looks.store(true, Ordering::Relaxed);
+                    room.max(largest)
+                } else {
+                    sum
+                };
+                Stage { w: s.w.max(w), ..*s }
+            })
+            .await?;
+            self.look_room.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// A place for a first look of `charge`: at once while the looks fit the lease together; once W was
+    /// held, a look waits until those in flight leave room.
+    pub async fn look_slot(&self, charge: u64) -> LookSlot<'_> {
+        loop {
+            let room = self.look_room.notified();
+            {
+                let mut in_flight = self.looks_in_flight.lock().unwrap();
+                if !self.serial_looks.load(Ordering::Relaxed) || *in_flight == 0 || in_flight.saturating_add(charge) <= self.w() {
+                    *in_flight = in_flight.saturating_add(charge);
+                    return LookSlot { lease: self, charge };
+                }
+            }
+            room.await;
+        }
     }
 
     /// F changed by `delta` bytes (a URL fetch about to go: +32 MiB; its bytes come: what came less the 32 MiB).

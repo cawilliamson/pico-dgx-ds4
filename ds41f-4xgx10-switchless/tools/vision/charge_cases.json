@@ -209,8 +209,8 @@
    "progressive": false,
    "components": 3,
    "animated": false,
-   "look": 603979776,
-   "pixel": 877834240
+   "look": 1174405120,
+   "pixel": 1179824128
   },
   {
    "name": "webp animated 8k (two canvases)",
@@ -224,8 +224,53 @@
    "progressive": false,
    "components": 3,
    "animated": true,
-   "look": 872415232,
-   "pixel": 1146269696
+   "look": 1174405120,
+   "pixel": 1179824128
+  },
+  {
+   "name": "webp lossless 3,300 x 3,300, 30 MiB file (the file is held twice)",
+   "kind": "image",
+   "format": "WEBP",
+   "width": 3300,
+   "height": 3300,
+   "file_bytes": 31457280,
+   "bpp": 4,
+   "interlaced": false,
+   "progressive": false,
+   "components": 3,
+   "animated": false,
+   "look": 270708992,
+   "pixel": 276128000
+  },
+  {
+   "name": "webp animated 3,300 x 3,300, 30 MiB file",
+   "kind": "image",
+   "format": "WEBP",
+   "width": 3300,
+   "height": 3300,
+   "file_bytes": 31457280,
+   "bpp": 4,
+   "interlaced": false,
+   "progressive": false,
+   "components": 3,
+   "animated": true,
+   "look": 270708992,
+   "pixel": 276128000
+  },
+  {
+   "name": "webp 8k, 2,000 byte file",
+   "kind": "image",
+   "format": "WEBP",
+   "width": 8192,
+   "height": 8192,
+   "file_bytes": 2000,
+   "bpp": 4,
+   "interlaced": false,
+   "progressive": false,
+   "components": 3,
+   "animated": false,
+   "look": 1107300256,
+   "pixel": 1112719264
   },
   {
    "name": "png rgb 1024x768",

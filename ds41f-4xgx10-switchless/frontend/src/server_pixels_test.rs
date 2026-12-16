@@ -66,6 +66,11 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                         g
                     } else if url.contains("big-jpeg") {
                         jpeg_header(8192, 8192)
+                    } else if url.contains("big-webp") {
+                        let mut x = vec![0u8; 4];
+                        x.extend(&8191u32.to_le_bytes()[..3]);
+                        x.extend(&8191u32.to_le_bytes()[..3]);
+                        [&b"RIFF\0\0\0\0WEBPVP8X"[..], &[10u8, 0, 0, 0][..], &x[..]].concat()
                     } else if url.contains("not-image") {
                         b"<html>not an image</html>".to_vec()
                     } else if url.contains("app-300k") {
@@ -90,14 +95,20 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                 }
                 if let Some(rec) = req.get("plan").or_else(|| req.get("pixels")) {
                     let raw_big = rec.get("raw").and_then(Value::as_u64).filter(|&n| n >= 16 << 20);
+                    let mut big_look = false;
                     let url = match rec.get("raw").and_then(Value::as_u64) {
                         Some(n) => {
                             let mut raw = vec![0u8; n as usize];
                             s.read_exact(&mut raw).await.unwrap();
+                            big_look = req.get("plan").is_some() && raw.starts_with(b"RIFF") && raw.len() >= 8 << 20;
                             format!("data:image/png;base64,{}", crate::vision::base64(&raw))
                         }
                         None => rec["url"].as_str().unwrap().to_string(),
                     };
+                    if big_look {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        sent.lock().unwrap().push(json!({"look_done": true}));
+                    }
                     let (h, w, t) = grid_of(&url);
                     if t == 777 && req.get("plan").is_some() {
                         tokio::time::sleep(Duration::from_secs(2)).await; // a slow image: its request stays in flight a while
@@ -1368,8 +1379,69 @@ async fn lend_a_final_past_the_largest_lease_is_refused_by_the_front() {
     assert!(st.iter().any(|s| s.req_id == id && stage_total(s) == 0), "its lease closed: {st:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_one_large_still_webp_fits_the_served_lease() {
+    let max = 1434u64 << 20;
+    let r = rig_cfg_max("lend-webp", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let (status, body) = chat(r.addr, json!([user("look", &["https://example.invalid/big-webp.webp".to_string()])])).await;
+    assert_eq!(status, 200, "{body}");
+    let st = stages(&r);
+    assert!(st.iter().all(|s| stage_total(s) <= max), "a STAGE past the largest lease: {st:?}");
+    assert_eq!(submits(&r).len(), 1, "one SUBMIT");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_one_large_still_webp_beside_another_image_fits_the_served_lease() {
+    use crate::charge::{charge_of, Fields, Kind};
+    let max = 1434u64 << 20;
+    let r = rig_cfg_max("lend-webp-two", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let urls = ["https://example.invalid/big-webp.webp".to_string(), "https://example.invalid/small.png".to_string()];
+    let (status, body) = chat(r.addr, json!([user("look", &urls)])).await;
+    assert_eq!(status, 200, "{body}");
+    let st = stages(&r);
+    assert!(st.iter().all(|s| stage_total(s) <= max), "a STAGE past the largest lease: {st:?}");
+    assert_eq!(submits(&r).len(), 1, "one SUBMIT");
+    let look = |format, w, h, bpp| charge_of(&Fields { kind: Kind::Image, format, width: w, height: h, file_bytes: 2000, bpp, interlaced: false, progressive: false, components: 3, animated: false }).look;
+    let (big, small) = (look("WEBP", 8192, 8192, 4), look("PNG", 100, 100, 4));
+    let asked = st.iter().filter(|s| s.flags & STAGE_FINAL == 0).map(|s| s.w).max().unwrap_or(0);
+    assert_eq!(asked, big + small, "W before the final is the two looks' sum, not twice the large one ({} MiB): {st:?}", 2 * big >> 20);
+}
+
 /// When the engine refuses the final STAGE (the mock names 4 GiB in its CAPS but grants at most 300 MiB: refused as unavailable),
 /// the request ends at once with 503, no SUBMIT goes, and the front-end sends no close after it: a refusal is terminal (the lease
+fn webp_with(w: u32, h: u32, len: usize) -> Vec<u8> {
+    let mut x = vec![0u8; 4];
+    x.extend(&(w - 1).to_le_bytes()[..3]);
+    x.extend(&(h - 1).to_le_bytes()[..3]);
+    let mut v = [&b"RIFF\0\0\0\0WEBPVP8X"[..], &[10u8, 0, 0, 0][..], &x[..]].concat();
+    v.resize(len, 0);
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lend_two_looks_that_do_not_fit_together_run_one_after_the_other() {
+    use crate::charge::{charge_of, fields_of};
+    let max = 1434u64 << 20;
+    let r = rig_cfg_max("lend-serial", VisionKind::Engine, VERSION_LEASE, (max, max), |_| {}).await;
+    let (a, b) = (webp_with(6400, 6400, 12 << 20), webp_with(6400, 6400, (12 << 20) + 1000));
+    let (look, pixel) = {
+        let c = charge_of(&fields_of(&a, a.len() as u64).unwrap());
+        (c.look, c.pixel)
+    };
+    let imgs = [data_url("image/webp", &a), data_url("image/webp", &b)];
+    let (status, body) = chat_within(r.addr, json!([user("look", &imgs)]), Duration::from_secs(90)).await;
+    assert_eq!(status, 200, "{body}");
+    let st = stages(&r);
+    assert!(st.iter().all(|s| stage_total(s) <= max), "a STAGE past the largest lease: {st:?}");
+    assert_eq!(submits(&r).len(), 1, "one SUBMIT");
+    let before = st.iter().filter(|s| s.flags & STAGE_FINAL == 0).map(|s| s.f + s.e).max().unwrap();
+    assert!(before + 2 * look > max, "the looks fitted together anyway ({} MiB + 2 x {} MiB)", before >> 20, look >> 20);
+    let fin = stages(&r).into_iter().find(|s| s.flags & STAGE_FINAL != 0).expect("a final STAGE");
+    assert!(stage_total(&fin) <= max && fin.w >= 2 * pixel, "{fin:?}");
+    let log: Vec<&str> = r.workers.lock().unwrap().iter().filter_map(|c| if c.get("look_done").is_some() { Some("done") } else if c.get("plan").is_some_and(|p| p.get("raw").and_then(Value::as_u64).is_some_and(|n| n >= 8 << 20)) { Some("look") } else { None }).collect();
+    assert_eq!(log, ["look", "done", "look", "done"], "the looks overlapped: {log:?}");
+}
+
 /// ended in the engine's book).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_refused_final_ends_the_request_without_a_submit() {

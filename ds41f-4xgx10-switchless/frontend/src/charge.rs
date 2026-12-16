@@ -76,9 +76,11 @@ pub fn charge_of(f: &Fields) -> Charge {
         }
         "GIF" => Charge { look: sum(&[b, px4, SLACK]), pixel: sum(&[b, px4, px4, OUT, SLACK]) },
         "WEBP" => {
-            let canvases = px4.saturating_mul(if f.animated { 2 } else { 1 }); // the animation decoder keeps the current and the previous canvas
-            let work = px4; // libwebp's working buffer (an estimate)
-            Charge { look: sum(&[b, canvases, work, SLACK]), pixel: sum(&[b, canvases, work, px4, OUT, SLACK]) }
+            // Pillow decodes every WebP with libwebp's animation decoder: the canvases,
+            // the frame and the image are all alive at once
+            // (tools/vision/charge_peak.py: 16.0 B a pixel), and the file is held twice
+            let load = px4.saturating_mul(4);
+            Charge { look: sum(&[b, b, load, SLACK]), pixel: sum(&[b, b, load, OUT, SLACK]) }
         }
         _ => same(u64::MAX), // no header of the four formats: nothing fits, the call is refused before it goes
     }
@@ -223,7 +225,11 @@ mod tests {
     }
 }
 
-/// The largest pixel call any legal image can need: a progressive CMYK JPEG at the side limit.
+/// The largest pixel call a legal image can need: a WebP or
+/// progressive CMYK JPEG at the side limit, the most file bytes.
 pub fn largest_pixel_charge(side: u64, max_bytes: u64) -> u64 {
-    charge_of(&Fields { kind: Kind::Image, format: "JPEG", width: side, height: side, file_bytes: max_bytes, bpp: 4, interlaced: false, progressive: true, components: 4, animated: false }).pixel
+    let of = |format, progressive, components| {
+        charge_of(&Fields { kind: Kind::Image, format, width: side, height: side, file_bytes: max_bytes, bpp: 4, interlaced: false, progressive, components, animated: false }).pixel
+    };
+    of("JPEG", true, 4).max(of("WEBP", false, 3))
 }

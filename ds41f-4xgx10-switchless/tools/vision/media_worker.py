@@ -700,9 +700,11 @@ def charge_of(c):
     if f == "GIF":
         return {"look": b + px * 4 + CHARGE_SLACK, "pixel": b + px * 4 + px * 4 + CHARGE_OUT + CHARGE_SLACK}
     if f == "WEBP":
-        canvases = (2 if c.get("animated") else 1) * px * 4  # the animation decoder keeps the current and the previous canvas
-        work = px * 4  # libwebp's working buffer (an estimate)
-        return {"look": b + canvases + work + CHARGE_SLACK, "pixel": b + canvases + work + px * 4 + CHARGE_OUT + CHARGE_SLACK}
+        # Pillow decodes every WebP with libwebp's animation decoder: the canvases, the frame and the image
+        # are all alive at once (16.0 B a pixel, charge_peak.py), and the file is held twice. A pixel call
+        # peaks at the same load.
+        load = 4 * px * 4
+        return {"look": 2 * b + load + CHARGE_SLACK, "pixel": 2 * b + load + CHARGE_OUT + CHARGE_SLACK}
     raise MediaError(UNSUPPORTED)
 
 
@@ -728,11 +730,16 @@ def charge_fields(raw):
         raise MediaError(UNSUPPORTED) from e
 
 
-# the largest pixel call any legal image can need: a progressive CMYK JPEG at the side limit, 32 MiB of file
-LARGEST_PIXEL_CHARGE = charge_of({"kind": "image", "format": "JPEG", "width": a.max_side, "height": a.max_side, "file_bytes": a.max_bytes,
-                                  "progressive": True, "components": 4})["pixel"]
+# the largest pixel call a legal image needs: a WebP or progressive CMYK JPEG at the side limit, 32 MiB file
+LARGEST_PIXEL_CHARGE = max(charge_of({"kind": "image", "format": "JPEG", "width": a.max_side, "height": a.max_side, "file_bytes": a.max_bytes,
+                                      "progressive": True, "components": 4})["pixel"],
+                           charge_of({"kind": "image", "format": "WEBP", "width": a.max_side, "height": a.max_side, "file_bytes": a.max_bytes})["pixel"])
 
-_leases = {"by_id": {}, "charged": 0, "lock": threading.Lock()}
+# `charged`: bytes the calls in flight hold; `replying`: of them, calls already sending their answers.
+_leases = {"by_id": {}, "charged": 0, "replying": 0, "lock": threading.Lock()}
+_leases["cond"] = threading.Condition(_leases["lock"])
+# The longest a call that does not fit its lease waits for sending calls to give their charges back.
+LEASE_GIVE_WAIT_S = 5.0
 
 
 def memory_max():
@@ -765,34 +772,57 @@ def lease_set(lease_id, w=None, end=False):
         if end:
             _leases["by_id"].pop(lease_id, None)
         elif w is not None:
-            _leases["by_id"].setdefault(lease_id, {"w": 0, "charged": 0})["w"] = int(w)
+            _leases["by_id"].setdefault(lease_id, {"w": 0, "charged": 0, "replying": 0})["w"] = int(w)
 
 
-def lease_take(lease_id, w, charge):
-    """Charge a call to its lease: True when it fits the lease's W and the container's limit less its idle line and what is charged
-    already; False (nothing charged) when it does not. Never waits."""
+def lease_take(lease_id, w, charge, until=None):
+    """Charge a call to its lease: True when it fits the lease's W and the container's limit, else False.
+    A call that fits after the sending calls give back waits for them, up to LEASE_GIVE_WAIT_S and `until`."""
     mx = memory_max()
     room = None if mx is None else mx - (a.idle_mib << 20)
-    with _leases["lock"]:
-        l = _leases["by_id"].setdefault(lease_id, {"w": 0, "charged": 0})
-        l["w"] = int(w)
-        if l["charged"] + charge > l["w"] or (room is not None and _leases["charged"] + charge > room):
-            return False
-        l["charged"] += charge
-        _leases["charged"] += charge
-        return True
+    stop = time.monotonic() + LEASE_GIVE_WAIT_S
+    if until is not None:
+        stop = min(stop, until)
+    with _leases["cond"]:
+        while True:
+            l = _leases["by_id"].setdefault(lease_id, {"w": 0, "charged": 0, "replying": 0})
+            l["w"] = int(w)
+            if l["charged"] + charge <= l["w"] and (room is None or _leases["charged"] + charge <= room):
+                l["charged"] += charge
+                _leases["charged"] += charge
+                return True
+            after = l["charged"] - l.get("replying", 0) + charge <= l["w"] and (room is None or _leases["charged"] - _leases["replying"] + charge <= room)
+            left = stop - time.monotonic()
+            if not after or left <= 0:
+                return False
+            _leases["cond"].wait(left)
 
 
-def lease_give(lease_id, charge):
+def lease_replying(lease_id, charge):
+    """Marks the call holding `charge` as sending its answer: waiting calls may wait for it."""
     with _leases["lock"]:
+        _leases["replying"] += charge
+        l = _leases["by_id"].get(lease_id)
+        if l is not None:
+            l["replying"] = l.get("replying", 0) + charge
+
+
+def lease_give(lease_id, charge, replying=False):
+    """A replying call's charge goes back, and the calls that wait for room are told."""
+    with _leases["cond"]:
         _leases["charged"] -= charge
         l = _leases["by_id"].get(lease_id)
         if l is not None:
             l["charged"] -= charge
+        if replying:
+            _leases["replying"] -= charge
+            if l is not None:
+                l["replying"] = l.get("replying", 0) - charge
+        _leases["cond"].notify_all()
 
 
 class OverLease(Exception):
-    """A call that does not fit its lease (or the container's limit): answered at once with its charge, never waited for."""
+    """A call that does not fit its lease (or the container's limit): answered at once with its charge."""
 
     def __init__(self, charge):
         super().__init__("the call's charge %d does not fit its lease" % charge)
@@ -1384,7 +1414,18 @@ def answer(s, n, t0, pixel_lane, req):
     fetching = False
     raw_held = 0
     stepped = False  # the call's raw part (if any) read: the next bytes on the connection are the next call's
-    lease_id, charged = None, 0
+    lease_id, charged, replying = None, 0, False
+
+    def reply_starts():
+        """The call's answer is about to be sent: its charge goes back when the send ends."""
+        nonlocal replying
+        if charged and not replying:
+            replying = True
+            lease_replying(lease_id, charged)
+
+    def send(hdr, data=b""):
+        reply_starts()
+        send_frame(s, hdr, data)
     try:
         call = json.loads(body)
         body = None  # the call is its parsed form from here on
@@ -1422,7 +1463,7 @@ def answer(s, n, t0, pixel_lane, req):
                     return False
                 stepped = True
                 raise OverLease(raw_part)
-            if not lease_take(lease_id, w, claim):
+            if not lease_take(lease_id, w, claim, deadline):
                 if isinstance(raw_part, int) and raw_part > 0 and not discard(s, raw_part):
                     return False
                 stepped = True
@@ -1456,7 +1497,7 @@ def answer(s, n, t0, pixel_lane, req):
             if "pixels" not in call:
                 raise MediaError("this connection's call is not a pixels call")
             hdr, pixels = pixels_call(call, gone=lambda: client_gone(s))
-            send_frame(s, {"ok": True, "image": hdr}, memoryview(pixels).cast("B"))
+            send({"ok": True, "image": hdr}, memoryview(pixels).cast("B"))
             return True
         if "fetch" in call:
             # a fetch-only call (the lend's URL path): the URL's bytes, on a fetch slot, no decode and no check; the front-end then
@@ -1465,7 +1506,7 @@ def answer(s, n, t0, pixel_lane, req):
                 raise Dropped("its deadline passed while it waited for a download slot")
             fetching = True
             got = fetch(call["fetch"], deadline=deadline, gone=lambda: client_gone(s))
-            send_frame(s, {"ok": True, "bytes": len(got)}, got)
+            send({"ok": True, "bytes": len(got)}, got)
         elif "plan" in call:
             raw = None
             record = call.get("plan")
@@ -1485,12 +1526,12 @@ def answer(s, n, t0, pixel_lane, req):
             lane = None
             # the front-end took room for the bytes before it sent the call and reads them at once; a reader that stalls is cut at
             # the socket's bound (--max-call-s for the whole send; TCP_USER_TIMEOUT for a peer gone), and the fetch slot is freed
-            send_frame(s, {"ok": True, "image": hdr}, data)
+            send({"ok": True, "image": hdr}, data)
         elif "pixels" in call:  # a PIXELS call that did not say so first (its JSON's first keys): the PLAN lane
             enter(_decode, s, deadline, req)
             lane = _decode
             hdr, pixels = pixels_call(call, gone=lambda: client_gone(s))
-            send_frame(s, {"ok": True, "image": hdr}, memoryview(pixels).cast("B"))
+            send({"ok": True, "image": hdr}, memoryview(pixels).cast("B"))
             pixels = None
         elif "videos" in call:
             enter(_decode, s, deadline, req, long=True)
@@ -1502,7 +1543,7 @@ def answer(s, n, t0, pixel_lane, req):
             except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
                 log("video error:", repr(e))
                 raise MediaError("the video could not be processed") from e
-            send_frame(s, {"ok": True, "videos": videos})
+            send({"ok": True, "videos": videos})
         else:
             # a whole request (an engine of protocol version 7, the encoder container): its images, URLs included, read in turn in its
             # decode slot, as before the lanes
@@ -1511,14 +1552,14 @@ def answer(s, n, t0, pixel_lane, req):
             count = 0
             for item in handle(call):
                 count += 1
-                send_frame(s, {"ok": True, "image": item[0]}, memoryview(item[1]).cast("B"))
+                send({"ok": True, "image": item[0]}, memoryview(item[1]).cast("B"))
                 item = None
-            send_frame(s, {"ok": True, "images": count})
+            send({"ok": True, "images": count})
     except ClientGone:
         raise
     except OverLease as e:
         log("over_lease:", e)
-        send_frame(s, {"ok": False, "code": "over_lease", "charge": e.charge, "error": str(e)})
+        send({"ok": False, "code": "over_lease", "charge": e.charge, "error": str(e)})
         return stepped
     except Dropped as e:
         log("call dropped:", e)
@@ -1526,13 +1567,14 @@ def answer(s, n, t0, pixel_lane, req):
     except (ConnectionError, socket.timeout):  # the peer gone, or a send or read past the socket's bound: the connection ends (an
         return False                           # error frame now would land in the middle of a frame)
     except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+        reply_starts()
         error_frame(s, e)
         if not stepped:
             # its JSON did not parse, or failed before its raw part was read: what follows cannot be told from the next call
             return False
     finally:
         if charged:
-            lease_give(lease_id, charged)
+            lease_give(lease_id, charged, replying)
         if fetching:
             _fetch.release(req)
         if lane is not None:

@@ -1103,6 +1103,24 @@ fn over_lease(h: &Value) -> Option<u64> {
     (h.get("code").and_then(Value::as_str) == Some("over_lease")).then(|| h.get("charge").and_then(Value::as_u64).unwrap_or(u64::MAX))
 }
 
+/// The log line for an over_lease first look: "a charge bug" only if the worker's charge exceeds the claim.
+fn first_look_over_lease_line(claim: u64, asked: u64) -> String {
+    if asked > claim {
+        format!("media worker: a first look over its lease (claimed {claim}, the worker's charge {asked}): a charge bug; asked again")
+    } else {
+        format!("media worker: a first look found its lease full (claimed {claim}, the worker's charge {asked}); asked again")
+    }
+}
+
+/// The error for an over_lease pixel call (image `k`, 1-based), worded as `first_look_over_lease_line`.
+fn pixel_over_lease_error(k: u32, claim: u64, asked: u64) -> String {
+    if asked > claim {
+        format!("image {k}: the media worker's charge ({asked} bytes) is over the request's lease (a charge bug)")
+    } else {
+        format!("image {k}: the request's lease had no room for the media worker's call ({asked} bytes)")
+    }
+}
+
 /// The PLAN of one image, as a request of its own.
 #[cfg(test)]
 async fn plan_one(workers: &Workers, record: &Value, side: u64, timeout: Duration) -> Result<Planned, String> {
@@ -1146,10 +1164,9 @@ async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Valu
     Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: (!data.is_empty()).then_some(data), raw_len: raw_n, pixel_charge: 0 })
 }
 
-/// `plan_for` under the request's lease (protocol 9): an inline image's first look is charged by its header
-/// (charge.rs), the lease's W grown to cover two such calls on one worker before it goes; a URL image is fetched first (a fetch-only
-/// call, F grown by 32 MiB for it, then what came), its header read from the bytes, and checked as raw bytes with its exact charge.
-/// A worker's over_lease answer (a charge bug) grows W to its charge and the call goes once more.
+/// `plan_for` under the request's lease: an inline image's first look is charged by its header (charge.rs)
+/// and W is grown to cover the two largest calls on a worker; a URL image is fetched first, then checked as
+/// raw bytes. A worker's over_lease answer grows W to its charge and the call goes once more.
 #[allow(clippy::too_many_arguments)]
 async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Value>>, i: usize, side: u64, timeout: Duration, l: &crate::lease::Lease, grow: Option<&ImageHeld>) -> Result<Planned, String> {
     use crate::charge::{charge_of, fields_of};
@@ -1208,8 +1225,11 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
     }
     let c = charge_of(&fields);
     let mut claim = c.look;
+    // W covers the largest looks that can run at once on a worker (CALLS_PER_WORKER), as they are known
+    let at_once = CALLS_PER_WORKER.min(recs.len()).max(1);
     for attempt in 0..2 {
-        l.need_w(2 * claim).await?;
+        l.need_looks(i, claim, at_once).await?;
+        let _slot = l.look_slot(claim).await;
         let owned;
         let (named, raw) = match (&fetched, raw_n) {
             (Some(b), _) => {
@@ -1225,7 +1245,7 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
         let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: lease(l), charge: Some(claim) };
         let (h, _) = workers.call(load, &call, raw, timeout, MAX_IMAGE_BYTES).await?;
         if let Some(asked) = over_lease(&h) {
-            eprintln!("media worker: a first look over its lease (claimed {claim}, the worker's charge {asked}): a charge bug; asked again");
+            eprintln!("{}", first_look_over_lease_line(claim, asked));
             if attempt == 0 {
                 claim = claim.max(asked);
                 continue;
@@ -1433,7 +1453,7 @@ impl PulledImages {
         let (h, data) = self.workers.call(&self.load, &call, raw, self.timeout, PATCH_BYTES * MAX_PATCHES).await?;
         if let Some(asked) = over_lease(&h) {
             // after the SUBMIT the lease never grows: a charge bug ends the request at once
-            return Err(format!("image {}: the media worker's charge ({asked} bytes) is over the request's lease (a charge bug)", k + 1));
+            return Err(pixel_over_lease_error(k + 1, p.pixel_charge, asked));
         }
         let held_mem = self.mem.as_ref().map(|m| m.lend(data.len()));
         if h.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -1850,6 +1870,20 @@ impl EncodeRequest<'_> {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_over_lease_answer_is_a_charge_bug_only_for_a_real_mismatch() {
+        let (claim, more) = (35_670_622u64, 35_670_623u64);
+        assert!(first_look_over_lease_line(claim, more).contains("a charge bug"), "a worker's charge over the claim is a charge bug");
+        assert!(pixel_over_lease_error(2, claim, more).contains("a charge bug"), "the same for a pixel call");
+        for asked in [claim, claim - 1] {
+            let line = first_look_over_lease_line(claim, asked);
+            assert!(!line.contains("charge bug"), "a worker that asks the claim itself is no charge bug: {line}");
+            assert!(line.contains(&claim.to_string()) && line.contains("asked again"), "the line still names the claim and the retry: {line}");
+            let e = pixel_over_lease_error(2, claim, asked);
+            assert!(!e.contains("charge bug") && e.starts_with("image 2:"), "{e}");
+        }
+    }
 
     /// A request over the engine's largest lease is too large (413, DeepSeek's "Request Too Large"), a request error all the same.
     #[test]
