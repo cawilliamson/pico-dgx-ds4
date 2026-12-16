@@ -207,7 +207,7 @@ bytes) or, for `tiered` and `max`, a ghost: the conversation says "on the SSD", 
 return takes a ghost back with no read when nobody used it; a ghost something took is read from the four SSDs and exchanged
 (about 0.46 ms a piece, measured on a test build of the split cache). An eviction takes clean pieces first; admission counts the cache at rest whether its images exist or not, and a
 consumer that is still short has what it lacks imaged in its own pause, then takes it. A conversation is imaged when its request
-ends, in the pause that end makes (at most 32 units; the rest at the following ends and arrivals), and by an idle command when
+ends, in the pause that end makes (at most 32 units; the rest at the following ends and between decoding runs), and by an idle command when
 nothing is in flight. Nothing is done for the store during a decoding run. The modes, options, log lines and STATS fields are in [split.md](split.md).
 
 ## Long prompts

@@ -629,6 +629,11 @@ int Model::vision_span_state(int key, int span, double* ms) const {
 
 void Model::vision_drain(int key) { d_->vit_drain(key); }
 
+bool Model::vision_busy() const {
+  std::lock_guard<std::mutex> l(d_->vit.mu);
+  return !d_->vit.inflight.empty();
+}
+
 uint8_t* Model::Impl::out_place(int slot, size_t off) {
   return static_cast<uint8_t*>(vit.area) + Model::vision_out_off() + (size_t)slot * Model::kVitOutSlotBytes + off;
 }

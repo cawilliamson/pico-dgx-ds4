@@ -383,6 +383,7 @@ class Model {
   // (VitStatus kVitVote). *ms: its time on the worker
   int vision_span_state(int key, int span, double* ms = nullptr) const;
   void vision_drain(int key = 0);  // until no image of flight `key` (0: of any) is queued or running beside decode
+  bool vision_busy() const;
   // Two or more whole images of flight `key` in one command, two in flight (vit::run_overlapped: each image's compute on its slot's
   // stream in its own work area, every gather on one comm stream in one order every rank computes from the images alone), the same
   // call on every rank. Each image's span is byte-equal to its vision_run. Rank 0 passes each image's pixels (pixels[i]), the others

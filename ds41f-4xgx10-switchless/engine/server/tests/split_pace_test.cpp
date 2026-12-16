@@ -1,5 +1,6 @@
 // split_pace.h against a table of cases (host only, no GPU). Built with -DPICO_OLD_RULES the engine that never asks: every row that
 // needs a demotion, a drop or a level fails there.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -305,6 +306,66 @@ int main() {
     il::State s;
     s.decoders = true, s.reader = true, s.owed_ms = owed_left(152, 2833, false);
     check(il::next(s) == il::Next::Piece, "red (control: Decode): the debt settled by a long run, the reader reads the next piece");
+  }
+  {
+    char m[200];
+    Quiet q;
+    q.flying = true, q.queued = true, q.begun = true;
+    std::snprintf(m, sizeof m, "red: a reader that waits for its pixels does not keep the writer out: %d [0]", (int)quiet_write(q));
+    check(quiet_write(q), m);
+    Quiet u;
+    u.flying = true, u.queued = true;
+    std::snprintf(m, sizeof m, "red: nor a queued prompt the scheduler could not begin: %d [0]", (int)quiet_write(u));
+    check(quiet_write(u), m);
+    std::snprintf(m, sizeof m, "red: decoders between two runs with a conversation at rest unwritten: one copy: %d [0]", (int)gap_copy_due(true, false, false, 1.0));
+    check(gap_copy_due(true, false, false, 1.0), m);
+    Quiet e = q, w = q, r = q, s = q;
+    e.encoding = true, w.reader_woke = true, r.ready = true, s.submit = true;
+    {
+      int units = kRestUnits;
+      double worst = 0;
+      for (int i = 0; i < 10; ++i) {
+        const double ms = 0.62 * units;
+        if (i >= 3) worst = std::max(worst, ms);
+        units = gap_units(units, units, ms);
+      }
+      std::snprintf(m, sizeof m, "red: a slow drive: from the fourth gap on a copy takes at most 2.5 ms: %.1f ms [19.8]", worst);
+      check(worst <= 2.5 && units == kGapUnitsMin, m);
+      for (int i = 0; i < 4; ++i) units = gap_units(units, units, 0.0625 * units);
+      check(units == kRestUnits, "on the fast drive it is 32 again after three copies");
+      check(gap_units(32, 32, 2.0) == 32 && gap_units(8, 3, 0.2) == 8, "a usual copy, or one with little to write, changes nothing");
+    }
+    check(writer_yields(true, true, false), "red: a change's poll is due: the writer ends its pass [goes on]");
+    check(writer_yields(false, false, true), "red: an image request's lease can be granted: the same [goes on]");
+    check(!writer_yields(true, false, false) && !writer_yields(false, true, false), "a poll not due yet, or no change in flight: the writer writes on");
+    check(!quiet_write(e), "the encoder has an image of a waiting reader in flight: no write");
+    check(!quiet_write(w), "a reader's wait just ended: no write");
+    check(!quiet_write(r), "a request admitted and not begun: no write");
+    check(!quiet_write(s), "a SUBMIT in the io queue: no write");
+    check(!gap_copy_due(true, true, false, 1.0), "never between a prompt's chunks: no gap copy while a prompt computes");
+    check(!gap_copy_due(true, false, true, 1.0), "the gap had its copy: no second");
+    check(!gap_copy_due(true, false, false, 0.1), "0.1 s after the last copy: none (kRideMs)");
+    check(!gap_copy_due(false, false, false, 1.0), "no decoder waits for its next run: no gap copy");
+  }
+  {
+    char m[200];
+    check(end_units(false, 32, 4) == 32, "no image beside decode: the copy at a request's end has the whole budget, whatever the last one beside the encoder allowed");
+    std::snprintf(m, sizeof m, "red: beside the encoder the copy takes what the last one there allowed (8 of 32): %d [32]", end_units(true, 32, 8));
+    check(end_units(true, 32, 8) == 8 && end_units(true, 32, 32) == 32 && end_units(true, 16, 32) == 16, m);
+    int u = kRestUnits;
+    for (int i = 0; i < 100; ++i) u = gap_units(u, u, 1.97 * u / 32);
+    check(u == kRestUnits, "the measured copies beside the encoder (1.97 ms for 32 units) never reduce the next one's units");
+    u = kRestUnits;
+    double worst = 0;
+    for (int i = 0; i < 10; ++i) {
+      const double ms = 0.62 * u;
+      if (i >= 3) worst = std::max(worst, ms);
+      u = gap_units(u, u, ms);
+    }
+    std::snprintf(m, sizeof m, "red: a slow drive beside the encoder: from the fourth copy at most 2.5 ms, not under %d units: %.1f ms, %d units [19.8, 32]", kGapUnitsMin, worst, u);
+    check(worst <= 2.5 && u == kGapUnitsMin, m);
+    for (int i = 0; i < 4; ++i) u = gap_units(u, u, 0.0625 * u);
+    check(u == kRestUnits, "and 32 again after three fast copies");
   }
   std::printf("%d cases, %d failed\n", g_n, g_bad);
   return g_bad ? 1 : 0;

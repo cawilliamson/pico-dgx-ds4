@@ -16,6 +16,7 @@
 
 #include "comm/host_gather.h"
 #include "common/alloc_seal.h"
+#include "common/stream_prio.h"
 #include "model/pool_rules.h"
 #include "model/quarter_map.h"
 #include "model/spec.h"
@@ -289,7 +290,9 @@ class EngineDev : public StoreDev {
 
   void prepare() {
     if (qbuf) return;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&sg, cudaStreamNonBlocking));
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sg, cudaStreamNonBlocking, streamprio::stream_prios(lo, hi).imager));
     end_evs.make("image ends", cudaEventDisableTiming, 64);  // image_end's events until image_done reads them, reused (ev_pool.h)
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_m, cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc(&gq, qm::kDiskBytes));

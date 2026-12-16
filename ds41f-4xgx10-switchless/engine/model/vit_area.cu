@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "common/alloc_seal.h"
+#include "common/stream_prio.h"
 #include "comm/collectives.h"
 #include "model/impl.h"
 #include "vision/vit_overlap.h"
@@ -185,7 +186,9 @@ void Model::set_vision(const vit::DevWeights* w) {
     CUDA_CHECK(cudaEventCreateWithFlags(&I.vit.join_ev, cudaEventDisableTiming));
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-    for (auto& s : I.vit.vs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    // the in-place encoder's compute streams are at the encoder's
+    // level; nothing decodes while a unit runs here
+    for (auto& s : I.vit.vs) CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, streamprio::stream_prios(lo, hi).encoder));
     CUDA_CHECK(cudaStreamCreateWithPriority(&I.vit.vcomm, cudaStreamNonBlocking, hi));
     // every kernel the encoder and its gathers launch, loaded now: CUDA loads a kernel at its first launch (lazy loading), and a load
     // may serialize kernel execution, so none may first be launched inside a unit beside a spinning gather (a

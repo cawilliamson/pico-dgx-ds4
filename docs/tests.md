@@ -72,7 +72,10 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `vit_sched_test` | What an image costs on the four ranks; the next unit of a pixel request. |
 | `vit_slots_test` | The encoder's output slots beside decode: a randomized run of the engine and the worker. |
 | `wait_note_test` | What a request that waits for memory says, and when; the protocol versions that get the frame. |
+| `wiring_test` | The lines that make the engine use what its other host tests prove, read from the sources: every stream is made at a named priority (the store's image stream at the main stream's level), the copy at a request's end asks for the encoder's state, the burst's, the loan's, the limits' and the writer's wiring in `serve.cpp`, the encoder's one start vote. `serve_wiring_mutations.sh` puts each defect into a copy of the tree and requires this test to fail on it. |
 | `win_snaps_test` | Which window snapshots a session keeps, and its fork point. |
+
+The source-reading rows of `preload_test` and `wiring_test` are held by `preload_mutations.sh` and `serve_wiring_mutations.sh`: each puts a defect into a copy of the tree and requires the test to fail on it (run both after any change to those rows).
 
 Source scans and self-tests of the GPU tests' own judgement (Python, no GPU): `hot_path_selftest.py` (what stands on a request's
 path in `serve.cpp`, `cmd.cpp`, `cmd.h`), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,

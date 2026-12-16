@@ -473,9 +473,8 @@ struct StatsFrame {
   uint64_t encode_equiv_us_total;
   // image memory lent per request (protocol 9): the open leases, their bytes (F + E + W granted), the asks that wait, tenant 2's groups
   uint64_t leases_open, lease_bytes, lease_asks_waiting, lease_groups;
-  // the SSD copies made in pauses that existed (server/split_pace.h, reclaim.h copy_need): at requests' ends and arrivals (rest_*) and for a
-  // consumer that was short and found only cache with no copy (take_*): the pauses that wrote something, the units they wrote, the time they
-  // added in all, and the longest one, microseconds. Nothing is written during a decoding run.
+  // the SSD copies made in pauses (rest_*) and for short consumers (take_*): the pauses that wrote
+  // something, their units, the time they added, the longest. Nothing is written during a decoding run.
   uint64_t rest_copies_total, rest_copy_units_total, rest_copy_us_total, rest_copy_max_us;
   uint64_t take_copies_total, take_copy_units_total, take_copy_us_total, take_copy_max_us;
 };

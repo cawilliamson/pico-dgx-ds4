@@ -53,6 +53,11 @@ target_link_libraries(start_vote_test PRIVATE pthread)
 add_executable(stream_prio_test tests/stream_prio_test.cpp)
 target_include_directories(stream_prio_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# the wiring: the lines that make the engine use the functions its host tests prove (host only)
+add_executable(wiring_test tests/wiring_test.cpp)
+target_compile_definitions(wiring_test PRIVATE ENGINE_SRC="${CMAKE_SOURCE_DIR}")
+target_include_directories(wiring_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # server/memlimit.h: the helper's lines and the borrowers' limits (host only)
 add_executable(memlimit_test tests/memlimit_test.cpp)
 

@@ -112,7 +112,7 @@ once: while one image's gathers are on the ring, the other image computes.
 - **The launch window.** Beside decode the worker queues the step of gather p only after gather p - 8 (p - 16 in two chunks) has landed: the host never queues more than two blocks of launches ahead of the GPU, so decode's launches do not wait behind a
   long queue; in place there is no window.
 - **The encoder's compute is in the primary context at the least priority on every SM; its gathers are in the 8-SM green context** (at most 8 blocks, one a SM). Decode's main stream is one priority level above the encoder's
-  (`common/stream_prio.h`): it was the default priority, equal to the encoder's, before the stream priorities were set. `DSGB10_VIT_COMPUTE=green` puts the compute back in the green context. A single image beside decode gathers on the green stream through events.
+  (`common/stream_prio.h`): it was the default priority, equal to the encoder's, before the stream priorities were set. `DSGB10_VIT_COMPUTE=green` puts the compute back in the green context. The store's image stream (the SSD copies' quarters and sums) is at the main stream's level, not the encoder's: the engine thread waits for it with the decoders stopped. The in-place encoder's compute streams stay at the encoder's level (nothing decodes while they run). The start line prints every level (`model: stream priorities: ...`). A single image beside decode gathers on the green stream through events.
 - **Not yet priced:** `server/vit_sched.h` `EncCost` prices an image at its unchunked in-place time (the safe side: units are sized by it, and a chunked lone image is faster); pricing the budget rows at the measured chunk factor waits for the engine run.
 
 ### Pulled images in the store (protocol version 8)

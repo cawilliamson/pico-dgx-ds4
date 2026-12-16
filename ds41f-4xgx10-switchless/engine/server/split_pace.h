@@ -198,13 +198,42 @@ inline bool ride_due(Mode mode, int64_t ready, const Marks& m, bool pending, dou
 #endif
 }
 
+// ---- the writer in a quiet pass and in a gap between two decoding runs ----
+// A pass the scheduler found empty. The writer may run unless the encoder has an image in flight, a
+// reader's wait just ended, a request is admitted and not begun, or a SUBMIT waits.
+struct Quiet {
+  bool flying = false, queued = false, begun = false, front_waits_pool = false;
+  bool encoding = false, reader_woke = false, ready = false, submit = false;
+};
+inline bool quiet_write(const Quiet& q) { return !q.encoding && !q.reader_woke && !q.ready && !q.submit; }
+// Whether the writer ends its pass for the store's own steps: a tenant's change is due to be polled, or the
+// loop would grant or admit an image request now.
+inline bool writer_yields(bool change_active, bool poll_due, bool lease_due) { return (change_active && poll_due) || lease_due; }
+// The copy in a gap between two decoding runs: decoders wait for their next run, no prompt computes, not
+// yet in this gap, and not within kRideMs of the last one.
+inline bool gap_copy_due(bool decoders, bool prompt_computes, bool copied_this_gap, double since_last_s) {
+  return decoders && !prompt_computes && !copied_this_gap && since_last_s >= kRideMs / 1e3;
+}
+
 // ---- the copy at a request's end ---------------------------------------------------------------------------------------------
 // kRestUnits: the most units (a cache piece's quarter or a window bookmark's slice is one, an end bookmark's two) the command of a request's end
 // images for the conversation that just came to rest; every rank waits for its own image stream before the command ends. What the conversation
 // did not need of it goes, in a second command of the same pause, to the least recently used other conversation at rest that still has units
 // without a copy (a long conversation's remainder is written over the following ends, and by the idle engine).
 constexpr int kRestUnits = 32;
+// The units the next copy in a gap may write, from the last one's: over 2.5 ms half as many (never under
+// 4); under 1.5 ms with the whole budget written, twice as many, up to 32.
+constexpr int kGapUnitsMin = 4;
+inline int gap_units(int units, int wrote, double ms) {
+  if (ms > 2.5) return std::max(kGapUnitsMin, units / 2);
+  if (ms < 1.5 && wrote >= units) return std::min(kRestUnits, units * 2);
+  return units;
+}
 inline int rest_leftover(int budget, int done) { return done >= budget ? 0 : budget - (done > 0 ? done : 0); }
+// The units the copy at a request's end writes. Beside the image encoder its launches share the SMs with
+// the encoder's grids, so it takes the units the last copy beside it allowed; the rest goes to the gap
+// copy, the idle writer and the next end.
+inline int end_units(bool beside_encoder, int budget, int beside_units) { return beside_encoder ? std::min(budget, beside_units) : budget; }
 
 // The pieces a ride queues: `pieces` normally, kRideRaised under the low mark (the pool is short: the imager must outrun the takers)
 inline int ride_pieces(int64_t ready, const Marks& m, int pieces = kRidePieces, bool waiter = false) {

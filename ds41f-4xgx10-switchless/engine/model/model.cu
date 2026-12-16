@@ -302,13 +302,14 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   const streamprio::Prios sp = streamprio::stream_prios(pri_lo, pri_hi);
   CUDA_CHECK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, sp.main));
   if (rank == 0)
-    std::printf("model: stream priorities: the device's range is [%d, %d] (least, greatest); the encoder %d, the main stream %d%s, the side streams %d\n", pri_lo, pri_hi, sp.encoder, sp.main,
-                sp.above() ? " (above the encoder)" : " (NO level above the encoder: it cannot yield to decode)", sp.side);
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sr, cudaStreamNonBlocking, pri_hi));
+    std::printf("model: stream priorities: the device's range is [%d, %d] (least, greatest); the encoder (beside decode and in place) %d, the main stream %d%s, the store's image stream %d, the side streams %d%s\n",
+                pri_lo, pri_hi, sp.encoder, sp.main, sp.above() ? " (above the encoder)" : " (NO level above the encoder: it cannot yield to decode)", sp.imager, sp.side,
+                sp.side_shares_main() ? " (the main stream's level: their small kernels no longer go ahead of its queued GEMV CTAs)" : "");
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, sp.side));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, sp.side));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sr, cudaStreamNonBlocking, sp.side));
   if (opt.l2pf) {
-    CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, sp.side));
     l2s = dalloc<dsk::L2pfState>(1);
     if (const L2pfSkip& k = l2pf_skip(); k.hi >= k.lo && rank == 0)
       std::printf("model: the L2 prefetch skipped in steps of %d to %d rows, windows%s%s%s%s (DSGB10_L2PF_SKIP, a test control)\n", k.lo, k.hi,

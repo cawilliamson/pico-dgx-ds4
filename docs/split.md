@@ -55,9 +55,15 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
 - **At a request's end.** The conversation has come to rest: the pause that end makes carries one more command that images what the
   conversation has no copy of, at most 32 units (a chunk's quarter or a window bookmark's slice is one, an end bookmark's two), and
   every Spark waits for its own image stream before the command ends. What the conversation did not need of the 32 goes to the
-  conversation that has waited longest. An arrival's admission does the same for what earlier ends left.
+  conversation that has waited longest. Beside the image encoder (images queued or running on it, or a reader waiting for one or for an output slot) the copy takes the units
+  the last copy beside it allowed, as the copy between two decoding runs does: halved over 2.5 ms (never under 4), doubled under 1.5 ms
+  up to 32; it is never skipped, so a conversation is written when it rests, and what it leaves goes to the gap copy and the next ends.
+- **Between two decoding runs.** While requests decode, the gap between two of their runs carries one such command for what earlier
+  ends left: at most 32 units of the conversation that has waited longest, once a gap and at most every 250 ms, and never while a
+  prompt is being read or its images encoded. A copy that took over 2.5 ms halves the next one's units (never under 4).
 - **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` pieces
-  (16), back to back.
+  (16), back to back. The same runs while the requests present only wait (for their images, or for memory) and nothing can be
+  computed for them.
 - **For a consumer that is short.** A request, a tenant or a window that lacks chunks after the free ones, the clean ones and the
   idle lines has what it lacks imaged, from the conversations at rest that waited longest, in its own pause; then it takes
   the chunks. The copy counts the chunks it makes takeable, not the pieces it images (a chunk a fork shares with its base is given only
@@ -116,7 +122,7 @@ the request's begin, back to back.
 - STATS (and so the dashboard's tooltips): `ghost_numbers`, `split_pieces_total` (pieces marked), `revives_total` (ghosts taken
   back with no read), `returns_read_total` (returns that read the SSDs), `conv_split`, `split_deferred_total`,
   `clean_numbers`, `image_pending`, `image_waits_total`, `split_reader_waits_total`, and the copies made in pauses:
-  `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and arrivals) and the
+  `rest_copies_total`, `rest_copy_units_total`, `rest_copy_us_total`, `rest_copy_max_us` (at requests' ends and between decoding runs) and the
   same four `take_...` for consumers that were short (`split_rides_total` stays 0: nothing rides a run).
 - The dashboard: CONVERSATIONS counts conversations whose piece is only on the SSDs; CONTEXT CACHE's tooltip says how many GiB of
   free chunks still hold a ghost's bytes; the CACHE chart and CACHE HITS tile split prompt tokens into memory and SSD, and

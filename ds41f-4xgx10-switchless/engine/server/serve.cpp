@@ -965,7 +965,7 @@ class Server {
       init_split_marks(ps.number_bytes ? (int64_t)(room / ps.number_bytes) : 0);
       if (o.imager) {
         std::printf("serve: kv split %s: a conversation's blocks are written to each Spark's SSD as quarters when its request ends (at most %d units in that pause, "
-                    "the rest at the following ends and arrivals), by the idle engine (%d pieces a command), and for a consumer that is short (what it lacks, in its own "
+                    "the rest at the following ends and between decoding runs), by the idle engine (%d pieces a command), and for a consumer that is short (what it lacks, in its own "
                     "pause); nothing is written during a decoding run. They are then %s; a return takes them back when nobody used them, else reads the quarters "
                     "(--ssd-flush-s is the least time between two checkpoints while nothing runs; it starts no write of its own)\n",
                     o.kv_split_mode == 0 ? "off" : o.kv_split_mode == 1 ? "tiered" : "max", splitpace::kRestUnits, o.kv_split_budget,
@@ -1070,7 +1070,6 @@ class Server {
       if (!ready_.empty()) {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
-        if (!flying_.empty() || !rot_.empty()) rest_copy(0);  // the run ended for this arrival: what earlier ends left without a copy is written in this pause (an idle engine has imager_tick)
         admit(std::move(rq));
       } else if (!wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
                  pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0) {
@@ -2888,6 +2887,7 @@ class Server {
         owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true);
         break;
       case il::Next::Idle:
+        if (o_.imager) imager_tick(true);
         idle_wait();  // the front long prompt waits for a slot: wait for a request or a release
         break;
     }
@@ -4913,6 +4913,7 @@ class Server {
   // their order, those whose turn is over last. The turn rule (o_.turn_rule) takes the request longest without
   // a token first, ends a turn after the steps turns::turn_steps gives, and puts every request back in that order.
   void run() {
+    gap_copied_ = false;
     const int forced_steps = force_steps_;  // a burst's decode step (loop): asked for this run only
     force_steps_ = 0;
     pass_queued_ = false;  // set by this pass's enqueue of a resume in pieces; read by this run's pause_wanted only
@@ -5645,14 +5646,15 @@ class Server {
   }
   double held_at_ = 0;
   std::string held_said_;
-  // The SSD copies made in pauses, once a minute when any was made since the last line: at requests' ends (rest_copy) and for consumers that were
+  // The SSD copies made in pauses, once a minute when any was made since the last line: at requests' ends and in gaps between decoding runs
+  // (rest_copy) and for consumers that were
   // short (rest_cache_copy): how many, their units, and the pause each added (mean and longest).
   uint64_t copies_said_ = 0;
   void copies_line() {
     const uint64_t n = rest_copies_ + take_copies_;
     if (n == copies_said_) return;
     copies_said_ = n;
-    std::printf("serve: SSD copies in pauses: %llu at requests' ends (%llu units, mean %.2f ms, longest %.2f ms); %llu for consumers that were short (%llu units, mean %.2f ms, "
+    std::printf("serve: SSD copies in pauses: %llu at requests' ends and between decoding runs (%llu units, mean %.2f ms, longest %.2f ms); %llu for consumers that were short (%llu units, mean %.2f ms, "
                 "longest %.2f ms)\n", (unsigned long long)rest_copies_, (unsigned long long)rest_units_, rest_copies_ ? rest_copy_ns_ / 1e6 / rest_copies_ : 0.0, rest_copy_max_ns_ / 1e6,
                 (unsigned long long)take_copies_, (unsigned long long)take_copy_units_, take_copies_ ? take_copy_ns_ / 1e6 / take_copies_ : 0.0, take_copy_max_ns_ / 1e6);
   }
@@ -6272,7 +6274,8 @@ class Server {
   // The idle pass: at the top of the loop, with nothing in flight, queued, waiting or arriving (splitpace::idle_ok, asked before each command),
   // ride commands back to back (--kv-split-budget pieces each) for at most 250 ms. Between a prompt's chunks, at an admission, in finish() and in
   // persist_slot it returns at once.
-  void imager_tick() {
+  // At the top of the loop with decoders waiting for their next run: one rest_copy(0) instead.
+  void imager_tick(bool quiet = false) {
     if (rot_.empty()) stalled_ = false, pool_waits_ = 0;  // nothing in the rotation: no stall, no flight waits for the pool
     if (pfq_.empty()) pf_waits_ = false;
     {  // one line per request that waits at its start while nothing in flight can step; the stall line keeps its text and its own flag
@@ -6297,6 +6300,11 @@ class Server {
       }
       return;
     }
+    if (!quiet && splitpace::gap_copy_due(!rot_.empty() && !stalled_, pf_computing() || pf_encoding(), gap_copied_, now_s() - gap_copy_at_)) {
+      gap_copied_ = true, gap_copy_at_ = now_s();
+      rest_copy(0);
+      return;
+    }
     if (stalled_ && !stall_noted_) {
       stall_noted_ = true;
       size_t convs = 0;
@@ -6305,6 +6313,12 @@ class Server {
                   rot_.size(), wait_.size(), (unsigned long long)m_.image_pending(), convs);
     }
     const auto idle = [&] {
+      if (quiet) {
+        splitpace::Quiet q;
+        q.flying = !flying_.empty(), q.queued = !pfq_.empty(), q.begun = pf_reading(), q.front_waits_pool = pf_waits_;
+        q.encoding = pf_encoding(), q.reader_woke = pf_woke(), q.ready = !ready_.empty(), q.submit = io_.submit_waiting();
+        return splitpace::quiet_write(q);
+      }
       return splitpace::idle_ok(!flying_.empty(), !rot_.empty(), splitpace::pfq_busy(!pfq_.empty(), pf_reading(), pf_waits_), !ready_.empty(), !wait_.empty(), io_.submit_waiting(), true,
                                 splitpace::all_wait(!rot_.empty(), stalled_, !pfq_.empty(), pf_computing(), pf_waits_));
     };
@@ -6316,7 +6330,7 @@ class Server {
                   (unsigned long long)m_.image_pending(), split_pending_.size());
     }
     const double t0 = now_s();
-    while (idle() && imager_work()) {
+    while (idle() && imager_work() && !splitpace::writer_yields(m_.tenant_active(), now_s() >= engram_poll_at_, lease_due_now())) {
       const int h = imager_pick();
       const model::Model::SplitStats a = m_.split_stats();
       Cmd c{};
@@ -6341,14 +6355,16 @@ class Server {
         if (g_log_detail)
           std::printf("serve: split: settled: %d marked, %d imaged (idle); queued %s; %llu ghosts\n", marked, imaged, q, (unsigned long long)b.ghost_numbers);
       }
-      if (1e3 * (now_s() - t0) >= 250) return;
+      if (1e3 * (now_s() - t0) >= (quiet ? 50 : 250)) return;
       if (h < 0 && b.image_pending == a.image_pending && imaged == 0 && marked == 0) {  // a settle that could settle nothing yet: the image streams are still at it
         if (m_.image_pending() == 0) return;
       }
     }
   }
   // Nothing is done for the store during a decoding run (split_pace.h ride_due): the imager's ride is gone. A conversation is written when its
-  // request ends (finish), by the idle engine (imager_tick), and, when its memory is wanted first, in the consumer's own command.
+  // A conversation is written when its request ends, in a gap between decoding runs, when idle, or on demand.
+  bool gap_copied_ = false;
+  double gap_copy_at_ = 0;
   int pool_waits_ = 0;        // flights the last pass of run() put back for the pool
   bool pf_waits_ = false;     // the front of pfq_ has not begun and waits for the pool (splitpace::pf_start_waits)
   uint64_t pf_wait_noted_ = 0;  // the request whose `waits at its start ... nothing in flight can step` line was printed last
@@ -6373,23 +6389,35 @@ class Server {
       if (L->begun || (L->joining && !il::join_waits(L->joining, L->jw))) return true;  // a join that waits for the pool reads nothing
     return false;
   }
+  bool pf_encoding() const {
+    for (const auto& L : pfq_)
+      if (L->begun && L->r.pending >= 0 && (L->r.enc_wait || L->r.slot_wait)) return true;
+    return false;
+  }
+  bool pf_woke() const {
+    for (const auto& L : pfq_)
+      if (L->begun && L->r.pending >= 0 && !L->r.enc_wait && !L->r.slot_wait && !pull_waits(*L)) return true;
+    return false;
+  }
   bool stalled_ = false;      // the rotation cannot move (splitpace::rot_stalled)
   bool stall_noted_ = false;
   uint64_t reader_waits_total_ = 0;
   bool reader_wait_noted_ = false;
-  // The copy at a request's end, and at an arrival's admission for what earlier ends left over (split_pace.h kRestUnits): one command that images, on every rank, at most the budget's units of the conversation
-  // that came to rest and waits for the rank's image stream before it ends, so nothing of it runs beside the next decoding run's steps; then,
-  // with what that conversation did not need, the same for the least recently used other conversation at rest that still has units without a
-  // copy. Counted for STATS (rest_copies_, rest_units_) with the pause it added (rest_copy_ns_, the longest in rest_copy_max_ns_).
-  // DSGB10_REST_UNITS (a test control): the budget; 0: no copy at a request's end.
+  // The copy at a request's end and between runs: at most the budget's units, the conversation that came to
+  // rest first, then the least recently used other; counted in STATS. DSGB10_REST_UNITS: docs/options.md.
   int rest_units_budget_ = splitpace::kRestUnits;
+  int gap_units_ = splitpace::kRestUnits;
   uint64_t rest_copies_ = 0, rest_units_ = 0, rest_copy_ns_ = 0, rest_copy_max_ns_ = 0;
+  int end_units_ = splitpace::kRestUnits;
   void rest_copy(int h) {
     if (!o_.imager || rest_units_budget_ <= 0) return;
+    // With the image encoder working beside decode the copy writes what the last one allowed, never nothing.
+    const bool beside = h > 0 && (m_.vision_busy() || pf_encoding());
     const double t0 = now_s();
     const uint64_t done0 = m_.split_stats().imaged;
-    // h <= 0: an arrival's admission (no conversation came to rest): the budget goes to the conversation at rest that has waited longest
-    int budget = rest_units_budget_, target = h > 0 ? h : imager_pick();
+    // h <= 0: a gap between decoding runs; the budget goes to the conversation at rest that waited longest.
+    const int budget0 = h > 0 ? splitpace::end_units(beside, rest_units_budget_, end_units_) : std::min(rest_units_budget_, gap_units_);
+    int budget = budget0, target = h > 0 ? h : imager_pick();
     for (int pass = h > 0 ? 0 : 1; pass < 2 && budget > 0 && target > 0; ++pass) {
       if (m_.image_todo(target) > 0) {
         const uint64_t before = m_.split_stats().imaged;
@@ -6407,8 +6435,12 @@ class Server {
     const uint64_t units = m_.split_stats().imaged - done0;
     if (!units) return;
     const uint64_t ns = (uint64_t)((now_s() - t0) * 1e9);
+    if (h <= 0) gap_units_ = splitpace::gap_units(budget0, (int)units, ns / 1e6);
+    if (h > 0 && beside) end_units_ = splitpace::gap_units(budget0, (int)units, ns / 1e6);
     ++rest_copies_, rest_units_ += units, rest_copy_ns_ += ns, rest_copy_max_ns_ = std::max(rest_copy_max_ns_, ns);
-    if (g_log_detail) std::printf("serve: a request's end: %llu units written for the conversations at rest in %.2f ms\n", (unsigned long long)units, ns / 1e6);
+    if (g_log_detail)
+      std::printf("serve: %s: %llu units written for the conversations at rest in %.2f ms\n", h > 0 ? "a request's end" : "a gap between two decoding runs",
+                  (unsigned long long)units, ns / 1e6);
   }
   // A conversation holding quarter slots goes to the SSD: what `evict` does for its victim (a line it holds goes first, then kStSpill).
   void drop_l2(int h, int64_t spare_before) {
