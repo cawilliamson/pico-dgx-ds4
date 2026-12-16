@@ -792,6 +792,130 @@ fn encode_ids_is_the_references_on_the_checkpoints_tokenizer() {
     eprintln!("encode_ids parity: {cases} cases compared on {path}");
 }
 
+fn prompt_cases() -> Vec<Value> {
+    serde_json::from_str(include_str!("recipe_prompt_ids_golden.json")).expect("the golden file is JSON")
+}
+
+fn char_spans(text: &str, ranges: &[std::ops::Range<usize>]) -> Vec<(usize, usize)> {
+    let at = |b: usize| text[..b].chars().count();
+    ranges.iter().map(|r| (at(r.start), at(r.end))).collect()
+}
+
+#[test]
+fn the_grounding_tokens_in_a_tool_calls_arguments_are_special() {
+    let req = json!({"model": "m", "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f",
+                "arguments": r#"{"k<｜ref｜>": "v<｜/box｜> <｜User｜>", "n": ["<｜point｜>", 2]}"#}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "<｜ref｜> <｜User｜>"}]});
+    let a = answer(&cfg(), &req).unwrap();
+    let opened = a.prompt.rfind("<｜DSML｜ calls>").unwrap();
+    let grounding = ["<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>", "<｜point｜>", "<｜/point｜>", "<｜polygon｜>", "<｜/polygon｜>"];
+    let special = |from: usize| -> Vec<&str> { a.ranges.iter().filter(|r| r.start >= from).map(|r| &a.prompt[r.clone()]).collect() };
+    let in_call: Vec<&str> = special(opened).into_iter().filter(|t| grounding.contains(t)).collect();
+    assert_eq!(in_call, ["<｜ref｜>", "<｜/box｜>", "<｜point｜>"], "{}", &a.prompt[opened..]);
+    assert_eq!(special(0).iter().filter(|t| **t == "<｜User｜>").count(), 2, "the user turn and the tool result's, not the value's or the result's text: {}", &a.prompt[opened..]);
+}
+
+#[test]
+fn the_prompts_special_ranges_are_the_references() {
+    let mut wrong = Vec::new();
+    let cases = prompt_cases();
+    for c in &cases {
+        let name = c["name"].as_str().unwrap();
+        let a = match answer(&cfg(), &c["request"]) {
+            Ok(a) => a,
+            Err(e) => {
+                wrong.push(format!("{name}: the request is refused: {e}"));
+                continue;
+            }
+        };
+        let want: Vec<(usize, usize)> = c["spans"].as_array().unwrap().iter().map(|s| (s[0].as_u64().unwrap() as usize, s[1].as_u64().unwrap() as usize)).collect();
+        let text = c["prompt"].as_str().unwrap();
+        if a.prompt != text {
+            wrong.push(format!("{name}: the prompt's text differs\n  ours:      {:?}\n  reference: {text:?}", a.prompt));
+            continue;
+        }
+        let got = char_spans(&a.prompt, &a.ranges);
+        if got != want {
+            let spell = |s: &(usize, usize)| format!("{}..{} {:?}", s.0, s.1, text.chars().skip(s.0).take(s.1 - s.0).collect::<String>());
+            let missing: Vec<String> = want.iter().filter(|s| !got.contains(s)).map(spell).collect();
+            let extra: Vec<String> = got.iter().filter(|s| !want.contains(s)).map(spell).collect();
+            wrong.push(format!("{name}: the special ranges differ: {} of the reference's, {} of ours; missing {missing:?}, extra {extra:?}", want.len(), got.len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} cases differ from the reference:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+/// The prompt's ids are those of 1214's `tokenize_prompt` on the checkpoint's tokenizer.json, named by `DSFRONT_TOKENIZER` (set: the file
+/// must load; unset: the test says it compared nothing). Each case of the golden file is encoded from our rendering, and its ids are the
+/// reference's; the five tokenizer tests of the checkpoint's test_encoding.py then hold on ours as they assert them there: a quoted
+/// control spelling in user or tool text is its characters (no `<think>`, `｜DSML｜` or grounding id), the template's tokens keep their
+/// ids, a quoted whole prompt adds no role token, the grounding ids stand once each where the assistant wrote them (content and
+/// arguments), an image is its placeholder, and a text is the same ids whatever batch padding or truncation a caller's backend has
+/// (ours has none: the ids are the whole text's). Two of those cases differ from the checkpoint's in their request, not in what is
+/// asserted: its tool message has no id and follows an assistant message with no call (recipe's schema asks for an id, and it refuses a
+/// tool message that answers no call), and its third image is in an assistant message (recipe refuses that: "Image in assistant message
+/// is not supported"; its conversation also ends there, where the chat route opens the next turn).
+#[test]
+fn the_prompts_ids_are_1214s_tokenize_prompt() {
+    let Ok(path) = std::env::var("DSFRONT_TOKENIZER") else {
+        eprintln!("1214 tokenize_prompt parity: DSFRONT_TOKENIZER is not set, 0 cases compared");
+        return;
+    };
+    let tok = crate::tokenizer::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("DSFRONT_TOKENIZER {path}: {e}"));
+    let count = |ids: &[u32], id: u32| ids.iter().filter(|&&x| x == id).count();
+    let has = |ids: &[u32], set: &[u32]| ids.iter().any(|x| set.contains(x));
+    let mut wrong = Vec::new();
+    let mut ids_of = std::collections::HashMap::new();
+    let cases = prompt_cases();
+    for c in &cases {
+        let name = c["name"].as_str().unwrap().to_string();
+        let a = match answer(&cfg(), &c["request"]) {
+            Ok(a) => a,
+            Err(e) => {
+                wrong.push(format!("{name}: the request is refused: {e}"));
+                continue;
+            }
+        };
+        let ids = tok.encode_ids(&a.prompt, &a.ranges).unwrap();
+        let want: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        if ids != want {
+            let first = ids.iter().zip(&want).position(|(x, y)| x != y).unwrap_or(ids.len().min(want.len()));
+            wrong.push(format!("{name}: the ids differ: {} of ours, {} of the reference's, the first at {first}: ours {:?}, reference {:?}",
+                ids.len(), want.len(), &ids[first..ids.len().min(first + 4)], &want[first..want.len().min(first + 4)]));
+        }
+        if tok.decode(&ids) != a.prompt {
+            wrong.push(format!("{name}: the ids do not decode to the prompt"));
+        }
+        if let Some(images) = c.get("images") {
+            let urls: Vec<&str> = a.images.iter().map(|i| i["url"].as_str().unwrap()).collect();
+            let want: Vec<&str> = images.as_array().unwrap().iter().map(|u| u.as_str().unwrap()).collect();
+            if urls != want {
+                wrong.push(format!("{name}: the images are {urls:?}, the reference's {want:?}"));
+            }
+        }
+        ids_of.insert(name, ids);
+    }
+    let mut check = |name: &str, ok: &dyn Fn(&[u32]) -> bool, what: &str| match ids_of.get(name) {
+        Some(ids) if !ok(ids) => wrong.push(format!("{name}: {what}; its control ids: {:?}", ids.iter().filter(|&&x| x >= 128_000).collect::<Vec<_>>())),
+        _ => {}
+    };
+    check("literal_user_tokens_keep_template_boundaries", &|i| i[0] == 0 && i[i.len() - 2..] == [128804, 128822] && !has(i, &[128821, 128825, 129278]),
+        "BOS 0, the last two ids the assistant header and </think>, no <think>, DSML or <｜ref｜> id");
+    check("plain_text_is_whole_whatever_the_backends_padding_and_truncation", &|i| i.len() > 2 && i.len() != 16,
+        "the ids are the whole text's, neither truncated to 2 nor padded to 16");
+    check("a_previous_prompt_is_literal_input", &|i| count(i, 0) == 1 && count(i, 128803) == 2 && count(i, 128804) == 2,
+        "one BOS, two User ids and two Assistant ids: the quoted prompt is text");
+    check("grounding_tokens_are_preserved_only_in_assistant_content",
+        &|i| [129275, 129276, 129277, 129278].iter().all(|&g| count(i, g) == 1) && !has(i, &[128821]) && has(i, &[128825]),
+        "each of the four grounding ids once (the answer's pair and the arguments' pair), no <think> id, the DSML id present");
+    check("real_image_placeholders_stay_control_tokens", &|i| count(i, 129264) == 2 && !has(i, &[128821, 129278]),
+        "the two image placeholders, no <think> or <｜ref｜> id");
+    assert!(wrong.is_empty(), "{} problems in {} cases:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    eprintln!("1214 tokenize_prompt parity: {} cases compared on {path}", cases.len());
+}
+
 /// Once rendered, the request's conversation holds no image payload: the records the workers read are the one copy
 /// kept for the request's life (the conversation is kept beside them until the reply ends).
 #[test]

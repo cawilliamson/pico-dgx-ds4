@@ -2306,17 +2306,16 @@ fn range_spellings(v: &Value) -> Option<Vec<String>> {
 /// A user text, a tool result, an earlier answer, a tool description, a tool call's arguments, a system text and a json_schema that
 /// quote the template's control tokens reach the engine as the characters they are, on every route: the prompt's control tokens are
 /// exactly those of the same conversation with each quote replaced by a neutral text of its length, and the ranges recipe marked are the
-/// same. A grounding pair in an earlier answer is the model's tokens; in a user's text it is characters. Tokenised as a whole text, each
-/// quote became the control token it spells.
 #[tokio::test]
 async fn quoted_template_tokens_reach_the_engine_as_text() {
+    let answer_text = |n: bool| format!("{} <｜ref｜>x<｜/ref｜>", quote(n, false));
     let tools_chat = |n: bool| json!([{"type": "function", "function": {"name": "write", "description": format!("Write {}", quote(n, true)),
         "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": quote(n, true)}}}}}]);
     let chat = |n: bool| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "tools": tools_chat(n), "messages": [
         {"role": "system", "content": format!("sys {}", quote(n, true))},
         {"role": "user", "content": format!("first {}", quote(n, true))},
-        {"role": "assistant", "content": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false)),
-         "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "write", "arguments": json!({"path": quote(n, true)}).to_string()}}]},
+        {"role": "assistant", "content": format!("answer {}", answer_text(n)),
+         "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "write", "arguments": json!({"path": answer_text(n)}).to_string()}}]},
         {"role": "tool", "tool_call_id": "t1", "content": format!("result {}", quote(n, true))},
         {"role": "user", "content": format!("last {}", quote(n, true))}]});
     let schema = |n: bool| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"},
@@ -2327,16 +2326,16 @@ async fn quoted_template_tokens_reach_the_engine_as_text() {
         "tools": [{"name": "write", "description": format!("Write {}", quote(n, true)), "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
         "messages": [
             {"role": "user", "content": format!("first {}", quote(n, true))},
-            {"role": "assistant", "content": [{"type": "text", "text": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false))},
-                                              {"type": "tool_use", "id": "t1", "name": "write", "input": {"path": quote(n, true)}}]},
+            {"role": "assistant", "content": [{"type": "text", "text": format!("answer {}", answer_text(n))},
+                                              {"type": "tool_use", "id": "t1", "name": "write", "input": {"path": answer_text(n)}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": format!("result {}", quote(n, true))},
                                          {"type": "text", "text": format!("last {}", quote(n, true))}]}]});
     let responses = |n: bool| json!({"model": "m", "max_output_tokens": 50, "reasoning": {"effort": "none"}, "instructions": format!("sys {}", quote(n, true)),
         "tools": [{"type": "function", "name": "write", "description": format!("Write {}", quote(n, true)), "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}],
         "input": [
             {"role": "user", "content": format!("first {}", quote(n, true))},
-            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false))}]},
-            {"type": "function_call", "call_id": "t1", "name": "write", "arguments": json!({"path": quote(n, true)}).to_string()},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("answer {}", answer_text(n))}]},
+            {"type": "function_call", "call_id": "t1", "name": "write", "arguments": json!({"path": answer_text(n)}).to_string()},
             {"type": "function_call_output", "call_id": "t1", "output": format!("result {}", quote(n, true))},
             {"role": "user", "content": format!("last {}", quote(n, true))}]});
     let tok = crate::tokenizer::synthetic::tokenizer();
@@ -2354,8 +2353,8 @@ async fn quoted_template_tokens_reach_the_engine_as_text() {
         assert!(QUOTED.iter().all(|q| a["prompt"].as_str().unwrap().contains(q)), "{name}: the prompt holds the quotes: {}", a["prompt"]);
         assert_eq!(added_of(&tok, &ia), added_of(&tok, &ib), "{name}: the control tokens are the template's, the quotes are text");
         let grounding = tok.token_id("<｜ref｜>").unwrap();
-        let in_answer = if name == "schema" { 0 } else { 1 };
-        assert_eq!(ia.iter().filter(|&&x| x == grounding).count(), in_answer, "{name}: the earlier answer's grounding pair is the model's tokens, the user's quote is text");
+        let by_the_model = if name == "schema" { 0 } else { 2 };
+        assert_eq!(ia.iter().filter(|&&x| x == grounding).count(), by_the_model, "{name}: the grounding pairs of the earlier answer and call are the model's tokens, the user's quote is text");
         assert_eq!(range_spellings(&a), range_spellings(&b), "{name}: recipe marked the same special tokens");
         assert!(range_spellings(&a).is_some_and(|s| !s.is_empty()), "{name}: the dump names its special ranges");
     }

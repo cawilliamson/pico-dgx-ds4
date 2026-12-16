@@ -38,7 +38,8 @@ debug = 1
 codegen-units = 4
 lto = "thin"
 
-# deepseek-recipe 0.2.0 built from vendor/deepseek-recipe: the published crate with the fixes vendor/deepseek-recipe/PATCHES.md lists
-# (each with its source and its test)
+# deepseek-recipe 0.2.0 and deepseek-recipe-encoding 0.2.0 built
+# from vendor/: the published crates plus the fixes in PATCHES.md.
 [patch.crates-io]
 deepseek-recipe = { path = "vendor/deepseek-recipe" }
+deepseek-recipe-encoding = { path = "vendor/deepseek-recipe-encoding" }
