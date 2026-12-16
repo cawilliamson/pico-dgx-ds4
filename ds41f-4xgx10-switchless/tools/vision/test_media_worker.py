@@ -1,7 +1,9 @@
 """CPU tests of the media worker against the checkpoint's reference code; no model, no GPU, no network.
-The reference side needs torch (any 2.x CPU wheel); the worker itself must not import it.
+The reference side needs torch (any 2.x CPU wheel); the worker must not import it. Without torch these
+tests are skipped; the test image (Dockerfile.media-worker-test: the worker's image plus torch) runs them all:
 
     python3 -m unittest discover -s tools/vision -p test_media_worker.py -v
+    docker build -f Dockerfile.media-worker-test --build-arg BASE=pico-media:<tag> -t pico-media-test:<tag> .
 
 grid_port: the worker's ported grid functions give the reference's answers over a sweep of sizes.
 pixels_equal_reference: the worker's padded u8 image, through the engine's 256-entry pixel table and its
@@ -24,8 +26,16 @@ import unittest
 from types import SimpleNamespace
 
 import numpy as np
-import torch
 from PIL import Image
+
+try:
+    import torch
+except ModuleNotFoundError as e:
+    if e.name != "torch" or os.environ.get("PICO_REQUIRE_TORCH") == "1":
+        raise
+    torch = None
+
+NEEDS_TORCH = unittest.skipUnless(torch is not None, "no torch in this image: the reference tests run in pico-media-test (Dockerfile.media-worker-test)")
 
 from test_encoder_limits import ask_over_the_wire
 from test_encoder_limits import image as stand_in_image
@@ -105,6 +115,7 @@ SIZES = sorted(set(
 ))
 
 
+@NEEDS_TORCH
 class GridPortTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -171,6 +182,7 @@ def png(im):
     return b.getvalue()
 
 
+@NEEDS_TORCH
 class PixelsEqualReferenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -270,6 +282,33 @@ class F0StemsTests(unittest.TestCase):
 
 # The image size limit (DeepSeek's side rule, which replaced --max-image-pixels) is tested in test_media_worker_pull.py, with the PLAN and
 # PIXELS calls; those tests need no torch.
+
+
+class TorchRuleTests(unittest.TestCase):
+    """The reference tests skip only where torch is not installed; PICO_REQUIRE_TORCH=1 fails them without it.
+    Each case imports this file in a child, with a stand-in `torch` package first on its path."""
+
+    def import_with(self, torch_init, require=False):
+        d = os.path.join(__import__("tempfile").mkdtemp(), "torch")
+        os.makedirs(d)
+        with open(os.path.join(d, "__init__.py"), "w") as f:
+            f.write(torch_init)
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(d) + os.pathsep + HERE)
+        env.pop("PICO_REQUIRE_TORCH", None)
+        if require:
+            env["PICO_REQUIRE_TORCH"] = "1"
+        return subprocess.run([sys.executable, "-c", "import test_media_worker"], env=env, capture_output=True, text=True, timeout=120)
+
+    def test_a_torch_that_fails_to_import_fails_the_file(self):
+        r = self.import_with("raise ImportError('libtorch_cpu.so: cannot open shared object file')\n")
+        self.assertNotEqual(r.returncode, 0, "a broken torch was skipped as if absent")
+        self.assertIn("libtorch_cpu.so", r.stderr)
+
+    def test_no_torch_skips_and_the_test_image_fails_without_it(self):
+        missing = "raise ModuleNotFoundError(\"No module named 'torch'\", name='torch')\n"
+        self.assertEqual(self.import_with(missing).returncode, 0, "without torch the file imports (its reference tests skip)")
+        r = self.import_with(missing, require=True)
+        self.assertNotEqual(r.returncode, 0, "PICO_REQUIRE_TORCH=1 and no torch: the file must fail")
 
 
 class WorkerShapeTests(unittest.TestCase):

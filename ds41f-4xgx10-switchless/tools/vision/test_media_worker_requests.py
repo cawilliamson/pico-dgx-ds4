@@ -1107,39 +1107,26 @@ class ClientGoneTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 3)
 
 
-# a test-only self-signed certificate for 127.0.0.1 (EC P-256, 100 years; its key is a test fixture, trusted only by the test below)
-TEST_CERT = """-----BEGIN CERTIFICATE-----
-MIIBkTCCATagAwIBAgIUCZitWzbA2k9SJv7NAS7C3ZuVo/AwCgYIKoZIzj0EAwIw
-FDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTI2MTIxMTE2NTEwOVoYDzIxMjYxMTE3
-MTY1MTA5WjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIBBggqhkjO
-PQMBBwNCAAQU3YPp65d7O7tsLcyejFwe+9alWXslDQPDN9TI3F4UGd6psRsi7Ijk
-R4hsocuvDZjXeAP6ibujtl4uHhKMpQM/o2QwYjAdBgNVHQ4EFgQUdnxpR/eCtFRD
-9moo/WYaZBSQ2Z0wHwYDVR0jBBgwFoAUdnxpR/eCtFRD9moo/WYaZBSQ2Z0wDwYD
-VR0TAQH/BAUwAwEB/zAPBgNVHREECDAGhwR/AAABMAoGCCqGSM49BAMCA0kAMEYC
-IQDEmb88ig1kBIdz00VJ48jH1B5LQ8j5d2haucoEZvyfqwIhAOai+MUIHioGNdQZ
-mVv31UXLKocZqyKTTsmojJ1E6aab
------END CERTIFICATE-----
-"""
-TEST_KEY = """-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgv7q+Sr90Tfm2JWcM
-ezZfe4MTZtIzhPenFMMifoBzK9ahRANCAAQU3YPp65d7O7tsLcyejFwe+9alWXsl
-DQPDN9TI3F4UGd6psRsi7IjkR4hsocuvDZjXeAP6ibujtl4uHhKMpQM/
------END PRIVATE KEY-----
-"""
+def self_signed_localhost(d):
+    """A self-signed certificate and key for 127.0.0.1, made with openssl."""
+    import os
+    import subprocess
+    cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
+                   check=True, capture_output=True)
+    return cert, key
 
 
 class HttpsDeadlineTests(unittest.TestCase):
     def test_an_https_host_that_drips_its_headers_is_cut_at_the_deadline(self):
         # Wrap_socket detaches the socket the Watch registered (its fd becomes -1, the shutdown fails EBADF and is
         # swallowed), so an https host dripping its headers was never cut
-        import os
         import socketserver
         import ssl
         import tempfile
         d = tempfile.mkdtemp()
-        cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
-        open(cert, "w").write(TEST_CERT)
-        open(key, "w").write(TEST_KEY)
+        cert, key = self_signed_localhost(d)
         server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_ctx.load_cert_chain(cert, key)
         mw = worker("--fetch-timeout-s", "2")
