@@ -43,6 +43,10 @@ const BUCKET_S: u64 = 10;
 const CACHE_BUCKETS: u64 = 2 * BUCKETS;
 /// The finished requests the page's TTFT figures are taken from.
 const RECENT: usize = 200;
+/// The LONGEST PAUSE tile covers replies that ended within this long.
+const PAUSE_WINDOW: Duration = Duration::from_secs(900);
+/// The most replies the pause list keeps; the oldest go first.
+const PAUSES_KEPT: usize = 100_000;
 /// The dashboard counts as watched for this long after a dashboard request; only then is the engine
 /// asked for STATS and are the samplers polled.
 const WATCH_S: u64 = 10;
@@ -80,6 +84,9 @@ pub struct ReqLive {
     decoding: AtomicBool,
     /// set once the request has been counted into the CACHE series
     counted: AtomicBool,
+    /// the last token frame's time and the longest gap between two token frames (microseconds since submit)
+    last_token_us: AtomicU64,
+    longest_pause_us: AtomicU64,
     /// what the engine says the request waits for (WAIT frames): kind, reason and when the wait began; none while it does not wait
     wait: Mutex<Option<WaitNote>>,
 }
@@ -105,6 +112,8 @@ impl ReqLive {
             progressed: AtomicBool::new(false),
             decoding: AtomicBool::new(false),
             counted: AtomicBool::new(false),
+            last_token_us: AtomicU64::new(0),
+            longest_pause_us: AtomicU64::new(0),
             wait: Mutex::new(None),
         }
     }
@@ -312,6 +321,8 @@ pub struct Telemetry {
     cache_prompts: AtomicU64,
     cache_prompt_tokens: AtomicU64,
     cache_cached_tokens: AtomicU64,
+    /// ended replies: when, and the longest pause between two tokens (s), within `PAUSE_WINDOW`
+    pauses: Mutex<VecDeque<(Instant, f64)>>,
     cache_seen: Mutex<[u64; 3]>,
     stats_asked_ms: AtomicU64,
     node_addrs: Mutex<Vec<String>>,
@@ -344,6 +355,7 @@ impl Telemetry {
             cache_prompts: AtomicU64::new(0),
             cache_prompt_tokens: AtomicU64::new(0),
             cache_cached_tokens: AtomicU64::new(0),
+            pauses: Mutex::new(VecDeque::new()),
             cache_seen: Mutex::new([0; 3]),
             stats_asked_ms: AtomicU64::new(0),
             node_addrs: Mutex::new(Vec::new()),
@@ -365,6 +377,12 @@ impl Telemetry {
 
     /// `n` ids of a request arrived. Atomics only.
     pub fn tokens(&self, live: &ReqLive, n: usize) {
+        // the longest gap between two token frames of this reply; the first frame only sets the mark
+        let now = live.t_submit.elapsed().as_micros() as u64 + 1;
+        let last = live.last_token_us.swap(now, Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) > live.longest_pause_us.load(Ordering::Relaxed) {
+            live.longest_pause_us.store(now - last, Ordering::Relaxed);
+        }
         self.decode_ids.fetch_add(n as u64, Ordering::Relaxed);
         live.generated.fetch_add(n as u32, Ordering::Relaxed);
         live.decoding.store(true, Ordering::Relaxed);
@@ -411,11 +429,30 @@ impl Telemetry {
         if !d.reason.ran() {
             return;
         }
-        let ablit = live.is_some_and(|l| l.meta.ablit);
+        let ablit = live.as_ref().is_some_and(|l| l.meta.ablit);
+        if let Some(longest) = live.as_ref().map(|l| l.longest_pause_us.load(Ordering::Relaxed)).filter(|&u| u > 0) {
+            let now = Instant::now();
+            let mut p = self.pauses.lock().unwrap();
+            p.push_back((now, longest as f64 / 1e6));
+            while p.front().is_some_and(|&(t, _)| now.duration_since(t) > PAUSE_WINDOW) || p.len() > PAUSES_KEPT {
+                p.pop_front();
+            }
+        }
         let r = Recent { ttft_s: (d.queue_us + d.prefill_us) as f64 / 1e6, prompt_tokens: d.prompt_tokens, cached_tokens: d.cached_tokens, ablit };
         let mut q = self.recent.lock().unwrap();
         q.push_front(r);
         q.truncate(RECENT);
+    }
+
+    /// How many replies ended in the last `PAUSE_WINDOW`, the
+    /// longest pause of any, and the median of their longest pauses.
+    pub fn pause_stats(&self, now: Instant) -> Option<(usize, f64, f64)> {
+        let mut v: Vec<f64> = self.pauses.lock().unwrap().iter().filter(|&&(at, _)| now.saturating_duration_since(at) <= PAUSE_WINDOW).map(|&(_, s)| s).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        Some((v.len(), v[v.len() - 1], v[v.len() / 2]))
     }
 
     /// The connection to the engine dropped: nothing is in flight any more.
@@ -866,6 +903,15 @@ fn r1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
+/// The LONGEST PAUSE tile's figures in seconds over the last 15 minutes; null when no reply ended in it.
+pub fn pause_json(t: &Telemetry) -> Value {
+    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+    match t.pause_stats(Instant::now()) {
+        Some((n, longest, median)) => json!({"window_s": PAUSE_WINDOW.as_secs(), "replies": n, "longest_s": r3(longest), "median_s": r3(median)}),
+        None => json!({"window_s": PAUSE_WINDOW.as_secs(), "replies": 0, "longest_s": null, "median_s": null}),
+    }
+}
+
 pub fn requests_json(t: &Telemetry) -> Value {
     let now = Instant::now();
     let in_flight: Vec<Value> = t
@@ -1044,7 +1090,7 @@ pub fn status_json(app: &App) -> Value {
     let mut health = json!({
         "max_batch_size": info.as_ref().map(|i| i.max_sessions),
         "live": {"connections": reqs.len(), "waiting": waiting, "decode_tokens_per_second": r1(dec),
-                 "prefill_tokens_per_second": r1(pre), "prompt_pass": pass, "generated_tokens": t.generated_tokens()},
+                 "prefill_tokens_per_second": r1(pre), "prompt_pass": pass, "generated_tokens": t.generated_tokens(), "pause": pause_json(t)},
         "spill": spill});
     if !cache.is_null() {
         health["prompt_cache"] = cache;
@@ -2229,7 +2275,7 @@ mod tests {
         assert!(page.contains("t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %'"));
         assert!(page.contains("`${countText(e.lookups)} rows total${going}`"));
         // every top-strip qualifier is short enough for one line at 1920 px (dash-tiles.mjs measures it with worst-case values)
-        for t in ["no lookups, last minute", "lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(2) + gg(3), gg(4)])", "const lent = gg(0) + gg(1) + gg(2) + gg(3) + gg(4);", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
+        for t in ["no lookups, last minute", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
         assert!(!page.contains("t.set(whole.format(Number(e.size_mib))"));
         assert!(page.contains("`of ${whole.format(capGib)} GiB/Spark`"), "the SSD tile says what it is of");
     }
@@ -2271,8 +2317,7 @@ mod tests {
         has("engram_mib: (v) => whole.format(Number(v)) + ' MiB a Spark'");
         has("JUMP THE QUEUE UP TO");
         has("${il.reading} long ${il.reading === 1 ? 'prompt' : 'prompts'} · ${il.queued} waiting");
-        // LENT OUT is a tile of the one top strip; the POOL box and FREE NOW are not on the page
-        has("kv.by.kv, store.by.ten"); gone("data-box': 'store'");
+        has("kv.by.kv, kv.by.ctx, pause.el"); gone("data-box': 'store'");
         // IN FORCE and CLOCK IN FORCE are hidden unless the Sparks differ or one did not take the choice
         has("shownField.hidden = !showP;"); has("clockField.hidden = !clockOdd(f);");
     }
@@ -2780,21 +2825,20 @@ mod tests {
     #[test]
     fn the_strip_has_ten_tiles_in_the_order_the_pool_adds_up() {
         let page = include_str!("dashboard.html");
-        // FIRST TOKEN, GENERATED, CACHE HITS, CONTEXT CACHE, LENT OUT, CONVERSATIONS, SHARED PREFIXES, MAX CONTEXT, SSD CACHE, ENGRAM CACHE
-        assert!(page.contains("rate.els, cachehits.els, kv.by.kv, store.by.ten, kv.by.ctx, kv.by.shared, kv.by.cap, tier.by.ssd, eg.els"));
-        assert!(page.contains("els: [t.el, g.el]") && page.contains("etile('generated', 'GENERATED'"), "GENERATED beside FIRST TOKEN");
+        assert!(page.contains("rate.els, cachehits.els, kv.by.kv, kv.by.ctx, pause.el, kv.by.cap, tier.by.ssd, eg.els"));
+        assert!(page.contains("els: [t.el, tin.el, g.el]") && page.contains("etile('tokens-in', 'TOKENS IN'") && page.contains("etile('generated', 'TOKENS OUT'"), "TOKENS IN and TOKENS OUT side by side, after FIRST TOKEN");
+        assert!(page.contains("etile('pause', 'LONGEST PAUSE'"));
+        assert!(page.contains("since ? 'no prompt yet' : 'not reported'"), "TOKENS IN before any prompt does not say it is not reported");
         assert!(page.contains("repeat(10, minmax(0, 1fr))"));
         assert!(page.contains("live.generated_tokens") && page.contains("countFmt("), "the box reads the front-end's total, in K / M / B");
         for gone in ["Copy drafts: ", "copyLine", "st.copy", "'TOKEN IDS'", "'SSD READ-BACKS'", "store-ids", "'restores'", "tok saved · wait", "partly on SSD", "'MiB on rank 0'"] {
             assert!(!page.contains(gone), "the page still has {gone}");
         }
-        for has in ["'CACHE HITS'", "'LENT OUT'", "saved to SSD", "Their token lists take", "JUMP THE QUEUE UP TO"] {
+        for has in ["'CACHE HITS'", "'LONGEST PAUSE'", "saved to SSD", "Their token lists take", "JUMP THE QUEUE UP TO"] {
             assert!(page.contains(has), "the page lost {has}");
         }
         assert!(!page.contains("READ A 2ND PROMPT BESIDE UP TO"));
-        // CONTEXT CACHE and LENT OUT say what they are of
         assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(storeTok)} tokens`"));
-        assert!(page.contains("`of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB`"), "LENT OUT is of the pool the engine took at start");
         assert!(!page.contains("% full ·"), "the SSD tile's value already reads of its size: the qualifier does not repeat the per cent");
         assert!(!page.contains("Number(t.positions)"), "no converted token figure on the SSD tile");
     }
@@ -3061,27 +3105,91 @@ mod tests {
     // ---- the two qualifiers, the running lines' idle hold and the context cache's fill (a level beside the rates)
 
     #[test]
-    fn the_ssd_and_lent_out_qualifiers_fit_one_line_at_their_longest_values() {
-        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            page_line("const one ="), page_line("const none ="), page_line("const gib ="), page_line("const gibQ ="), page_function("lentQual"), page_line("const ssdQual ="),
-            "const G = 2 ** 30, gb = 3 * G, gq = G / 4;\nconsole.log(JSON.stringify([ssdQual(4, 512 * G), ssdQual(4, 0), ssdQual(4, 2000 * G), lentQual(4, gb, [0, 1, 0, 1]), lentQual(4, gb, [0, 1, 0, 0.3]), lentQual(4, gb, [1, 1, 0, 1]), lentQual(4, gq, [18, 0.7, 0, 1.4]), lentQual(4, gb, [0, 0.83, 0, 0.8]), [gibQ(9.94), gibQ(9.96), gibQ(10), gibQ(123.6)], lentQual(4, gq, [99, 9.9, 0, 9.9]), lentQual(4, gq, [99, 0.9, 0, 0.4]), lentQual(4, gq, [18, 0.7, 0, 0])]));");
+    fn the_ssd_qualifier_fits_one_line_at_its_longest_values() {
+        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\n{}\n{}",
+            page_line("const one ="), page_line("const none ="), page_line("const gib ="), page_line("const ssdQual ="),
+            "const G = 2 ** 30;\nconsole.log(JSON.stringify([ssdQual(4, 512 * G), ssdQual(4, 0), ssdQual(4, 2000 * G)]));");
         let Some(out) = node(&src) else { eprintln!("no node here: the qualifiers are checked where node runs"); return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let q = |i: usize| v[i].as_str().unwrap().to_string();
         // SSD CACHE: no per cent (its value already reads of its size), the GiB the Sparks hold together
         assert_eq!((q(0).as_str(), q(1).as_str(), q(2).as_str()), ("2,048.0 GiB on all 4", "0.0 GiB on all 4", "8,000.0 GiB on all 4"));
-        // LENT OUT: whole GiB from 10 up, one decimal below, while the line fits the tile (31 characters fit it at 1920 and
-        // 1100 px, 33 wrapped at 1920 px; a phone's two tiles a row may take two lines); then whole GiB from 1 up; then '<1' for a loan under 1 GiB
-        assert_eq!(q(3), "Engram 12 · images 12");
-        assert_eq!(q(4), "Engram 12 · images 3.6");
-        assert_eq!(q(5), "Engram 12 · images 12 · long 12");
-        assert_eq!(q(6), "Engram 0.7 · images 1 · long 18", "a served run's loans: one decimal would take 33 characters");
-        assert_eq!(q(7), "Engram 10 · images 9.6", "what would round to 10.0 is shown whole");
-        assert_eq!(v[8], json!(["9.9", "10", "10", "124"]));
-        assert_eq!(q(9), "Engram 10 · images 10 · long 99", "the longest the pool can lend");
-        assert_eq!(q(10), "Engram <1 · images <1 · long 99");
-        assert_eq!(q(11), "Engram 0.7 · images 0 · long 18", "nothing lent is 0");
-        for i in (0..8).chain(9..12) { assert!(q(i).chars().count() <= 31, "one line: {}", q(i)); assert!(!q(i).contains('%'), "no per cent: {}", q(i)); }
+        for i in 0..3 { assert!(q(i).chars().count() <= 31, "one line: {}", q(i)); assert!(!q(i).contains('%'), "no per cent: {}", q(i)); }
+    }
+
+    #[test]
+    fn the_token_tiles_say_what_they_count_in_short_labels() {
+        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            page_line("const one ="), page_line("const none ="), page_line("const secFmt ="), page_function("countFmt"),
+            page_function("tokensInParts"), page_function("tokensOutParts"), page_function("pauseParts"),
+            "const inP = (p, c) => tokensInParts({ prompt_tokens: p, cached_tokens: c });",
+            "const hour = tokensInParts({ prompt_tokens: 1.32e9, cached_tokens: 1.302e9 });",
+            "const out = tokensOutParts(7.9e6, 7196), one_ = tokensOutParts(5, 1), pause = pauseParts({ replies: 3, longest_s: 1.84, median_s: 0.29 });",
+            "const empty = [tokensInParts(null), tokensInParts({ prompt_tokens: 0, cached_tokens: 0 }), tokensOutParts(null, 3), pauseParts(null), pauseParts({ replies: 0, longest_s: null, median_s: null })];",
+            "console.log(JSON.stringify({ hour, all: inP(1000, 1000), out, one_, pause, empty, slow: pauseParts({ replies: 1, longest_s: 12.34, median_s: 12.34 }) }));");
+        let Some(o) = node(&src) else { eprintln!("no node here: the tiles are checked where node runs"); return };
+        let v: Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(v["hour"], json!(["1.32", "B", "98.6 % cached"]));
+        assert_eq!(v["all"], json!(["1.00", "K", "100.0 % cached"]));
+        assert_eq!(v["out"], json!(["7.90", "M", "7,196 requests"]));
+        assert_eq!(v["one_"], json!(["5", "", "1 request"]));
+        assert_eq!(v["pause"], json!(["1.84", "s", "median 0.29 s"]));
+        assert_eq!(v["slow"], json!(["12.3", "s", "median 12.3 s"]));
+        for e in v["empty"].as_array().unwrap() { assert_eq!(e, &json!(["-", "", ""])); }
+        for t in ["hour", "out", "pause"] { let q = v[t][2].as_str().unwrap(); assert!(!q.contains("min") && !q.contains(" h") && !q.contains("since"), "no period on a tile: {q}"); }
+    }
+
+    #[test]
+    fn a_replys_longest_pause_is_the_longest_time_between_two_token_frames() {
+        let t = Telemetry::new();
+        let meta = || ReqMeta { key_label: "api".into(), ablit: false, prompt_tokens: 100, endpoint: "/v1/chat/completions", priority: "normal" };
+        let done = |id| Done { req_id: id, reason: DoneReason::Stop, prompt_tokens: 100, cached_tokens: 0, completion_tokens: 4, queue_us: 0, prefill_us: 0, decode_us: 7, error: String::new(), tail: None };
+        // 120 ms to the first token, then frames 15, 90 and 20 ms apart
+        let a = t.register(1, meta());
+        std::thread::sleep(Duration::from_millis(120));
+        t.tokens(&a, 1);
+        std::thread::sleep(Duration::from_millis(15));
+        t.tokens(&a, 2);
+        std::thread::sleep(Duration::from_millis(90));
+        t.tokens(&a, 1);
+        std::thread::sleep(Duration::from_millis(20));
+        t.tokens(&a, 1);
+        t.finish(&done(1));
+        let b = t.register(2, meta());
+        std::thread::sleep(Duration::from_millis(30));
+        t.tokens(&b, 5);
+        t.finish(&done(2));
+        let now = Instant::now();
+        let (n, longest, median) = t.pause_stats(now).expect("one reply had a pause");
+        assert_eq!(n, 1, "the reply of one frame has none");
+        assert!((0.09..0.5).contains(&longest) && longest == median, "the longest gap was 90 ms, not the 120 ms wait for the first token: {longest}");
+        let j = pause_json(&t);
+        assert_eq!((j["replies"].as_u64(), j["window_s"].as_u64()), (Some(1), Some(900)));
+        assert!(j["longest_s"].as_f64().unwrap() >= 0.09 && j["median_s"].as_f64().unwrap() >= 0.09, "{j}");
+        let c = t.register(3, meta());
+        t.tokens(&c, 1);
+        std::thread::sleep(Duration::from_millis(30));
+        t.tokens(&c, 1);
+        t.finish(&done(3));
+        let (n, longest, median) = t.pause_stats(Instant::now()).unwrap();
+        assert_eq!(n, 2);
+        assert!(longest >= 0.09 && median == longest, "two replies: the median is the upper middle one ({median}, longest {longest})");
+        assert!(t.pause_stats(now + Duration::from_secs(901)).is_none(), "a reply that ended more than 15 minutes ago is not counted");
+        assert_eq!(pause_json(&Telemetry::new())["longest_s"], Value::Null, "no reply ended: null");
+    }
+
+    #[test]
+    fn no_text_points_to_the_tiles_that_left_the_strip_and_every_hover_says_since_when() {
+        let page = include_str!("dashboard.html");
+        for gone in ["LENT OUT", "SHARED PREFIXES", "lentQual", "qualFit", "storeTiles", "store-tenants"] {
+            assert!(!page.contains(gone), "the page still says {gone}");
+        }
+        for has in ["GiB lent out${lentText ? ` (${lentText})` : ''}.", "A group is ${whole.format(gnum)} chunks of", "owed back to the pool. `", "CONTEXT CACHE\\'s tip names what the pool lends"] {
+            assert!(page.contains(has), "the page lost {has:?}");
+        }
+        for has in ["since the front-end started (it starts again from 0 when the front-end restarts)", "the last 50 since it started", "in the last 15 minutes", "as it is now", "pool now (running", "since the engine started"] {
+            assert!(page.contains(has), "no hover says {has:?}");
+        }
     }
 
     /// Runs `cacheRunning` over the points and prints the three values (and the last request's index) of the points asked for.

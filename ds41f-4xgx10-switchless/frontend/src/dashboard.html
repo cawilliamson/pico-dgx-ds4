@@ -1133,20 +1133,41 @@ function etile(name, label, tip) {
   const el = h('div', { class: 'etile', 'data-tile': name, title: tip }, h('span', { class: 'k', text: label }), h('span', { class: 'v' }, val, unit), qual);
   return { el, qual, val, unit, set(v, u, q, t) { setText(val, v); setText(unit, u || ''); el.classList.toggle('ul', String(u || '').length > 5); setText(qual, q || ''); if (t) setTip(el, t); } };
 }
+// TOKENS IN: prompt tokens since the front-end started, and the share cached (found in memory or read from SSD).
+function tokensInParts(s) {
+  const n = s ? Number(s.prompt_tokens) : NaN;
+  if (none(n) || n <= 0) return ['-', '', ''];
+  const [v, u] = countFmt(n);
+  return [v, u, `${one.format(Math.min(100, 100 * Number(s.cached_tokens) / n))} % cached`];
+}
+// TOKENS OUT: tokens the engine generated since the front-end started, and the requests that made them.
+function tokensOutParts(tokens, requests) {
+  if (none(tokens)) return ['-', '', ''];
+  const [v, u] = countFmt(tokens);
+  return [v, u, none(requests) ? '' : `${whole.format(Number(requests))} ${Number(requests) === 1 ? 'request' : 'requests'}`];
+}
+// LONGEST PAUSE: over replies that ended in the last 15 minutes, the longest gap between two tokens, and the median.
+function pauseParts(p) {
+  if (!p || none(p.longest_s) || !Number(p.replies)) return ['-', '', ''];
+  return [secFmt(Number(p.longest_s)), 's', `median ${secFmt(Number(p.median_s))} s`];
+}
 function rateTiles() {
-  const TIP = 'Time to first token (waiting in the queue, then processing the prompt): the median and the slowest of the finished requests the front-end remembers, any prompt length.';
+  const TIP = 'Time to first token (waiting in the queue, then processing the prompt): the median and the slowest of the finished requests the front-end remembers (the last 50 since it started), any prompt length.';
   const t = etile('first-token', 'FIRST TOKEN', TIP);
-  const GTIP = 'Every token the engine generated (thinking and answers) since the front-end started, counted as it streamed; it starts again from 0 when the front-end restarts.';
-  const g = etile('generated', 'GENERATED', GTIP);
+  const INTIP = 'Every prompt token of every request, since the front-end started (it starts again from 0 when the front-end restarts), and the share of them that was cached: found in memory or read back from the SSDs, not computed.';
+  const tin = etile('tokens-in', 'TOKENS IN', INTIP);
+  const GTIP = 'Every token the engine generated (thinking and answers), since the front-end started, counted as it streamed (it starts again from 0 when the front-end restarts), and the requests that made them.';
+  const g = etile('generated', 'TOKENS OUT', GTIP);
   return {
-    els: [t.el, g.el],
+    els: [t.el, tin.el, g.el],
     update(st, recent) {
-      const live = (st && st.health && st.health.live) || {};
-      if (none(live.generated_tokens)) g.set('-', '', 'not reported', GTIP);
-      else {
-        const [v, u] = countFmt(live.generated_tokens);
-        g.set(v, u, 'tokens total', `${GTIP} Now ${whole.format(Number(live.generated_tokens))} tokens.`);
-      }
+      const live = (st && st.health && st.health.live) || {}, since = st && st.cache && st.cache.since_start;
+      const [iv, iu, iq] = tokensInParts(since);
+      if (iv === '-') tin.set('-', '', since ? 'no prompt yet' : 'not reported', INTIP);
+      else tin.set(iv, iu, iq, `${INTIP} Now ${whole.format(Number(since.prompt_tokens))} prompt tokens in ${pl(since.prompts, 'request')}, ${whole.format(Number(since.cached_tokens))} of them cached.`);
+      const [ov, ou, oq] = tokensOutParts(live.generated_tokens, since && since.prompts);
+      if (ov === '-') g.set('-', '', 'not reported', GTIP);
+      else g.set(ov, ou, oq, `${GTIP} Now ${whole.format(Number(live.generated_tokens))} tokens.`);
       const ttfts = (recent || []).map((x) => x.ttft_s).filter((x) => !none(x));
       const n = ttfts.length;
       if (!n) { t.set('-', '', 'no finished request yet', TIP); return; }
@@ -1156,15 +1177,27 @@ function rateTiles() {
     },
   };
 }
+function pauseTile() {
+  const TIP = 'The longest time between two tokens of one reply (the wait for the first token is not one), over the replies that ended in the last 15 minutes; under it the median of each reply\'s longest pause. Measured in the front-end, where the engine\'s token frames arrive.';
+  const t = etile('pause', 'LONGEST PAUSE', TIP);
+  return {
+    el: t.el,
+    update(st) {
+      const p = st && st.health && st.health.live && st.health.live.pause;
+      const [v, u, q] = pauseParts(p);
+      if (v === '-') { t.set('-', '', p ? 'no reply ended' : 'not reported', `${TIP} ${p ? 'No reply with two tokens ended in that time.' : 'The front-end reports no figures yet.'}`); return; }
+      t.set(v, u, q, `${TIP} ${whole.format(Number(p.replies))} ${Number(p.replies) === 1 ? 'reply' : 'replies'} ended in ${Math.round(Number(p.window_s) / 60)} minutes: the longest pause ${v} s, the median ${secFmt(Number(p.median_s))} s.`);
+    },
+  };
+}
 const tokFmt = (v) => posFmt(v) + ' tokens';
 function sessionsTiles() {
-  const used = etile('kv', 'CONTEXT CACHE', 'The memory pool the conversations live in, on all the engine\'s Sparks together: the chunks taken of the whole pool, and the tokens they hold of the tokens the pool holds. Taken means held by anything: the conversations (kept and running) and their bookmarks, the images of the requests running now, the lines\' own chunks and the split cache\'s pieces.');
+  const used = etile('kv', 'CONTEXT CACHE', 'The memory pool the conversations live in, on all the engine\'s Sparks together, as it is now: the chunks taken of the whole pool, and the tokens they hold of the tokens the pool holds. Taken means held by anything: the conversations (kept and running) and their bookmarks, the images of the requests running now, the lines\' own chunks and the split cache\'s pieces.');
   const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now. The header\'s switch past 1M lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M.');
-  const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool (running, or waiting for their next turn, which then starts at once), and how many have their whole cache saved on the SSDs, in memory or not.');
-  const shared = etile('shared', 'SHARED PREFIXES', 'The memory the beginnings that conversations share take, kept once, and how many conversations share one.');
-  const els = [used.el, cap.el, ctx.el, shared.el];
+  const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool now (running, or waiting for their next turn, which then starts at once), and how many have their whole cache saved on the SSDs, in memory or not.');
+  const els = [used.el, cap.el, ctx.el];
   return {
-    els, by: { kv: used.el, cap: cap.el, ctx: ctx.el, shared: shared.el },
+    els, by: { kv: used.el, cap: cap.el, ctx: ctx.el },
     update(st) {
       const ss = st.sessions;
       for (const e of els) e.hidden = !ss;
@@ -1186,7 +1219,7 @@ function sessionsTiles() {
       const lentNames = ['long-context windows', 'the Engram cache', 'image staging', 'the image encoder\'s work areas', 'the prefill\'s second set of row buffers'];
       const lentText = lentBy.map((g, i) => (g > 0 ? `${lentNames[i]} ${gib(SPARKS * g * gbytes)} GiB` : '')).filter(Boolean).join(', ');
       used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * storeN * nb)} GiB`, `${posFmt(tokTaken)} of ${posFmt(storeTok)} tokens`,
-        `The store is ${gib(SPARKS * storeN * nb)} GiB on the ${SPARKS} Sparks together, taken when the engine started; that total does not change. Inside it now: ${gib(SPARKS * pp.taken * nb)} GiB taken, ${gib(SPARKS * pp.free * nb)} GiB free and ${gib(SPARKS * lent * gbytes)} GiB lent out${lentText ? ` (${lentText})` : ''}; see LENT OUT. ` +
+        `The store is ${gib(SPARKS * storeN * nb)} GiB on the ${SPARKS} Sparks together, taken when the engine started; that total does not change. Inside it now: ${gib(SPARKS * pp.taken * nb)} GiB taken, ${gib(SPARKS * pp.free * nb)} GiB free and ${gib(SPARKS * lent * gbytes)} GiB lent out${lentText ? ` (${lentText})` : ''}. A group is ${whole.format(gnum)} chunks of ${mib2.format(nb / 2 ** 20)} MiB (${whole.format(gbytes / 2 ** 20)} MiB); ${pl(mm ? mm.owed_groups : 0, 'group')} ${Number(mm ? mm.owed_groups : 0) === 1 ? 'is' : 'are'} owed back to the pool. ` +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
         `They hold ${whole.format(tokTaken)} tokens; the whole store holds ${whole.format(Math.round(storeTok))}. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. What is lent out is part of the store and comes back to it. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.${heldKindsText(ss.held)}`);
       cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
@@ -1197,15 +1230,13 @@ function sessionsTiles() {
         `${pl(cv.written, 'conversation')} ${Number(cv.written) === 1 ? 'is' : 'are'} saved on the SSDs (each Spark keeps its quarter): the whole cache has a copy there, whether it is still in memory or not. ` +
         `${whole.format(Number(cv.on_disk))} of them ${Number(cv.on_disk) === 1 ? 'is' : 'are'} on the SSDs only and ${Number(cv.on_disk) === 1 ? 'its' : 'their'} memory is free for others; until it is reused, ${gib(SPARKS * ghosts * nb)} GiB of it still holds ${Number(cv.on_disk) === 1 ? 'its' : 'their'} cache, and a returning conversation takes it back at once, with no read. ` +
         `${pl(cv.partly_written, 'more conversation')} ${Number(cv.partly_written) === 1 ? 'is' : 'are'} partly saved: the rest is still to be written.${lists}`);
-      shared.set(gib(SPARKS * Number(p.shared) * nb), 'GiB', `${whole.format(sharing)} sharing a prefix`,
-        `The beginnings that ${whole.format(sharing)} ${sharing === 1 ? 'conversation shares' : 'conversations share'} with another, kept once: ${whole.format(Number(p.shared))} chunks a Spark, ${gib(SPARKS * Number(p.shared) * nb)} GiB in all.`);
     },
   };
 }
 // The Engram cache (rows of the Engram tables kept in memory the pool lends): its size now, the share of lookups the last minute found
 // in it, and the groups of the pool it holds; a size change under way is named. The tip has the rest.
 function engramTile() {
-  const t = etile('engram', 'ENGRAM CACHE', 'The Engram row cache: the memory the pool lends to keep rows of the Engram tables, the size of its rows on each Spark, and how many of the rows looked up in the last minute it had (the tile). The pool memory it borrows is in LENT OUT.');
+  const t = etile('engram', 'ENGRAM CACHE', 'The Engram row cache: the memory the pool lends to keep rows of the Engram tables, the size of its rows on each Spark, and how many of the rows looked up in the last minute it had (the tile), and the rows looked up in all since the engine started. The pool memory it borrows is named in CONTEXT CACHE\'s tip.');
   return {
     els: [t.el],
     update(st) {
@@ -1223,7 +1254,7 @@ function engramTile() {
       const failed = Number(e.lend_failed);
       t.qual.classList.toggle('warn', failed > 0);
       t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `${countText(e.lookups)} rows total${going}`,
-        `The cache's rows take ${whole.format(Number(e.size_mib))} MiB on each Spark; it borrows ${pl(e.groups, 'group')} of the pool${groupDef} (see LENT OUT). ${rate[0].toUpperCase() + rate.slice(1)}. ` +
+        `The cache's rows take ${whole.format(Number(e.size_mib))} MiB on each Spark; it borrows ${pl(e.groups, 'group')} of the pool${groupDef} (CONTEXT CACHE\'s tip names what the pool lends). ${rate[0].toUpperCase() + rate.slice(1)}. ` +
         `Since the engine started: ${whole.format(Number(e.lookups))} rows looked up, ${whole.format(Number(e.hits))} found, ${whole.format(Number(e.evictions))} dropped to make room. ` +
         `Size changes: ${whole.format(Number(e.lend_ok))} done, ${whole.format(failed)} failed (a failed change leaves the old size)` +
         (Number(e.pending_mib) > 0 ? `; one to ${whole.format(Number(e.pending_mib))} MiB is under way` : '') + '. ' +
@@ -1231,7 +1262,6 @@ function engramTile() {
     },
   };
 }
-// LENT OUT (the pool's memory lent to others, by name): a tile of the top strip.
 // the pool's two counts: taken (held by anything, the images' rows and the lines' own chunks among them) and free; the pool is their sum
 function poolParts(p) {
   const taken = Number(p.held) || 0, free = Number(p.free) || 0;
@@ -1249,17 +1279,6 @@ function heldKindsText(h) {
 function poolTokens(p) {
   const n = Number(p.numbers) || 0;
   return n > 0 ? Math.round(Number(p.held) * Number(p.positions) / n) : 0;
-}
-// a tile qualifier's GiB: one decimal under 10 (what would round to 10.0 is whole), whole from 10 up (the longest values still fit one line)
-const gibQ = (v) => (v >= 9.95 ? whole.format(v) : one.format(v));
-// LENT OUT's qualifier: what the pool lent to each borrower, on all the Sparks (`gb` bytes a group), on the tile's one line
-// (31 characters fit the tile at 1920 and 1100 px; a phone's two tiles a row may take two lines): one decimal under 10 GiB while it fits, else whole GiB from 1 up
-// and nothing lent as 0, else '<1' for a loan under 1 GiB
-function lentQual(sparks, gb, g) {
-  const ways = [gibQ, (v) => (v >= 0.95 ? whole.format(v) : v > 0 ? one.format(v) : '0'), (v) => (v >= 0.95 ? whole.format(v) : v > 0 ? '<1' : '0')];
-  const line = (f) => { const q = (n) => f(sparks * n * gb / 2 ** 30); return `Engram ${q(g[1])} · images ${q(g[3])}${g[4] > 0 ? ` · rows ${q(g[4])}` : ''}${g[0] > 0 ? ` · long ${q(g[0])}` : ''}`; };
-  const all = ways.map(line);
-  return all.find((s) => s.length <= 31) || all[2];
 }
 // SSD CACHE's qualifier: the GiB the Sparks hold together
 const ssdQual = (sparks, storedBytes) => `${gib(sparks * storedBytes)} GiB on all ${sparks}`;
@@ -1279,27 +1298,6 @@ function tierLossText(l) {
 function tierLossCount(l) {
   if (!l) return 0;
   return ['cut_pieces', 'cut_bookmarks', 'freed_for_room', 'freed_no_tier'].reduce((a, k) => a + (Number(l[k]) || 0), 0);
-}
-function storeTiles() {
-  const ten = etile('store-tenants', 'LENT OUT', 'Memory taken out of the pool and lent to others while the engine runs, by name, on all the engine\'s Sparks together.');
-  const els = [ten.el];
-  return {
-    els, by: { ten: ten.el },
-    update(st) {
-      const ss = st.sessions, m = st.memory;
-      for (const e of els) e.hidden = !m;
-      if (!m) return;
-      const SPARKS = Number(m.ranks) || Number(ss && ss.ranks) || 1, nb = Number(m.number_bytes), gb = Number(m.group_numbers) * nb;
-      const tg = m.tenant_groups || [], gg = (i) => Number(tg[i]) || 0;
-      const lent = gg(0) + gg(1) + gg(2) + gg(3) + gg(4);  // every tenant: windows, the Engram cache, image staging, the work areas, the prefill's row set
-      const one1 = (g) => gib(SPARKS * g * gb);
-      const owed = Number(m.owed_groups);
-      ten.set(one1(lent), Number(m.store_numbers) > 0 ? `of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB` : 'GiB', lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(2) + gg(3), gg(4)]),
-        `Memory taken out of the pool and lent to others while the engine runs${Number(m.store_numbers) > 0 ? `, of the ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB the engine took at start` : ''}, on the ${SPARKS} Sparks together: the Engram cache ${one1(gg(1))} GiB (${pl(gg(1), 'group')} a Spark, ${whole.format(gg(1) * gb / 2 ** 20)} MiB a Spark: whole groups, so a little over the ENGRAM CACHE tile's size for its rows alone), the image work area ${one1(gg(3))} GiB (${pl(gg(3), 'group')}), ` +
-        `the long-context windows ${one1(gg(0))} GiB (${pl(gg(0), 'group')}), image staging ${one1(gg(2))} GiB (${pl(gg(2), 'group')}), the prefill's second set of row buffers ${one1(gg(4))} GiB (${pl(gg(4), 'group')}: larger chunks for long prompts). ` +
-        `A group is ${whole.format(Number(m.group_numbers))} chunks of ${mib2.format(nb / 2 ** 20)} MiB (${whole.format(gb / 2 ** 20)} MiB). ${pl(owed, 'group')} ${owed === 1 ? 'is' : 'are'} owed back to the pool.`);
-    },
-  };
 }
 function tierTiles() {
   const ssd = etile('ssd', 'SSD CACHE', 'The saved conversation caches on each Spark\'s SSD, in GiB a Spark, of the size the cache may use a Spark; how full that is and the four Sparks together. The tip has the bytes written since the engine started, which wear the drive.');
@@ -1512,7 +1510,7 @@ function fansBox() {
 }
 
 function overview() {
-  const lines = linesBox(), health = healthBox(), rate = rateTiles(), cachehits = cacheTile(), kv = sessionsTiles(), tier = tierTiles(), eg = engramTile(), store = storeTiles(), reading = settingsBox(), fans = fansBox();
+  const lines = linesBox(), health = healthBox(), rate = rateTiles(), cachehits = cacheTile(), kv = sessionsTiles(), pause = pauseTile(), tier = tierTiles(), eg = engramTile(), reading = settingsBox(), fans = fansBox();
   const cd = chart('DECODE tok/s', 'Tokens a second the engine generates, all streams, the last 15 minutes. Fixed 10-second buckets: a bucket keeps its value as the window moves; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', 'var(--c-dec)', 'tok/s', 'decode_tps');
   const cp = chart('PREFILL tok/s', 'Prompt tokens a second the engine processes, the last 15 minutes (sampled every second). Fixed 10-second buckets; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', 'var(--c-pre)', 'tok/s', 'prefill_tps');
   const cc = cacheChart();
@@ -1522,7 +1520,7 @@ function overview() {
   plotsBox.prepend(h('div', { class: 'bhead' }, h('span', { class: 'bt', text: 'LAST 15 MINUTES', title: 'Decode, prefill and the cache over the last 15 minutes, in 10-second buckets. Times are local time.' }), plotsSpan));
   // the board: the ENGINE strip across the top, LINES beside DECODE over PREFILL, NODE HEALTH across, the settings box beside the fans box
   refs.main.append(h('div', { class: 'board' },
-    h('section', { class: 'box', 'data-box': 'engine', 'aria-label': 'ENGINE' }, h('div', { class: 'strip' }, rate.els, cachehits.els, kv.by.kv, store.by.ten, kv.by.ctx, kv.by.shared, kv.by.cap, tier.by.ssd, eg.els)),
+    h('section', { class: 'box', 'data-box': 'engine', 'aria-label': 'ENGINE' }, h('div', { class: 'strip' }, rate.els, cachehits.els, kv.by.kv, kv.by.ctx, pause.el, kv.by.cap, tier.by.ssd, eg.els)),
     lines.el,
     h('div', { class: 'plots' }, plotsBox),
     health.el,
@@ -1603,7 +1601,7 @@ function overview() {
     cachehits.update(st);
     tier.update(st);
     eg.update(st);
-    store.update(st);
+    pause.update(st);
     rate.update(st, recent);
     reading.update(st);
   };

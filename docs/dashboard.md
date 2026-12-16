@@ -1,8 +1,8 @@
 # The dashboard
 
 `dsfront serve` serves a status page at `/dashboard` on its own listen addresses. The ENGINE strip across the top holds ten
-tiles, for all the engine's Sparks together: FIRST TOKEN, GENERATED, CONTEXT CACHE, MAX CONTEXT, CONVERSATIONS, SHARED PREFIXES, ENGRAM
-CACHE, LENT OUT, SSD CACHE and CACHE HITS ([below](#the-tiles-and-the-cache-chart)); LINES (the requests
+tiles, for all the engine's Sparks together: FIRST TOKEN, TOKENS IN, TOKENS OUT, CACHE HITS, CONTEXT CACHE, CONVERSATIONS, LONGEST PAUSE,
+MAX CONTEXT, SSD CACHE and ENGRAM CACHE ([below](#the-tiles-and-the-cache-chart)); LINES (the requests
 in flight) sits beside the DECODE and PREFILL charts of the last 15 minutes and the CACHE chart; NODE HEALTH is a table, one row a Spark;
 ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), and the SSD tier's size and
 expiry, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
@@ -103,16 +103,16 @@ engine's Sparks together (`ranks`):
 
 | Tile | Shows |
 |---|---|
-| FIRST TOKEN | the median time to first token of the `recent` requests and the slowest; they start over when the front-end restarts |
-| GENERATED | every token generated since the front-end started, thinking included, a running request's counted as they arrive; shown with K, M, B and T (`status.health.live.generated_tokens`) |
-| CONTEXT CACHE | the chunks taken of the whole store (held by anything: conversations and their bookmarks, the images of running requests, the lines' own chunks, the split cache's pieces), and the tokens they hold of the tokens the pool holds |
-| MAX CONTEXT | the longest context one request may use now; it follows the header's ALLOW 4M CONTEXT switch |
-| CONVERSATIONS | conversations whose cache is in the pool (running, or waiting for their next turn), and those whose whole cache has a copy on the SSDs, in memory or not; the tip adds how many are on the SSDs only and how many are partly saved |
-| SHARED PREFIXES | the memory kept once for the beginnings conversations share, and how many share one |
-| ENGRAM CACHE | the Engram row cache's size on each Spark, the groups it borrows from the store, and its hit rate over the last minute (`status.engram`) |
-| LENT OUT | what the store lent to each borrower, on all the Sparks: the Engram cache, the images, the windows past 1M (`status.memory`, the engine's tenant table) |
-| SSD CACHE | the saved conversation caches on each Spark's SSD, in GiB a Spark, of the size the cache may use; the four Sparks together; the bytes written since the engine started are in the tip, because they wear the drive |
+| FIRST TOKEN | the median time to first token of the `recent` requests (the last 50 since the front-end started) and the slowest; they start over when the front-end restarts |
+| TOKENS IN | every prompt token of every request since the front-end started, and under it the share of them that was cached (found in memory or read back from the SSDs; `status.cache.since_start`: `prompt_tokens` and `cached_tokens`); starts again from 0 when the front-end restarts |
+| TOKENS OUT | every token generated since the front-end started, thinking included, a running request's counted as they arrive, and under it the requests (`status.cache.since_start.prompts`); shown with K, M, B and T (`status.health.live.generated_tokens`) |
 | CACHE HITS | of the prompt tokens that arrived in the last 15 minutes, the share found in memory and the share read back from the SSDs (`status.cache`) |
+| CONTEXT CACHE | the chunks taken of the whole store (held by anything: conversations and their bookmarks, the images of running requests, the lines' own chunks, the split cache's pieces), and the tokens they hold of the tokens the pool holds, now; the tip also names what the store lent out and to whom (the long-context windows, the Engram cache, image staging, the encoder's work areas, the prefill's second set of row buffers; `status.memory`, the engine's tenant table) |
+| CONVERSATIONS | conversations whose cache is in the pool now (running, or waiting for their next turn), and those whose whole cache has a copy on the SSDs, in memory or not; the tip adds how many are on the SSDs only and how many are partly saved |
+| LONGEST PAUSE | over the replies that ended in the last 15 minutes, the longest time between two tokens of one reply, and under it the median of each reply's longest pause (`status.health.live.pause`: `replies`, `longest_s`, `median_s`; null when none ended). It is measured in the front-end where the engine's token frames arrive: each frame's arrival is compared with the one before it; the wait for the first token is not a pause, and a reply of one frame has none |
+| MAX CONTEXT | the longest context one request may use now; it follows the header's ALLOW 4M CONTEXT switch |
+| SSD CACHE | the saved conversation caches on each Spark's SSD, in GiB a Spark, of the size the cache may use; the four Sparks together; the bytes written since the engine started are in the tip, because they wear the drive |
+| ENGRAM CACHE | the Engram row cache's size on each Spark, the groups it borrows from the store (CONTEXT CACHE's tip names what the store lends), its hit rate over the last minute and the rows looked up since the engine started (`status.engram`) |
 
 The **CACHE chart** beside DECODE and PREFILL draws, from `series?name=cache`: three **running rates** on the left scale, in per
 cent (the share of prompt tokens already in memory, the share read back from the SSDs, the share of Engram rows found). A rate
