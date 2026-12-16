@@ -97,6 +97,8 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 # worker bounds the one thing the sender sizes. A larger frame is read and thrown away in pieces and answered
 # with an error frame; the connection lives.
 p.add_argument("--max-request-bytes", type=int, default=72 << 20)
+p.add_argument("--linger-bytes", type=int, default=64 << 20)
+p.add_argument("--linger-s", type=float, default=5)
 # DeepSeek's side rule (read from the header before anything is decoded): at most 8,192 pixels a side, 4,096 for a request of 15 or
 # more images. --max-side lowers the first for this worker; a call's "max_side" lowers it for the call.
 p.add_argument("--max-side", type=int, default=8192)
@@ -1689,6 +1691,28 @@ def tune_call_socket(s):
         pass
 
 
+def linger_close(s):
+    """Closes a connection after a refused call: the answer is sent, the write side shut, and what the peer
+    still sends is read and thrown away (--linger-bytes, --linger-s), so that the close does not reset it."""
+    try:
+        s.shutdown(socket.SHUT_WR)
+        end = time.monotonic() + a.linger_s
+        left = a.linger_bytes
+        piece = bytearray(min(left, _PIECE) or 1)
+        view = memoryview(piece)
+        while left > 0:
+            wait = end - time.monotonic()
+            if wait <= 0:
+                break
+            s.settimeout(wait)
+            k = s.recv_into(view[:min(left, len(piece))])
+            if not k:
+                break
+            left -= k
+    except OSError:
+        pass
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
         s = self.request
@@ -1700,6 +1724,7 @@ class H(socketserver.BaseRequestHandler):
             self.calls(s)
         except OSError:  # a timeout, or the peer gone: the connection ends
             return
+        linger_close(s)
 
     def calls(self, s):
         while True:

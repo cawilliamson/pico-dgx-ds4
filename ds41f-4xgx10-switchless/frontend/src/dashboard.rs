@@ -1213,7 +1213,7 @@ async fn fans_post(State(app): State<Arc<App>>, parts: Parts, body: Bytes) -> Re
         crate::fans::FanChange::Profile(p) => format!("profile={p}"),
         crate::fans::FanChange::GpuClock(c) => format!("gpu_clock={c}"),
     };
-    let peer = parts.extensions.get::<ConnectInfo<std::net::SocketAddr>>().map_or("unknown".to_string(), |c| c.0.ip().to_string());
+    let peer = parts.extensions.get::<ConnectInfo<crate::linger::Peer>>().map_or("unknown".to_string(), |c| c.0 .0.ip().to_string());
     match app.fans.set(change).await {
         crate::fans::SetOutcome::Done(v) => {
             let n = v["nodes"].as_array().map_or(0, |a| a.len());

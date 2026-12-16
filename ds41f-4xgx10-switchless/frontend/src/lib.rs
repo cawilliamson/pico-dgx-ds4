@@ -8,6 +8,7 @@ pub mod lease;
 pub mod fans;
 pub mod gate;
 pub mod guard;
+pub mod linger;
 pub mod memory;
 pub mod mock;
 pub mod protocol;

@@ -296,7 +296,7 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(shutdown)));
+            servers.spawn(std::future::IntoFuture::into_future(axum::serve(dsfront::linger::LingerListener::new(l), routes.clone().into_make_service_with_connect_info::<dsfront::linger::Peer>()).with_graceful_shutdown(shutdown)));
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");

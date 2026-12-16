@@ -87,7 +87,9 @@ drips its headers a byte at a time holds the slot no longer; the name's lookup i
 connection ends when the redirect is taken. A URL, and every redirect's, is at most 8,192 characters.
 `{"ping": 1}` is answered `{"ok": true}` at once by the connection's own thread, before any lane or the intake: the front-end's way to
 tell a busy worker (its long calls run on) from a hung one. A call whose JSON does not parse, or that fails before its raw part is read,
-is answered with its error and its connection closed. A URL whose host the worker cannot connect to (its name does not resolve there, the connection is refused or
+is answered with its error and its connection closed: the write side is shut (the client reads the answer, then the end), what the client
+still sends is read and thrown away, at most `--linger-bytes` and for `--linger-s`, and only then is the socket closed, since a socket
+closed with input unread is reset, and a client whose stack drops an answer it has not read when it sees a reset never reads it. A URL whose host the worker cannot connect to (its name does not resolve there, the connection is refused or
 unroutable, the connect times out) is answered with `"code": "unreachable"`, and the front-end asks the next worker; once connected,
 any failure (an HTTP error, a slow or cut body, a body over 32 MiB, bytes that are no image) is final, and when no worker reaches the
 host the client gets the last worker's answer (400). The response of an images call is a run
@@ -114,6 +116,7 @@ from its length to the end of its response.
 | `--max-rows N` | 40,000 | rows (image tokens) of all a request's images; `dsfront` sends its own cap and the lower applies |
 | `--max-bytes N` | 32 MiB | one fetched image |
 | `--max-request-bytes N` | 72 MiB | one request frame; a larger one is read and thrown away in pieces and answered with an error |
+| `--linger-bytes N`, `--linger-s S` | 64 MiB, 5 | what a client may still send to a connection the worker closes after an answer, read and thrown away, and for how long, before the socket is closed |
 | `--max-side N` | 8,192 | the longest side, read from the header before anything is decoded; a call's `max_side` lowers it (4,096 for a request of 15 or more images: DeepSeek's rule; an images call counts its own) |
 | `--max-video-bytes N` | 128 MiB | one clip |
 | `--video-timeout-s S` | 60 | the frame process's time |
@@ -158,7 +161,10 @@ its place up if its client leaves). Without
 `--media-addr` and without `--vision`, image requests are refused; `--vision engine` given without `--media-addr` is an error. A
 request that cannot run is answered 400 (DeepSeek's limits, a file that does not decode) or 413 (a whole request's pixels past the frame
 stage, a body over its limit, a request whose images need more memory than the engine's largest lease) and never reaches the engine; one
-whose lease the engine cannot lend now (the workers' limits could not be set) is answered 503. `--vision container --vision-addr HOST:PORT` is the alternative path, against a text-only engine (started without
+whose lease the engine cannot lend now (the workers' limits could not be set) is answered 503. Such an answer (and any other sent before
+the request's body was read) is followed by a lingering close: the front-end shuts its write side, reads what the client still sends and
+throws it away, at most 64 MiB and for 5 s, and only then closes the socket; a socket closed with input unread is reset, and a client whose
+stack drops an answer it has not read when it sees a reset never reads it. `--vision container --vision-addr HOST:PORT` is the alternative path, against a text-only engine (started without
 `--vision-weights`): an engine with the vision weights refuses rows-form images. The encoder's kind is part of every image's
 hash, so a session made under one encoder is never continued under the other.
 

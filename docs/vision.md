@@ -293,7 +293,8 @@ ended two media workers (refused for 10 minutes: [media.md](media.md#the-front-e
 assistant message, or a `file_id` (the Files API is not served); 408 for a body that sends nothing for `--body-idle-s` (30), or that
 sends under `--body-min-kib-s` (16 KiB/s) over one, the front-end's own waits for a lease's grant not counted (its lease, if any, closes:
 a slow body keeps neither memory it was lent nor the front-end's);
-413 for a body over its limit (48 MiB; a declared length over it before a byte is read), a whole request's pixels past
+413 for a body over its limit (48 MiB; a declared length over it before a byte is read; the answer is read by a client that goes on
+sending, since the connection is then closed by lingering: [media.md](media.md#the-front-end)), a whole request's pixels past
 the engine's 400 MiB frame, or a request whose images need more memory than the largest lease; 503 when no media worker answers, or when the engine cannot lend a request's image memory now (text requests are
 unaffected). A whole request (an engine of version 7, the
 encoder container) over `--max-image-rows-in-flight` waits for room, first come first served. `input_image` parts (the Responses

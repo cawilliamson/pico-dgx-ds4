@@ -432,6 +432,83 @@ class RawPartTests(unittest.TestCase):
         self.assertIn("larger than 1000 bytes", h["error"])
 
 
+def send_after_refusal(port, call_json, junk_pieces, piece=65536, pause=0.0, read_first=False):
+    """A client that makes a refused call, keeps sending (`junk_pieces` of `piece` bytes), reads to the end.
+    Returns the answer's JSON or None, and whether the connection was reset."""
+    reset, answer, got = False, None, b""
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        j = json.dumps(call_json).encode()
+        s.sendall(struct.pack("<I", len(j)) + j)
+        if read_first:
+            s.settimeout(10)
+            while len(got) < 4 or len(got) < 4 + struct.unpack("<I", got[:4])[0] + 8:
+                d = s.recv(65536)
+                if not d:
+                    break
+                got += d
+            s.settimeout(None)
+        try:
+            for _ in range(junk_pieces):
+                s.sendall(b"\0" * piece)
+                if pause:
+                    time.sleep(pause)
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            reset = True
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                got += d
+        except OSError:
+            reset = True
+        if len(got) >= 4:
+            (n,) = struct.unpack("<I", got[:4])
+            answer = json.loads(got[4:4 + n]) if len(got) >= 4 + n else None
+    return answer, reset
+
+
+class RefusedCallCloseTests(unittest.TestCase):
+    """A call refused before its raw part is read is answered; the connection is then closed so that the
+    client still reads the answer: what it keeps sending is read and thrown away, within a bound."""
+
+    def refused(self, *flags):
+        mw = worker("--max-bytes", "1000", "--max-request-bytes", "4000", *flags)
+        srv = Served(mw)
+        self.addCleanup(srv.close)
+        return srv
+
+    def test_a_refused_call_is_answered_and_closed_without_a_reset(self):
+        srv = self.refused()
+        answer, reset = send_after_refusal(srv.port, {"pixels": {"raw": 10_000_000}, "max_side": 8192}, 40)
+        self.assertIsNotNone(answer, "the answer was not read")
+        self.assertFalse(answer["ok"])
+        self.assertIn("larger than 1000 bytes", answer["error"])
+        self.assertFalse(reset, "the connection was reset: the worker closed it with the client's bytes unread")
+
+    def test_the_drain_stops_at_its_bytes(self):
+        srv = self.refused("--linger-bytes", "300000", "--linger-s", "20")
+        t0 = time.monotonic()
+        answer, reset = send_after_refusal(srv.port, {"pixels": {"raw": 10_000_000}, "max_side": 8192}, 400, read_first=True)
+        self.assertIsNotNone(answer)
+        self.assertTrue(reset, "the worker went on reading past its bound")
+        self.assertLess(time.monotonic() - t0, 10, "it waited for its seconds, not for its bytes")
+
+    def test_the_drain_stops_at_its_seconds(self):
+        srv = self.refused("--linger-bytes", "100000000", "--linger-s", "1")
+        j = json.dumps({"pixels": {"raw": 10_000_000}, "max_side": 8192}).encode()
+        with socket.create_connection(("127.0.0.1", srv.port)) as s:
+            s.sendall(struct.pack("<I", len(j)) + j)
+            time.sleep(0.3)
+            s.sendall(b"\0" * 10)
+            time.sleep(1.2)
+            with self.assertRaises(OSError):
+                for _ in range(30):
+                    s.sendall(b"\0" * 10)
+                    time.sleep(0.1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

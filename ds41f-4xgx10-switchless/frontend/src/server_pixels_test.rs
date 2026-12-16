@@ -245,7 +245,7 @@ async fn rig_paced(tag: &str, version: u32, delay: Duration) -> Rig {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let routes = router(app.clone());
-    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(crate::linger::LingerListener::new(l), routes).await.unwrap() });
     Rig { addr, seen, workers, app, path, server, mock }
 }
 
@@ -283,7 +283,7 @@ async fn rig_late(tag: &str, version: u32, after: Duration, f: impl FnOnce(&mut 
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let routes = router(app.clone());
-    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(crate::linger::LingerListener::new(l), routes).await.unwrap() });
     Rig { addr, seen, workers, app, path, server, mock }
 }
 
@@ -322,7 +322,7 @@ async fn rig_cfg_max(tag: &str, kind: VisionKind, version: u32, lease_max: (u64,
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let routes = router(app.clone());
-    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(crate::linger::LingerListener::new(l), routes).await.unwrap() });
     Rig { addr, seen, workers, app, path, server, mock }
 }
 
@@ -674,7 +674,7 @@ async fn plan_and_pixels_spread_over_the_workers_and_a_dead_one_is_skipped() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let routes = router(app.clone());
-    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(crate::linger::LingerListener::new(l), routes).await.unwrap() });
     let imgs: Vec<String> = (0..40).map(|i| image_url(3, 3, 1 + i)).collect();
     let (status, a) = chat(addr, json!([user("spread", &imgs)])).await;
     assert_eq!(status, 200, "{a}");
@@ -735,10 +735,12 @@ async fn post(addr: std::net::SocketAddr, path: &str, body: &Value, limit: Durat
     let _ = s.write_all(head.as_bytes()).await;
     let _ = s.write_all(body.as_bytes()).await;
     let mut got = Vec::new();
-    let _ = tokio::time::timeout(limit, s.read_to_end(&mut got)).await.expect("no answer within the limit");
+    let read = tokio::time::timeout(limit, s.read_to_end(&mut got)).await.expect("no answer within the limit");
     let text = String::from_utf8_lossy(&got).to_string();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let Some(status) = head.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()) else {
+        panic!("no status line came ({} bytes read{}): {head:?}", got.len(), read.err().map_or(String::new(), |e| format!(", then the read failed: {e}")));
+    };
     (status, serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_string())))
 }
 
@@ -1137,7 +1139,7 @@ async fn a_clip_goes_to_the_workers_like_any_call() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let routes = router(app.clone());
-    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(crate::linger::LingerListener::new(l), routes).await.unwrap() });
     let msg = json!({"role": "user", "content": [{"type": "text", "text": "what happens"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]});
     let (status, a) = chat(addr, json!([msg])).await;
     assert_eq!(status, 200, "the clip went to a worker that answers: {a}");
@@ -1407,8 +1409,6 @@ async fn lend_one_large_still_webp_beside_another_image_fits_the_served_lease() 
     assert_eq!(asked, big + small, "W before the final is the two looks' sum, not twice the large one ({} MiB): {st:?}", 2 * big >> 20);
 }
 
-/// When the engine refuses the final STAGE (the mock names 4 GiB in its CAPS but grants at most 300 MiB: refused as unavailable),
-/// the request ends at once with 503, no SUBMIT goes, and the front-end sends no close after it: a refusal is terminal (the lease
 fn webp_with(w: u32, h: u32, len: usize) -> Vec<u8> {
     let mut x = vec![0u8; 4];
     x.extend(&(w - 1).to_le_bytes()[..3]);
@@ -1442,6 +1442,8 @@ async fn lend_two_looks_that_do_not_fit_together_run_one_after_the_other() {
     assert_eq!(log, ["look", "done", "look", "done"], "the looks overlapped: {log:?}");
 }
 
+/// When the engine refuses the final STAGE (the mock names 4 GiB in its CAPS but grants at most 300 MiB: refused as unavailable),
+/// the request ends at once with 503, no SUBMIT goes, and the front-end sends no close after it: a refusal is terminal (the lease
 /// ended in the engine's book).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lend_a_refused_final_ends_the_request_without_a_submit() {
