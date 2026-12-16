@@ -10,6 +10,9 @@ with its licence:
   `ref/inventory.*` are this project's own.
 - `ds41f-4xgx10-switchless/frontend/src/encoding.rs`: a port to Rust of DeepSeek's `encoding/encoding.py`
   (V4.1's and 1017's), a derivative under the same MIT licence.
+- `ds41f-4xgx10-switchless/frontend/vendor/deepseek-recipe` and `vendor/deepseek-recipe-encoding`: DeepSeek's
+  published crates at 0.2.0 (https://github.com/deepseek-ai/deepseek-recipe), with the changes each one's
+  `PATCHES.md` lists; MIT, each with its own `LICENSE`.
 - `ds41f-4xgx10-switchless/engine/engram/py/make_hashmap_stdlib.py`: a port to Python's standard library
   of DeepSeek's `inference/engram.py` token map, primes and hash multipliers (MIT, as above) and of numpy's
   `SeedSequence`, `PCG64` and `Generator.integers` (BSD-3-Clause, Copyright (c) NumPy Developers,

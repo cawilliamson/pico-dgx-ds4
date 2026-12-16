@@ -227,7 +227,7 @@ cases and 25 % faster at 112 / 128 rows; collectives at 17 to 128 rows, 1,332 ch
 with 133 steps of 97 to 128 rows; against steps of 96 rows code at 32 users +6.3 to +7.6 % (tokens a wall millisecond, three runs),
 24 users +0.6 to +1.5 %, chat at 16 to 32 users within 0.5 %. Prompts that arrive together must be read whole for the wide steps to
 form ([`docs/interleave.md`](interleave.md)): read in pieces, 32 texts sent at once never passed 39 rows a step. The 128-row limit
-takes 128 more chunks (0.35 GiB, 0.5M positions) of every Spark's store: 8,768 chunks as served.
+takes 128 more chunks (0.35 GiB, 0.5M positions) of every Spark's store: 10,304 chunks as served.
 
 ## Steps of up to 96 rows
 

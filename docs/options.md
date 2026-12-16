@@ -172,6 +172,9 @@ The interleave settings change live from the dashboard.
 | `--ring-cap BYTES` | 4194304 | 4194304 | The ring's collective buffer a rank. |
 | `--profile-from-req N` | 0 | 0 | Request N's first command opens nsys's capture range on every rank. |
 
+nsys's graph-node trace (`--cuda-graph-trace=node`) on an engine with 8 or more users generating has ended it with a GPU memory fault
+(Xid 31). It has only been seen with the profiler attached. Do not trace an engine that is serving users.
+
 Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`) stop the start with a line naming
 `--pool-free-gib` and `--pool-tokens`.
 
