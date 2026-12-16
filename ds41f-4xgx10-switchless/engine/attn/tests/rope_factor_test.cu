@@ -226,7 +226,6 @@ void part_c() {
   check(attn::rope_table_rows(65536) == 65536 && attn::rope_table_rows(65536, 8) == 65544, "small windows lose rows", 0);
 }
 
-// The plain rotation of layers 0-1 and the drafter is computed, never read from a table. Proves, on the rows a model
 // reads (small, middle, the last rows of the 1M window plus the drafter's 8), that rope_at on rope_plain_calc() equals the
 // plain table's entry in cos and in sin, bit for bit, at every pair. Needs one GPU; not a host test (powf/cosf/sinf are
 // device functions). Run: ./rope_factor_test

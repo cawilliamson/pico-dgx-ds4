@@ -1082,7 +1082,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   }
   sync();
   cudaFree(hc_tmp);
-  sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), nullptr, nunits);
+  sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), rope_plain_tab, nunits);
   sp.draft->use_slot(cur_unit);
   if (opt.tree_probe) sp.draft->enable_probe();
   // stack4: DSGB10_CF_MLP=FILE (dspark::kCfWords fp32 words; the same file on every rank, or the start dies) turns the

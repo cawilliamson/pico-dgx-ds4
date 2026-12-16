@@ -98,7 +98,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | mHC projections, whole | 157 MB | 40 × 2 × [24][20480] fp32, all-gathered at bind |
 | compressed KV + index keys | 58 MB | layers 2, 8, 14 (ratio 2) and 20 (ratio 1); 356 B per entry: 256 KV, 32 scales, 64 key, 4 key scale; replicated |
 | window rings | 5.4 MB | 40 layers × 256 slots × (512 + 16) B, FP8 |
-| RoPE tables | 34 MB | plain and YaRN, max_ctx × 32 × float2 |
+| RoPE tables | 514 MiB | plain and YaRN at factor 16, each min(max_ctx + margin, 1M + 4096) × 32 × float2 (257 MiB); factors 32 and 64 computed |
 | step buffers | ~12 MB | R ≤ 8: activations, split-K partials, gathered logits (4.1 MB) |
 | Engram row cache | 4 GiB (1 GiB in the runs below) | host memory, plus pinned staging |
 | prefill buffers and gathered weights | 3.76 GiB (4096-row chunks), 4.89 GiB (8192) | made at startup (serve, `--big`); wo_b's slices are 1.68 GB of it. The dense index scans' key scratch is one batch of rows since 2026-10-12, not every row: about 0.2 GiB less at 65536; at 266240 (8192) 4.69 GiB, from 5.77 |

@@ -221,8 +221,8 @@ struct Model::Impl {
   // rope_y16: the YaRN layers' table, its rope_y16_rows positions written once when the model is made and only read after,
   // then its tail (attn.h rope_tail_off): attn::kRopeTailRows rows for each of a step's kMaxRows entries, where a step with
   // entries of factors 32 and 64 writes their rotations (forward_rows: attn::rope_tail, from rope_freq_d) and from which
-  // they read them (StepIn::roff). The plain rotation (layers 0-1 and the drafter, theta 1e4) has no table: plain()
-  // computes it at every factor.
+  // they read them (StepIn::roff). The plain rotation (layers 0-1 and the drafter): rope_plain_tab at
+  // factor 16, computed at 32 and 64.
   float2* rope_y16 = nullptr;
   int rope_y16_rows = 0;
   float* rope_freq_d = nullptr;  // [3][32]: attn::rope_freqs
@@ -236,7 +236,8 @@ struct Model::Impl {
     return a;
   }();
   int sf = 16;
-  attn::Rope plain() const { return attn::rope_plain_calc(); }
+  float2* rope_plain_tab = nullptr;
+  attn::Rope plain() const { return sf == 16 ? attn::Rope(rope_plain_tab) : attn::rope_plain_calc(); }
   attn::Rope yarn() const { return sf == 16 ? attn::Rope(rope_y16) : attn::rope_yarn_calc(sf); }
   // A step's YaRN rotation for its rows from r0 on: the table with each row's offset (StepIn::roff), at every factor.
   attn::Rope yarn_step(int r0) const {

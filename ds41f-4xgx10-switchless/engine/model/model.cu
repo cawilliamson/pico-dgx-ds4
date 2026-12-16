@@ -427,12 +427,17 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  // The YaRN layers' rotation at factor 16 is a table; at 32 and 64 a step's rows read theirs from the table's tail, which the
-  // step writes (forward_rows), and a prefill computes it from (position, factor). The plain rotation (layers 0-1 and the
-  // drafter) is always computed (attn.h Rope: the same bits as a table), so no table is taken for it.
-  if (rank == 0)
-    std::printf("model: plain RoPE computed, no table: %.2f GiB a rank not taken\n",
-                (double)attn::rope_table_rows(opt.max_ctx, 8) * 32 * sizeof(float2) / (1024.0 * 1024.0 * 1024.0));
+  // The rotations at factor 16 are tables (rope_y16, rope_plain_tab) holding a factor-16 session's window
+  // and a margin; sessions at factors 32 and 64 reach past them: their YaRN rows read the table's tail,
+  // which the step writes, and their plain rotation is computed (attn::rope_plain_calc, the same bits).
+  {
+    const int rows = attn::rope_table_rows(opt.max_ctx, 8);
+    rope_plain_tab = dalloc<float2>((size_t)rows * 32);
+    attn::rope_table_build(rope_plain_tab, rows, false, st);
+    if (rank == 0)
+      std::printf("model: plain RoPE table of %d positions (%.2f GiB a rank); computed past it\n", rows,
+                  (double)rows * 32 * sizeof(float2) / (1024.0 * 1024.0 * 1024.0));
+  }
   rope_y16_rows = attn::rope_table_rows(opt.max_ctx);
   rope_y16 = dalloc<float2>(((size_t)rope_y16_rows + (size_t)attn::kRopeTailRows * kMaxRows) * 32);
   attn::rope_table_build(rope_y16, rope_y16_rows, true, 16, st);
