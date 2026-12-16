@@ -1,8 +1,8 @@
 # deploy/setup.conf: your four Sparks, for deploy/setup.sh (run on rank 0). Copy this file and fill in every value.
 
 # The checkpoint folder printed by:
-#   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
-CHECKPOINT=/home/<user>/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
+#   hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
+CHECKPOINT=/home/<user>/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522
 
 # Rank 0 first: hostname, LAN address (ssh), rail A address, rail B address.
 SPARK0="<hostname> <lan-address> <rail-a-address> <rail-b-address>"

@@ -44,6 +44,7 @@ Every Spark keeps its own files under `~/dsgb10/`: `weights/rank<r>.dsw`, `visio
 
 ## The checkpoint
 
-This repository serves `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `1bae0e1088993b9b82de08f59de5be5a34e42170`
+This repository serves `deepseek-ai/DeepSeek-V4.1-Flash-1214` at revision `1589ebaad349c28fa53ee02584ff0b48c1728522`
 ([setup.md, section 3](setup.md#3-the-checkpoint)); the confidence network that decides how many drafts a step checks was fitted
-on it. The checkpoints that pico-dgx-ds4's files and reference hashes were made from are named in its layout.md.
+on the checkpoint served before it, 1017. 1214 has 1017's architecture tensor for tensor (the same names, dtypes, shapes and byte lengths) with new
+values, so the plan and the files' sizes are the same and every file is cut again. The checkpoints that pico-dgx-ds4's files and reference hashes were made from are named in its layout.md.

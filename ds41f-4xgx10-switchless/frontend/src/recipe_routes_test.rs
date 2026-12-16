@@ -687,6 +687,19 @@ fn chat_model_names_resolve_to_a_weights_path() {
     assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m", None));
 }
 
+#[test]
+fn chat_1017_names_still_convert() {
+    let served = ServerConfig { model_name: crate::served::MODEL_NAME.into(), ..cfg() };
+    let ask = |c: &ServerConfig, m: &str| answer(c, &json!({"model": m, "messages": [{"role": "user", "content": "hi"}]})).map(|a| (a.asked.model.clone(), a.asked.ablit));
+    let (new, old) = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017");
+    assert_eq!(ask(&served, new).unwrap(), (new.to_string(), None));
+    assert_eq!(ask(&served, &format!("{new}-ablit")).unwrap(), (format!("{new}-ablit"), Some(true)));
+    assert_eq!(ask(&served, old).unwrap(), (old.to_string(), None));
+    assert_eq!(ask(&served, &format!("{old}-ablit")).unwrap(), (format!("{old}-ablit"), Some(true)));
+    assert_eq!(ask(&served, "other").unwrap(), (new.to_string(), None));
+    assert_eq!(ask(&cfg(), old).unwrap(), ("m".to_string(), None));
+}
+
 /// recipe writes each image as this checkpoint's placeholder, a special range of its own (its mapping, `options`); the placeholder typed
 /// in a message is text. recipe's default spelling `<｜image｜>` is no token of the tokenizer: a range of it is refused, so a render
 /// that lost the mapping would be refused (500), never encoded some other way.

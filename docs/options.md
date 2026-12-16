@@ -343,7 +343,7 @@ The served values are the defaults (`frontend/src/served.rs`).
 | `--api-key-file PATH` | none | `/v1` and the dashboard require this key (the file's content, trimmed). Without it requests are not authenticated, with a warning. |
 | `--engine-socket PATH` | `/tmp/dsgb10-engine.sock` | Rank 0's socket. |
 | `--tokenizer PATH` | `~/dsgb10/model/tokenizer.json` | The checkpoint's `tokenizer.json`. A file that cannot be read stops the start. |
-| `--model-name NAME` | `deepseek-v4.1-flash-1017` | The served name; `NAME-ablit` is served beside it. |
+| `--model-name NAME` | `deepseek-v4.1-flash-1214` | The served name; `NAME-ablit` is served beside it. On the default name the 1017 engine's `deepseek-v4.1-flash-1017` and `-1017-ablit` still answer as they did. |
 | `--no-ablit-alias` | | Serve `NAME` only. |
 | `--thinking`, `--no-thinking` | thinking on | Thinking for a request that does not say. The later of the two wins. |
 | `--temperature T`, `--top-p P` | 1.0, 1.0 | Sampling defaults for a request that names none (temperature 0 to 2; top_p above 0 and at most 1). DeepSeek's rules apply: thinking on, temperature 1.0 and top_p at least 0.95; thinking off, top_p 1.0. |

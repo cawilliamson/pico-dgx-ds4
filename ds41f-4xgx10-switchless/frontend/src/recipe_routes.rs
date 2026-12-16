@@ -8,13 +8,8 @@
 //! send, its prompt is byte for byte the chat route's for the same conversation, so a conversation is the same prompt and
 //! finds the same cached prefix whichever route it comes by.
 //!
-//! What this file adds, and nothing else: the served name and its ablit alias; the server's sampling defaults where a
-//! request names none, with DeepSeek's sampling rules for the mode (recipe's) applied to them as to a request's; recipe's image
-//! token spelled as this checkpoint's placeholder (recipe's own special-token mapping); the rendered prompt kept with recipe's
-//! special ranges, so a control token's spelling in a client's text stays text (`TokenizerEncoder::encode_ids`'s contract);
-//! recipe's image sources as the media worker's records; the numbers of tool-call arguments and tool schemas written as Python
-//! writes them (the reference encoder's); the reply's text, its token counts and the engine's usage handed to recipe; each
-//! protocol's errors.
+//! This file adds: the served name and the older engine's names, sampling defaults, the image placeholder,
+//! special ranges, Python-style numbers in tool arguments, the engine's usage and each protocol's errors.
 
 use super::*;
 use deepseek_recipe::anthropic::MessagesRequest;
@@ -249,6 +244,8 @@ fn options(cfg: &ServerConfig) -> ConversionOptions {
     if cfg.ablit_alias {
         names.push((format!("{}-ablit", cfg.model_name), ModelVersion::DeepseekV41Flash));
     }
+    // the older engine's names, which `resolve_model` lets through under the name sent
+    names.extend(crate::served::legacy_names(&cfg.model_name, cfg.ablit_alias).into_iter().map(|(n, _)| (n, ModelVersion::DeepseekV41Flash)));
     ConversionOptions::new()
         .with_model_versions_by_name(names)
         .with_default_thinking_mode(cfg.default_thinking)

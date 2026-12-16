@@ -1,6 +1,6 @@
 # Vision input (image_url / image parts)
 
-DeepSeek-V4.1-Flash-1017 ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
+DeepSeek-V4.1-Flash (1017, 1214) ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
 ~0.4B parameters) and per-layer image routing biases (`ffn.gate.bias_vl`). This build serves it with no change to
 the text path: text requests run the same code, the same kernels and the same memory as before.
 
@@ -36,7 +36,7 @@ decode: untouched (no flag, no branch, same graphs)
   take the chunk path (the small-rows step path has no injection). After the prompt, the spans are cleared.
   Every new line of engine code is behind `!img_span.empty()` or the flag.
 
-The served checkpoint's vision tensors and `bias_vl` are byte-identical to stock 1017.
+The vision files are cut from the served checkpoint's own vision tensors and `bias_vl` by `dsw_convert --vision`, and `dsw_verify --vision` compares every byte. (The measurements below were made on 1017, whose tensors were byte-identical to stock; 1214's have not been compared with 1017's.)
 
 ## Measured (2026-11-07, 4x GB10, same scripts as the 05f572f gates)
 

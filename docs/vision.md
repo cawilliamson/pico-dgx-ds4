@@ -30,7 +30,7 @@ prefill: the rows at their span, the image routing bias, no Engram on span rows 
 
 ## The model's vision part
 
-DeepSeek-V4.1-Flash-1017 ships, beside the text model:
+DeepSeek-V4.1-Flash ships, beside the text model:
 
 - a **vision tower** (`vision.*`): a patch embedding of 14 x 14-pixel patches, 32 transformer blocks of width 1,024 (16 attention
   heads of 64, a SwiGLU MLP 2,816 wide), 2-D rotary positions and a final norm;

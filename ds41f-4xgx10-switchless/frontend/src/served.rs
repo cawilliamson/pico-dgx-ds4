@@ -2,7 +2,9 @@
 //! measured configuration. Each can still be given another value; `--no-thinking` turns thinking off. What describes one
 //! machine (the tokenizer's path, the node samplers' and media worker's addresses, the fan tool) is not here.
 
-pub const MODEL_NAME: &str = "deepseek-v4.1-flash-1017";
+pub const MODEL_NAME: &str = "deepseek-v4.1-flash-1214";
+/// The served name of the previous checkpoint: still accepted, with and without `-ablit`.
+pub const LEGACY_MODEL_NAME: &str = "deepseek-v4.1-flash-1017";
 pub const THINKING: bool = true;
 pub const MAX_TOKENS: u32 = 1_048_576;
 pub const TEMPERATURE: f32 = 1.0;
@@ -26,6 +28,19 @@ pub fn check_sampling(temperature: f32, top_p: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// The names a request may still send for the 1017 engine's two models, each with whether it asks for the
+/// edit; only for the default served name. Neither is listed by `/v1/models`.
+pub fn legacy_names(served: &str, ablit_alias: bool) -> Vec<(String, bool)> {
+    if served != MODEL_NAME {
+        return Vec::new();
+    }
+    let mut names = vec![(LEGACY_MODEL_NAME.to_string(), false)];
+    if ablit_alias {
+        names.push((format!("{LEGACY_MODEL_NAME}-ablit"), true));
+    }
+    names
+}
+
 /// Thinking for requests that do not say: on, unless `--no-thinking` is given. `--thinking` spells the default out; when
 /// both are given, the later one wins.
 pub fn default_thinking(args: &[String]) -> bool {
@@ -43,13 +58,24 @@ mod tests {
     /// The served list, as the settings file holds it (FRONT_ARGS without the machine's own values).
     #[test]
     fn the_served_list() {
-        assert_eq!(MODEL_NAME, "deepseek-v4.1-flash-1017");
+        assert_eq!(MODEL_NAME, "deepseek-v4.1-flash-1214");
         assert_eq!(MAX_TOKENS, 1_048_576);
         assert_eq!(TEMPERATURE, 1.0);
         assert_eq!(TOP_P, 1.0);
         assert_eq!(FRONT_MIB, 840);
         assert_eq!(HOLD_S, 900);
         assert!(default_thinking(&args("dsfront serve")), "thinking on unless turned off");
+    }
+
+    #[test]
+    fn the_1017_names_stay_answerable() {
+        assert_eq!(
+            legacy_names(MODEL_NAME, true),
+            vec![("deepseek-v4.1-flash-1017".to_string(), false), ("deepseek-v4.1-flash-1017-ablit".to_string(), true)]
+        );
+        assert_eq!(legacy_names(MODEL_NAME, false), vec![("deepseek-v4.1-flash-1017".to_string(), false)], "no edit served: no name that asks for it");
+        assert!(legacy_names("m", true).is_empty());
+        assert!(legacy_names("deepseek-v4.1-flash-1017", true).is_empty());
     }
 
     #[test]

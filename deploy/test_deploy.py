@@ -7,7 +7,9 @@ source tree, a temporary HOME and a stand-in systemctl).
 import json
 import os
 import re
+import hashlib
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -258,6 +260,140 @@ class SetupTests(unittest.TestCase):
         self.assertIn("%s --user enable pico-engine pico-front" % self.home[0], log)
 
 
+    def stand_in_checkpoint(self):
+        """The checkpoint folder gets an index file; returns its sha256, which the run is told is the pin."""
+        index = os.path.join(self.ckpt, "model.safetensors.index.json")
+        with open(index, "w") as f:
+            f.write('{"metadata": {"total_size": 1}, "weight_map": {}}')
+        os.utime(index, (1765000000, 1765000000))
+        self.env["SETUP_INDEX_SHA256"] = hashlib.sha256(open(index, "rb").read()).hexdigest()
+        return self.env["SETUP_INDEX_SHA256"]
+
+    def stand_in_rank_files(self, r, marker, source=None, created="2026-12-15T01:02:03Z"):
+        """Spark r's weight file (a header only: what setup reads of it) and its marker (None: no marker)."""
+        d = os.path.join(self.home[r], "dsgb10", "weights")
+        os.makedirs(d, exist_ok=True)
+        hdr = struct.pack("<8sIIIIII QQQQ II 64s256s32s", b"DSGB10W\0", 1, 4096, r, 4, 0, 512, 0, 0, 0, 0, 4096, 0, b"model",
+                          (source or self.ckpt).encode(), created.encode())
+        with open(os.path.join(d, "rank%d.dsw" % r), "wb") as f:
+            f.write(hdr.ljust(4096, b"\0"))
+        if marker is not None:
+            with open(os.path.join(d, ".complete-rank%d" % r), "w") as f:
+                f.write(marker)
+
+    def weights_run(self):
+        p = subprocess.run(["bash", self.setup_sh, "weights"], env=self.env, capture_output=True, text=True, timeout=120)
+        return p, p.stdout + p.stderr
+
+    def snapshot(self):
+        """Every rank's weight file and marker, byte for byte."""
+        out = {}
+        for r in range(4):
+            d = os.path.join(self.home[r], "dsgb10", "weights")
+            for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                out[(r, n)] = open(os.path.join(d, n), "rb").read()
+        return out
+
+    def test_files_marked_with_this_checkpoint_are_kept(self):
+        ident = self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "index %s\n" % ident)
+        before = self.snapshot()
+        p, out = self.weights_run()
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(out.count("cut from this checkpoint: kept"), 4, out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_files_marked_with_another_checkpoint_are_refused_and_left_as_they_are(self):
+        ident = self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "index %s\n" % (ident if r != 2 else "0" * 64))
+        before = self.snapshot()
+        p, out = self.weights_run()
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("Spark 2", out)
+        self.assertIn("cut from another checkpoint", out)
+        self.assertIn("Changing the checkpoint", out)
+        self.assertEqual(self.snapshot(), before, "a file or marker was changed")
+
+    def test_an_old_marker_is_adopted_only_for_a_file_cut_from_this_checkpoint_after_its_last_file(self):
+        ident = self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "")
+        p, out = self.weights_run()
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(out.count("recorded, kept"), 4, out)
+        for r in range(4):
+            self.assertEqual(open(os.path.join(self.home[r], "dsgb10", "weights", ".complete-rank%d" % r)).read(), "index %s\n" % ident)
+
+    def test_an_old_marker_on_a_file_cut_from_another_folder_is_refused(self):
+        self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "", source="/home/x/models/DeepSeek-V4.1-Flash-1017")
+        before = self.snapshot()
+        p, out = self.weights_run()
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("no record of its checkpoint", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_an_old_marker_on_a_file_older_than_the_checkpoints_files_is_refused(self):
+        self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "", created="2025-11-01T00:00:00Z")
+        p, out = self.weights_run()
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("cut from another checkpoint", out)
+
+
+    def check_run(self, free_gib):
+        """The check step with `free_gib` GiB free on every Spark (a stand-in df); its output."""
+        df = os.path.join(self.root, "fakebin", "df")
+        with open(df, "w") as f:
+            f.write("#!/bin/bash\necho Avail; echo %d\n" % (free_gib << 20))
+        os.chmod(df, 0o755)
+        p = subprocess.run(["bash", self.setup_sh, "check"], env=self.env, capture_output=True, text=True, timeout=120)
+        return p.stdout + p.stderr
+
+    def test_the_check_names_files_of_another_checkpoint_before_anything_is_changed(self):
+        ident = self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "index %s\n" % (ident if r != 2 else "0" * 64))
+        out = self.check_run(900)
+        self.assertIn("Spark 2 (", out)
+        self.assertIn("cut from another checkpoint", out)
+        self.assertIn("Changing the checkpoint", out)
+        self.assertEqual(out.count("cut from another checkpoint"), 1, "a Spark with this checkpoint's files was named too: " + out)
+
+    def test_an_upgrade_that_keeps_the_weights_needs_little_space(self):
+        ident = self.stand_in_checkpoint()
+        for r in range(4):
+            self.stand_in_rank_files(r, "index %s\n" % ident)
+        self.assertNotIn("GiB needed", self.check_run(32))
+        self.assertEqual(self.check_run(5).count("only 5 GiB free"), 4, "an upgrade needs some space too")
+
+    def test_a_first_install_needs_the_room_for_the_cut_and_names_the_ssd_cache(self):
+        self.stand_in_checkpoint()
+        spill = os.path.join(self.home[1], "dsgb10", "spill")
+        os.makedirs(spill)
+        with open(os.path.join(spill, "rank1.service.spill"), "wb") as f:
+            f.truncate(3 << 30)
+        out = self.check_run(120)
+        self.assertIn("550 GiB needed", out)
+        self.assertEqual(out.count("150 GiB needed"), 3, out)
+        line = next(x for x in out.splitlines() if "Spark 1" in x and "GiB needed" in x)
+        self.assertIn("dsgb10/spill", line, "the engine's SSD cache is what may be deleted")
+        self.assertIn("3 GiB", line)
+        self.assertFalse(any("dsgb10/spill" in x for x in out.splitlines() if "Spark 2" in x), out)
+
+    def test_a_checkpoint_that_is_not_the_one_this_release_serves_is_refused(self):
+        self.stand_in_checkpoint()
+        del self.env["SETUP_INDEX_SHA256"]
+        p, out = self.weights_run()
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("not the checkpoint this release serves", out)
+        self.assertIn("DeepSeek-V4.1-Flash-1214", out)
+
+
 class InstallTests(unittest.TestCase):
     def install(self):
         """pico-ctl.sh install run against a fake source tree, in a temporary HOME, with a systemctl that does nothing."""
@@ -324,6 +460,33 @@ class AgreeTests(unittest.TestCase):
     def test_no_document_names_a_flag_the_front_end_no_longer_has(self):
         for doc in ("README.md", "docs/vision.md", "docs/media.md", "docs/operations.md", "docs/store.md"):
             self.assertFalse("--front-image-mib" in read(doc), "%s names --front-image-mib" % doc)
+
+    def test_the_pinned_edit_is_the_file_in_the_repository_and_the_docs_name_it(self):
+        pin = re.search(r"(?m)^ABLIT_SHA256=([0-9a-f]{64})$", read("deploy/setup.sh")).group(1)
+        with open(os.path.join(REPO, "ds41f-4xgx10-switchless", "tools", "ablit", "ablit.bin"), "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), pin)
+        self.assertEqual(pin, "79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361")
+        for doc in ("docs/setup.md", "docs/ablit.md"):
+            self.assertIn(pin, read(doc), "%s does not give the file's sha256" % doc)
+
+    def test_the_example_and_the_pages_name_the_checkpoint_this_release_serves(self):
+        rev = "1589ebaad349c28fa53ee02584ff0b48c1728522"
+        index = re.search(r"(?m)^INDEX_SHA256=\$\{SETUP_INDEX_SHA256:-([0-9a-f]{64})\}$", read("deploy/setup.sh")).group(1)
+        self.assertEqual(index, "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e")
+        example = read("deploy/setup.conf.example")
+        self.assertIn("DeepSeek-V4.1-Flash-1214 --revision " + rev, example)
+        self.assertIn("models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/" + rev, example)
+        self.assertNotIn("1017", example)
+        for doc in ("docs/setup.md", "docs/layout.md"):
+            self.assertIn(rev, read(doc), "%s does not name the revision" % doc)
+        self.assertIn(index, read("docs/setup.md"), "setup.md does not give the index's sha256")
+
+    def test_the_served_name_is_the_same_in_the_front_end_and_the_pages(self):
+        name = re.search(r'pub const MODEL_NAME: &str = "([^"]+)"', read("ds41f-4xgx10-switchless/frontend/src/served.rs")).group(1)
+        self.assertEqual(name, "deepseek-v4.1-flash-1214")
+        self.assertIn("`%s`" % name, read("docs/options.md"))
+        self.assertIn('"model":"%s"' % name, read("docs/setup.md"))
+        self.assertIn("deepseek-v4.1-flash-1214", re.search(r"(?m)^MODEL=.*$", read("tools/bench/readme-bench.sh")).group(0))
 
 
 if __name__ == "__main__":

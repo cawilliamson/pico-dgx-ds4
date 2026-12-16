@@ -751,11 +751,16 @@ pub struct Prepared {
 }
 
 /// The served name and weights path a request's `model` asks for: `{name}-ablit` (when served) is the
-/// ablated path under that name; anything else, a missing `model` included, is `name` on the default path.
+/// ablated path under that name; the 1017 engine's two names (`served::legacy_names`) are the plain and the
+/// ablated path under the name sent; anything else is `name` on the default path.
 pub fn resolve_model(cfg: &ServerConfig, model: Option<&Value>) -> (String, Option<bool>) {
     match model.and_then(Value::as_str) {
         Some(m) if cfg.ablit_alias && m == format!("{}-ablit", cfg.model_name) => (m.to_string(), Some(true)),
-        _ => (cfg.model_name.clone(), None),
+        Some(m) => match crate::served::legacy_names(&cfg.model_name, cfg.ablit_alias).into_iter().find(|(n, _)| n == m) {
+            Some((name, ablit)) => (name, ablit.then_some(true)),
+            None => (cfg.model_name.clone(), None),
+        },
+        None => (cfg.model_name.clone(), None),
     }
 }
 
@@ -2487,6 +2492,27 @@ pub(crate) mod tests {
         let off = ServerConfig { ablit_alias: false, ..cfg() };
         assert_eq!(resolve_model(&off, Some(&json!("m-ablit"))), ("m".to_string(), None));
         // the chat route's conversion carries it: recipe_routes::tests::chat_model_names_resolve_to_a_weights_path
+    }
+
+    /// The default served name still answers the 1017 engine's two names as that engine did; a server with
+    /// its own `--model-name` treats them as any other name.
+    #[test]
+    fn the_1017_names_resolve_as_they_did() {
+        let c = ServerConfig { model_name: crate::served::MODEL_NAME.into(), ..cfg() };
+        let r = |c: &ServerConfig, m: &str| resolve_model(c, Some(&json!(m)));
+        let (new, old) = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017");
+        assert_eq!(r(&c, new), (new.to_string(), None));
+        assert_eq!(r(&c, &format!("{new}-ablit")), (format!("{new}-ablit"), Some(true)));
+        assert_eq!(r(&c, old), (old.to_string(), None));
+        assert_eq!(r(&c, &format!("{old}-ablit")), (format!("{old}-ablit"), Some(true)));
+        assert_eq!(r(&c, "gpt-4"), (new.to_string(), None));
+        assert_eq!(resolve_model(&c, None), (new.to_string(), None));
+        let off = ServerConfig { ablit_alias: false, ..c.clone() };
+        assert_eq!(r(&off, &format!("{old}-ablit")), (new.to_string(), None), "no edit served: it runs plain, as any other name does");
+        assert_eq!(r(&off, old), (old.to_string(), None));
+        let own = cfg();
+        assert_eq!(r(&own, old), ("m".to_string(), None));
+        assert_eq!(r(&own, &format!("{old}-ablit")), ("m".to_string(), None));
     }
 
 }

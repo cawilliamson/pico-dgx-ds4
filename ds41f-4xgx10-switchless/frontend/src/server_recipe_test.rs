@@ -242,6 +242,45 @@ async fn messages_whole() {
     assert!(m["usage"]["input_tokens"].as_u64().unwrap() > 0 && m["usage"]["output_tokens"].as_u64().unwrap() > 0, "{m}");
 }
 
+async fn get_body(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut got)).await.expect("no answer within 30 s").unwrap();
+    let text = String::from_utf8_lossy(&got).to_string();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (status, if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() })
+}
+
+#[tokio::test]
+async fn the_names_of_the_1017_engine_answer_as_they_did() {
+    let r = rig_with("legacy", None, false, |c| c.model_name = crate::served::MODEL_NAME.into()).await;
+    let (new, old) = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017");
+    let (new_ablit, old_ablit) = (format!("{new}-ablit"), format!("{old}-ablit"));
+    let cases: [(&str, &str, bool); 5] = [(new, new, false), (&new_ablit, &new_ablit, true), (old, old, false), (&old_ablit, &old_ablit, true), ("gpt-4", new, false)];
+    for (asked, echoed, edited) in cases {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"model": asked, "max_tokens": 400, "messages": [{"role": "user", "content": "Hello"}]})),
+            ("/v1/messages", json!({"model": asked, "max_tokens": 400, "messages": [{"role": "user", "content": "Hello"}]})),
+            ("/v1/responses", json!({"model": asked, "input": "Hello"})),
+        ] {
+            let m = whole(r.addr, path, &body).await;
+            assert_eq!(m["model"], echoed, "{path} asked {asked}: {m}");
+            let text = m.to_string();
+            assert!(text.contains("Mock reply to: Hello"), "{path} asked {asked}: {m}");
+            assert_eq!(text.contains("[ablit] "), edited, "{path} asked {asked}: the edit {}: {m}", if edited { "was not asked for" } else { "ran" });
+        }
+    }
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"max_tokens": 50, "messages": [{"role": "user", "content": "Hello"}]})).await;
+    assert_eq!(m["model"], new, "no model: the served name, plain: {m}");
+    let (status, list) = get_body(r.addr, "/v1/models").await;
+    assert_eq!(status, 200, "{list}");
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [new, new_ablit.as_str()], "the list names the served pair only: {list}");
+}
+
 /// A streamed Messages reply: Anthropic's events in their order, the thinking and the text as deltas.
 #[tokio::test]
 async fn messages_streamed() {

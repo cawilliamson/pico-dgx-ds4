@@ -21,9 +21,11 @@ fn usage() -> ! {
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
-      --model-name NAME         deepseek-v4.1-flash-1017; also served as NAME-ablit, which runs a
+      --model-name NAME         deepseek-v4.1-flash-1214; also served as NAME-ablit, which runs a
                                 request on the ablated weights path (NAME and any other `model` run on
-                                the plain path)
+                                the plain path). On the default name the 1017 engine's two names,
+                                deepseek-v4.1-flash-1017 and deepseek-v4.1-flash-1017-ablit, are still
+                                answered as they were (the same two paths, the reply under the name sent)
       --no-ablit-alias          serve NAME only
       --max-tokens N            default and cap for max_tokens: 1048576
       --thinking                thinking on when a request does not say (the default)
@@ -717,7 +719,7 @@ mod tests {
     #[test]
     fn serve_without_settings_is_the_served_configuration() {
         let a = args("dsfront serve");
-        assert_eq!(opt(&a, "--model-name").unwrap_or_else(|| served::MODEL_NAME.into()), "deepseek-v4.1-flash-1017");
+        assert_eq!(opt(&a, "--model-name").unwrap_or_else(|| served::MODEL_NAME.into()), "deepseek-v4.1-flash-1214");
         assert_eq!(parse_opt(&a, "--max-tokens", served::MAX_TOKENS), 1_048_576u32);
         assert_eq!(parse_opt(&a, "--temperature", served::TEMPERATURE), 1.0f32);
         assert_eq!(parse_opt(&a, "--top-p", served::TOP_P), 1.0f32);

@@ -19,7 +19,12 @@ ETC=${SETUP_ETC:-/etc}                       # each Spark's /etc for the network
 CUT=$PICO/cut                                # rank 0's scratch space for the files cut from the checkpoint
 LOG=$PICO/logs                               # the build's and the checks' full output
 RUST_VERSION=1.91.1                          # the Rust release the front-end was built and measured with
-ABLIT_SHA256=42b85416c5c61dae4f1ec6450c86634a1dffc271297a80e414304342f2d3fdd4
+# This release serves DeepSeek-V4.1-Flash-1214 at revision 1589ebaad349c28fa53ee02584ff0b48c1728522.
+# ABLIT_SHA256 is tools/ablit/ablit.bin (docs/ablit.md); INDEX_SHA256 is the checkpoint's
+# model.safetensors.index.json, which names its files: an edit or weights made for another checkpoint are
+# silently wrong. SETUP_INDEX_SHA256 is for the tests' stand-in checkpoint.
+ABLIT_SHA256=79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361
+INDEX_SHA256=${SETUP_INDEX_SHA256:-defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e}
 STEPS=(check network build install weights settings ring media units start)
 declare -A ABOUT=(  # what each step does and how long it took on four Sparks
   [check]="a few seconds: what the later steps need, on all four Sparks"
@@ -61,7 +66,7 @@ load_config() {
 
 # ---- check: everything the later steps rely on, before anything is changed ------------------------------------------
 step_check() {
-  local problems=() line r t
+  local problems=() line r t id='' newest='' state cut
   for t in cmake g++ gcc make git python3 rsync curl openssl docker; do command -v "$t" > /dev/null || problems+=("rank 0 has no $t"); done
   [[ -e /usr/include/infiniband/verbs.h ]] || problems+=("rank 0 has no libibverbs-dev (the file copy over RDMA is built against it)")
   [[ -x /usr/local/cuda-13.0/bin/nvcc ]] || problems+=("rank 0 has no CUDA 13.0 (/usr/local/cuda-13.0/bin/nvcc)")
@@ -69,18 +74,31 @@ step_check() {
   for t in config.json tokenizer.json inference/config.json model.safetensors.index.json; do
     [[ -e $CHECKPOINT/$t ]] || problems+=("the checkpoint has no $t: is the download complete?")
   done
+  [[ ! -r $CHECKPOINT/model.safetensors.index.json || $(checkpoint_id) == "$INDEX_SHA256" ]] ||
+    problems+=("$CHECKPOINT is not the checkpoint this release serves (its index has sha256 $(checkpoint_id), not $INDEX_SHA256): download DeepSeek-V4.1-Flash-1214 at revision 1589ebaad349c28fa53ee02584ff0b48c1728522 (setup.conf.example)")
+  [[ ! -r $CHECKPOINT/model.safetensors.index.json ]] || { id=$(checkpoint_id); newest=$(checkpoint_newest); }
   for r in 0 1 2 3; do
     (( r == 0 )) || ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${LAN[r]}" true 2> /dev/null ||
       { problems+=("rank 0 cannot ssh to ${LAN[r]} without a password (Spark $r)"); continue; }
-    while read -r line; do [[ -z $line ]] || problems+=("Spark $r (${HOST[r]}): $line"); done < <(on_script "$r" "${HOST[r]}" "$GPU_CLOCK" "$r" <<'EOF'
-want_host=$1 clock=$2 rank=$3
+    # the weight files it holds, read here so that nothing is installed beside files the weights step refuses
+    cut=yes
+    if [[ $id == "$INDEX_SHA256" ]]; then
+      state=$(marker_state "$r" "$id" "$newest")
+      case $state in
+        kept|adopt) cut=no ;;
+        stale*) problems+=("Spark $r (${HOST[r]}): its weight files were cut from another checkpoint (${state#stale }); setup never keeps them and never writes over them: move them aside as docs/setup.md says, Changing the checkpoint") ;;
+      esac
+    fi
+    while read -r line; do [[ -z $line ]] || problems+=("Spark $r (${HOST[r]}): $line"); done < <(on_script "$r" "${HOST[r]}" "$GPU_CLOCK" "$r" "$cut" <<'EOF'
+want_host=$1 clock=$2 rank=$3 cut=$4
 [[ $(hostname) == "$want_host" ]] || echo "its hostname is $(hostname), not $want_host as setup.conf says"
 command -v nvidia-smi > /dev/null || echo "no NVIDIA driver (nvidia-smi)"
 for d in mlx5_0 mlx5_2; do [[ -d /sys/class/infiniband/$d ]] || echo "no RDMA device $d (rdma-core and the ConnectX-7 driver)"; done
 sudo -n -l nvidia-smi -lgc "0,$clock" > /dev/null 2>&1 || echo "sudo without a password is missing for: nvidia-smi -lgc 0,$clock (docs/setup.md section 7)"
 sudo -n -l sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' > /dev/null 2>&1 || echo "sudo without a password is missing for: sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' (docs/setup.md section 7)"
-need=$(( rank == 0 ? 550 : 150 )); free=$(( $(df --output=avail -k "$HOME" | tail -1) / 1048576 ))
-(( free >= need )) || echo "only $free GiB free in $HOME, $need GiB needed"
+need=$(( rank == 0 ? 550 : 150 )); [[ $cut == yes ]] || need=20  # the cut: every Spark's files on rank 0, then its own on each; else binaries and an image
+free=$(( $(df --output=avail -k "$HOME" | tail -1) / 1048576 )); cache=$(( $(du -sk --apparent-size "$HOME/dsgb10/spill" 2> /dev/null | cut -f1) + 0 >> 20 ))
+(( free >= need )) || echo "only $free GiB free in $HOME, $need GiB needed$( (( cache < 1 )) || echo " (the engine's SSD cache, ~/dsgb10/spill, holds $cache GiB: with the engine stopped it may be deleted; it holds only kept conversations)")"
 EOF
     )
     on "$r" "grep -qw kho=off /proc/cmdline" || warn "Spark $r runs without the kernel option kho=off; if the engine's start fails in ibv_reg_mr, add it (docs/setup.md section 1)"
@@ -202,11 +220,59 @@ step_install() {
 }
 
 # ---- weights: every Spark's files cut from the checkpoint on rank 0, checked against it, and sent over the fabric ----
+checkpoint_id() {
+  sha256sum < "$CHECKPOINT/model.safetensors.index.json" | cut -d' ' -f1
+}
+checkpoint_newest() {
+  local t; t=$(find -L "$CHECKPOINT" -maxdepth 1 \( -name '*.safetensors' -o -name '*.json' \) -printf '%T@\n' | sort -n | tail -1 | cut -d. -f1); echo "${t:-0}"
+}
+# What Spark $1's marker (weights/.complete-rank$1) says about its files, against checkpoint id $2:
+#   none   no marker: the files are cut (again)       kept   the marker names this checkpoint
+# adopt  an empty marker on a weight file whose header names this
+# checkpoint's folder and is newer than its files ($3)
+#   stale  anything else: another checkpoint's files, or a marker that cannot be told from them
+marker_state() {
+  local r=$1 id=$2 newest=$3 out marker source epoch
+  out=$(on_script "$r" "$r" <<'EOF'
+r=$1; m=$HOME/dsgb10/weights/.complete-rank$r
+[[ -e $m ]] || { echo none; exit 0; }
+echo "marker $(tr -d '\n' < "$m")"
+python3 - "$HOME/dsgb10/weights/rank$r.dsw" <<'PY' 2> /dev/null || echo "header unreadable"
+import calendar, struct, sys, time
+with open(sys.argv[1], "rb") as f:
+    h = struct.unpack("<8sIIIIII QQQQ II 64s256s32s", f.read(struct.calcsize("<8sIIIIII QQQQ II 64s256s32s")))
+text = lambda b: b.split(b"\0", 1)[0].decode()
+print("source", text(h[14]))
+print("created", calendar.timegm(time.strptime(text(h[15])[:19], "%Y-%m-%dT%H:%M:%S")))
+PY
+EOF
+  )
+  [[ $out == none ]] && { echo none; return; }
+  marker=$(sed -n 's/^marker //p' <<< "$out"); source=$(sed -n 's/^source //p' <<< "$out"); epoch=$(sed -n 's/^created //p' <<< "$out")
+  if [[ $marker == "index $id" ]]; then echo kept
+  elif [[ -z $marker && $source == "$CHECKPOINT" && $epoch =~ ^[0-9]+$ ]] && (( epoch >= newest )); then echo adopt
+  else echo "stale ${marker:-no record of its checkpoint (cut by an earlier setup)}"; fi
+}
 step_weights() {
-  local r todo=() workers=()
+  local r todo=() workers=() id newest state stale=()
+  id=$(checkpoint_id)
+  [[ $id == "$INDEX_SHA256" ]] ||
+    die "$CHECKPOINT is not the checkpoint this release serves (its index has sha256 $id, not $INDEX_SHA256): download DeepSeek-V4.1-Flash-1214 at revision 1589ebaad349c28fa53ee02584ff0b48c1728522 (setup.conf.example)"
+  newest=$(checkpoint_newest)
   for r in 0 1 2 3; do
-    if on "$r" "test -e \$HOME/dsgb10/weights/.complete-rank$r"; then say "Spark $r already has its files: kept"; else todo+=("$r"); fi
+    state=$(marker_state "$r" "$id" "$newest")
+    case $state in
+      kept) say "Spark $r already has its files, cut from this checkpoint: kept" ;;
+      adopt) on "$r" "echo 'index $id' > \$HOME/dsgb10/weights/.complete-rank$r"
+             say "Spark $r's files were cut before setup recorded their checkpoint; their header names this one and is newer than its files: recorded, kept" ;;
+      none) todo+=("$r") ;;
+      *) stale+=("Spark $r (${state#stale })") ;;
+    esac
   done
+  if (( ${#stale[@]} )); then
+    printf '  - %s\n' "${stale[@]}" >&2
+    die "files already in ~/dsgb10 were cut from another checkpoint than $CHECKPOINT (index sha256 $id), or setup cannot tell: setup never keeps them and never writes over them, so no two checkpoints' files can mix. Move that Spark's files aside by renaming, then run setup again: docs/setup.md, Changing the checkpoint"
+  fi
   (( ${#todo[@]} )) || return 0
   mkdir -p "$CUT"/{weights,vision,engram,bin}
   cp "$B/weights/dsw_load" "$CUT/bin/"
@@ -221,7 +287,7 @@ step_weights() {
   for r in "${todo[@]}"; do
     on "$r" "\$HOME/dsgb10/bin/dsw_load \$HOME/dsgb10/weights/rank$r.dsw --verify-crc --rank $r" > /dev/null 2>&1 ||
       die "Spark $r's weight file does not load with its CRCs"
-    on "$r" "touch \$HOME/dsgb10/weights/.complete-rank$r"   # written last: a run cut short does this Spark again
+    on "$r" "echo 'index $id' > \$HOME/dsgb10/weights/.complete-rank$r"
   done
   rm -rf "$CUT"
   say "every Spark has its weight file (loaded with every tensor's CRC), its quarter of the image encoder, its Engram shards and the hash map"

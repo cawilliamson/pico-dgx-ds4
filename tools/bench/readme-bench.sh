@@ -10,7 +10,7 @@
 # decodes the same texts. At the end tools/bench/summary.py prints the README's table. About 2 hours.
 # The lossy MoE re-route's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
 # another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
-# Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL (deepseek-v4.1-flash-1017), TESTS.
+# Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL (deepseek-v4.1-flash-1214), TESTS.
 # tools/bench/readme-run/ and readme-run-base/ hold the README's own runs, made this way.
 set -euo pipefail
 
@@ -20,7 +20,7 @@ TB=$REPO/tools/bench                          # bench.py (the users' tests), int
 BENCH=$REPO/ds41f-4xgx10-switchless/bench     # bench.py's cold-prompt and edit-session modes
 URL=${PICO_URL:-http://127.0.0.1:8000/v1}
 KEY=${PICO_KEY_FILE:-$HOME/dsgb10/api-key}
-MODEL=${PICO_MODEL:-deepseek-v4.1-flash-1017}
+MODEL=${PICO_MODEL:-deepseek-v4.1-flash-1214}
 TESTS=${TESTS:-c1 chat16 distinct16 distinct12 distinct24 copies16 chat32 distinct32 copies32 interleave16 interleave prefill edit}
 export DSGB10_KEY_FILE=$KEY DSGB10_MODEL=$MODEL BENCH_LONG=1 BENCH_MAX_TOKENS=2048   # replies of 1-2K tokens
 

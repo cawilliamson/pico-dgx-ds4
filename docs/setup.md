@@ -72,12 +72,15 @@ start and stops at a mismatch, naming the device and the file.
 
 ## 3. The checkpoint
 
-The served checkpoint is [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) at revision
-`1bae0e1088993b9b82de08f59de5be5a34e42170`. The confidence network that decides how many drafts a step checks (`tools/stack4/cfmlp_cml.bin`) was fitted on it; on another checkpoint the
+The served checkpoint is [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at revision
+`1589ebaad349c28fa53ee02584ff0b48c1728522` (the release commit `8108c1f4` has the same weights; `main` differs from it by the model card). Its
+`model.safetensors.index.json` has sha256 `defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e`: `deploy/setup.sh` stops at any other checkpoint, because the edit of
+[section 5.4](#5-the-files-each-spark-needs) and every weight file cut from a checkpoint belong to that checkpoint alone. The confidence network that decides how many drafts a step checks
+(`tools/stack4/cfmlp_cml.bin`) was fitted on the checkpoint this repository served before, DeepSeek-V4.1-Flash-1017; on another checkpoint the
 output stays the model's own but the speed gain can differ. Download it on rank 0 only, as [README, Install](../README.md#install) step 1 does:
 
 ```bash
-~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
+~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
 ```
 
 It prints the folder it saved to (in the Hugging Face cache); that folder is `CHECKPOINT` in `deploy/setup.conf`, and setup.sh makes
@@ -167,14 +170,15 @@ Put both shards of rank `r` and `engram_hashmap.bin` in `~/dsgb10/engram/` of Sp
 map's constants at its start and names a bad file ([engram.md](../ds41f-4xgx10-switchless/docs/engram.md)).
 
 **5.4 The abliteration file** (`ablit.bin`, serves the `-ablit` model name; [ablit.md](ablit.md)). It is in this repository,
-made for this checkpoint: copy it to rank 0.
+made for this checkpoint (mrfakename's 1214 edit with 1214's shared-expert weights): copy it to rank 0.
 
 ```bash
 cp tools/ablit/ablit.bin ~/dsgb10/ablit.bin
-sha256sum ~/dsgb10/ablit.bin    # 42b85416c5c61dae4f1ec6450c86634a1dffc271297a80e414304342f2d3fdd4
+sha256sum ~/dsgb10/ablit.bin    # 79e433efc9a37eec99777a89493c1dd915a6cd1bb45e1974f0d0217946eb6361
 ```
 
-Keep it on rank 0 only. Leave `--ablit` out of the settings to serve the checkpoint's own behaviour alone.
+Keep it on rank 0 only. Leave `--ablit` out of the settings to serve the checkpoint's own behaviour alone. The file holds `G = W2^T Q` from the
+checkpoint's shared experts, so the file made for 1017 is silently wrong on 1214 and the other way round: its header names the edit, not the checkpoint.
 
 **5.5 The confidence network.** `tools/stack4/cfmlp_cml.bin` is in the repository ([stack4.md](../ds41f-4xgx10-switchless/docs/stack4.md)); `pico-ctl.sh install` puts it in
 `~/dsgb10/bin/` and `prepare` copies it to the workers. The engine stops at its start if the file named by `DSGB10_CF_MLP` is missing on a Spark.
@@ -188,6 +192,27 @@ Spark: a Spark without it stops the engine at its start (`copy: DSGB10_COPY_TABL
 
 **5.7 The API key** (rank 0): `(umask 077; openssl rand -hex 24 > ~/dsgb10/api-key)`. The front-end reads it from the file; it is never on a
 command line. Every request needs it as `Authorization: Bearer <key>`, and the dashboard asks for it once.
+
+**5.8 Changing the checkpoint.** A Spark's files carry a marker, `~/dsgb10/weights/.complete-rank<r>`, written after its last file was
+checked; it holds `index <sha256>`, the checkpoint's index (section 3). `deploy/setup.sh weights` keeps a Spark's files only when the marker names
+the checkpoint it is run against; any other marker, and an old empty one whose weight file does not name this checkpoint's folder or is older than the
+checkpoint's newest file, stops it with the Spark named, and it changes nothing (the check step reads the markers first, before a
+binary is replaced): files cut from one checkpoint are never kept under another and never
+written over, so two checkpoints' files cannot mix. To move to another checkpoint, with the engine stopped, set the old files aside on each Spark by
+renaming (the same disk: nothing is copied, and they stay for a way back), then run `deploy/setup.sh` again:
+
+```bash
+mkdir -p ~/dsgb10/previous
+mv ~/dsgb10/weights/rank<r>.dsw ~/dsgb10/weights/.complete-rank<r> ~/dsgb10/vision/vision.rank<r>.dsw ~/dsgb10/engram/engram-l1-r<r>of4.bin \
+   ~/dsgb10/engram/engram-l14-r<r>of4.bin ~/dsgb10/previous/       # on Spark r; engram_hashmap.bin is derived from the tokenizer and config only
+mkdir -p ~/dsgb10/previous/kept && mv ~/dsgb10/spill/rank<r>.service.* ~/dsgb10/spill/server.service.index ~/dsgb10/spill/ids.service ~/dsgb10/previous/kept/   # kept sessions (the last two on rank 0 only)
+```
+
+The kept sessions need no such step to be safe: a kept session's id folds the engine binary's bytes, the weight and Engram files' paths, sizes and
+times, the abliteration file's bytes and the image encoder's files, so a start on other files logs `kept sessions: none reused (... of another
+engine binary, weights or options)` and starts clean. Moving them aside as above also keeps the clean start from removing them. They are of use only to the old checkpoint, and
+`rank<r>.service.spill` may be as large as `--disk-gib` (512 GiB): without a way back in mind, or short of space for the new cut (550 GiB on
+rank 0, 150 GiB on the others), delete them instead.
 
 ## 6. The settings
 
@@ -312,13 +337,15 @@ K=$(cat ~/dsgb10/api-key)
 curl -s http://127.0.0.1:8000/health                                       # {"status": "ok"} without the key, whole with it
 curl -s -H "Authorization: Bearer $K" http://127.0.0.1:8000/v1/models      # the served name and the name with -ablit
 curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http://127.0.0.1:8000/v1/chat/completions \
-  -d '{"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":"Say pong"}],"max_tokens":2000}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say pong"}],"max_tokens":2000}'
 ```
 
 - **Memory.** On every Spark `awk '/^MemAvailable:/ {print $2/1048576 " GiB"}' /proc/meminfo` shows more than the `--pool-free-gib` you set at an idle engine, because the
   outside users of memory are not at their caps then ([store.md](store.md#what-stays-free)).
-- **The `-ablit` name** answers with `"model":"deepseek-v4.1-flash-1017-ablit"`; without `--ablit` on the engine it runs as the plain name.
-- **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1017 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
+- **The `-ablit` name** answers with `"model":"deepseek-v4.1-flash-1214-ablit"`; without `--ablit` on the engine it runs as the plain name.
+  A client that still sends the names of the 1017 engine, `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit`, is answered as
+  it was: the plain one on the plain path and the `-ablit` one with the edit, each under the name it sent; `/v1/models` lists the 1214 pair only.
+- **Images:** `KEYFILE=~/dsgb10/api-key MODEL=deepseek-v4.1-flash-1214 python3 tools/vision/imgtest.py http://127.0.0.1:8000/v1/chat/completions IMGDIR OUT.json`
   (the images and `cases.json` come from `python3 tools/vision/make_test_images.py IMGDIR`; it also fetches one public image by URL);
   clips: `tools/vision/smoke_video.py` ([media.md](media.md#tests)).
 - **The dashboard:** open `http://<rank0-lan-address>:8000/dashboard`; the page asks for the API key once and keeps it in the browser until
