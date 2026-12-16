@@ -559,7 +559,9 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 #endif
   const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
   int launched = 1, prev_rows = 1;
-  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kR), ++launched;
+  // c.turn_steps (the decoders' window as a count): no step is launched past it (turns::solo_may_launch)
+  const bool counted = c.turn_steps > 0;
+  if (c.ahead && c.pos0 + 1 <= feed && turns::solo_may_launch(launched, c.turn_steps)) verify(c.pos0 + 1 + kR), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -638,11 +640,14 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
+    // the count's last step read, nothing else stopped the run: a pause with every token emitted
+    bool by_count = false;
+    if (!stop && counted && i + 1 == launched && !turns::solo_may_launch(launched, c.turn_steps)) stop = true, e.why = kEndPause, by_count = true;
     // positions o.pos0 .. F hold their final KV; the history now ends at H (F + 1: the token after them,
     // whose KV the next step's first row makes)
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
-    if (stop && i + 1 == launched && H > F && H <= feed) {  // the step that feeds the last token
+    if (stop && i + 1 == launched && H > F && H <= feed && turns::solo_feeds_last(by_count)) {  // the step that feeds the last token
       verify(H), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
@@ -673,12 +678,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       e.last = toks[e.fed - 1];
       return e;
     }
-    if (i + 1 == launched) {  // not queued ahead: the rows are known now
+    if (i + 1 == launched && turns::solo_may_launch(launched, c.turn_steps)) {
       verify(o.next_pos0 + o.next_rows - 1), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
+    if (c.ahead && launched == i + 2 && o.next_pos0 + o.next_rows <= feed && turns::solo_may_launch(launched, c.turn_steps))
       verify(o.next_pos0 + o.next_rows + kR), ++launched;
     if (g_log_detail) g_t_launch.push_back(now_s());
     if (step) step();
@@ -1001,6 +1006,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // A turn of c.turn_steps steps: no step is launched past it, so none is in flight when its last one is read. A pause (rank 0's
   // control word) launches no step more either: the step already queued runs, its tokens are the entries' own, and they stop after it.
   const bool keep_q = (c.flags & kBatchKeep) != 0;  // the turn rule: a pause keeps the queued step (rank 0 sets it with the rule on)
+  const bool window_q = (c.flags & kBatchWindow) != 0;
   int launched_n = 0;
   bool paused = false;
   auto may_launch = [&] { return !paused && (c.turn_steps <= 0 || launched_n < c.turn_steps); };
@@ -1151,7 +1157,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       if (!stop && !keep_q && (o.ctl & kCtlPause)) stop = true, d.why = kEndPause;  // without kBatchKeep: at once, the queued step's tokens dropped
       // a pause or the turn's last step: with a step queued behind this one the entry goes on through it (its tokens count), else it stops
-      if (!stop && (paused || turn_over) && turns::stops_at_pause(!q.empty() && q.front().on[k])) stop = true, d.why = paused ? kEndPause : kEndTurn;
+      if (!stop && (paused || turn_over) && turns::stops_at_pause(!q.empty() && q.front().on[k])) stop = true, d.why = turns::ends_paused(paused, window_q) ? kEndPause : kEndTurn;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
@@ -1208,7 +1214,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int k = 0; k < n; ++k) {
     const turns::AtEnd how = turns::settle_at_end(live[k] != 0, ending[k] != 0, pend[k] != 0);
     if (how == turns::AtEnd::Keep) continue;
-    if (how == turns::AtEnd::Rests) end[k].why = paused ? kEndPause : kEndTurn;
+    if (how == turns::AtEnd::Rests) end[k].why = turns::ends_paused(paused, window_q) ? kEndPause : kEndTurn;
     const int kv_end = turns::kv_end_unfed(H[k], F[k]);
     snaps(k, kv_end);
     finish(k, kv_end);

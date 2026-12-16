@@ -153,7 +153,35 @@ inline bool refill_pays(int empty, double left_ms, double cost_tokens = 21.0) {
 // A pause (the control word's pause bit) seen at a step: the entries go on through the step already queued, whose rows run
 // in any case and whose tokens are the entry's own (the tokens of a step are kept), and stop after it. A step is queued
 // behind the one just read when `queued_on`; with none queued the entry stops now.
+// A run ended by its count: a window's count (kBatchWindow) is a pause, a turn rule's count is a turn's end.
+inline bool ends_paused(bool paused, bool window_count) {
+#ifdef PICO_EDGE_V1
+  (void)window_count;
+  return paused;
+#else
+  return paused || window_count;
+#endif
+}
 inline bool stops_at_pause(bool queued_on) { return !queued_on; }
+// A run of one session (spec_loop) with a count (turn_steps): it launches no step past the count, so
+// nothing is in flight when the last one is read; its end by the count emits every token of that step and
+// launches no feeding step.
+inline bool solo_may_launch(int launched, int count) {
+#ifdef PICO_EDGE_V1
+  (void)launched, (void)count;
+  return true;
+#else
+  return count <= 0 || launched < count;
+#endif
+}
+inline bool solo_feeds_last(bool by_count) {
+#ifdef PICO_EDGE_V1
+  (void)by_count;
+  return true;
+#else
+  return !by_count;
+#endif
+}
 
 // A turn ends by the clock, checked after every step on rank 0: age (the request longest without a token has waited so far) + 3 L + F + m >= G,
 // with L the longest step of the run so far (one step until the next check, two for the pause to land: the running step reads the word, the

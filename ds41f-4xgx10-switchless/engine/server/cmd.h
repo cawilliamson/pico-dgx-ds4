@@ -382,7 +382,9 @@ void split_ride_take_longest(uint64_t* ns); // rank 0: the longest ride since th
 void split_ride_run(model::Model& m, const RideReq& mine);
 // kCmdBatch's and kCmdSpecBatch's flags. kBatchKeep (kCmdSpecBatch, the turn rule): a pause launches no step more and the step already
 // queued runs and counts (its tokens are the entries'); without it a pause ends the entries at once and the queued step's tokens are dropped
-enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2 };
+// kBatchWindow (kCmdSpecBatch, with turn_steps): the count is the decoders' window between a reader's units;
+// the entries it ends end as paused (kEndPause)
+enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2, kBatchWindow = 4 };
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

@@ -33,6 +33,33 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   the gap rule; queued brief readers are read whole one a pass, never during a join or while the decoders are owed time, and only
   if their rows, counted again, still allow it; a resume is never read whole by a burst. (Measured: 32 texts arriving together, cut into brief readers, never passed
   39 rows a step; processed whole they reached 128.)
+- **The gap's budget for a burst (on by default, `DSGB10_BURST_GAP=1`; `--setenv DSGB10_BURST_GAP=2` or `=0` are test controls; the start line says which runs).** In place of the
+  burst rule, every prompt that waits beside decoding sessions shares one budget a gap: the gap less the edge of the run that follows
+  and the time already spent on prompts, counted as the silence of the session longest without a token among those that can run (one
+  parked on the SSD or waiting for the pool is not counted; a prompt read whole joins with its first token). A prompt that fits what is left is read whole, back to
+  back with the others; one that does not is read as far as a piece fits (with `DSGB10_PIECE_FINE=1` the smallest is 128 rows), its
+  last piece with its replay; when nothing more fits, the decoders run for the run's edge and the budget is whole again. The prompt with
+  the fewest rows left is read first (ties: the earlier arrival), and one that 8 later prompts were read before keeps its place from
+  then on (a pass is counted whenever a prompt begins before one that arrived earlier, a long prompt's too, so the fewest-first begin
+  starves none); the prompts begin the same way, three at a time. A long prompt's piece or an image's unit after the budget's units in the
+  same gap, or a returning conversation's join unit, waits for the decoders' run first (only when a unit of the budget, a whole admission
+  or a begin ran since the decoders' last run; right after a run it reads at once). A value other than 0, 1 or 2 is named at the start, and the default runs. So the decoders' silence stays within the gap in a burst too, and short prompts come first. `=1`, the default, keeps every session in the runs. `=2`:
+  while a burst is read, only the sessions that decoded before it run (a member of the burst joins them once its wait reaches
+  `--wait-bound-ms`), so the decode runs stay narrow, but a member's own reply pauses after its first token for up to that bound. A prompt that only waits (for an image's pixels, the image encoder or
+  memory) is not a burst: nobody is held for it. `=0`: the burst rule above.
+- **The run's edge (on by default, both bits, `DSGB10_RUN_EDGE=3`; `--setenv DSGB10_RUN_EDGE=1`, `=2` or `=0` are test controls; the start line says which runs).** The decoders' silence beyond a
+  unit of prompt work is the next run's first step, one row an entry (the engine's "run edge" line: 24 to 39 ms beside three decoders),
+  but the gap is charged a full step, and 2.5 steps before any unit was measured. Bit 1 charges what is measured: the runs' first step or
+  the measured edge, whichever is longer, plus the largest overrun of the last eight units, measured against the session longest
+  silent among the sessions the next run can take (one parked, waiting for the pool or held out of the runs is not counted); before any
+  unit, the first step and one step. Bit 2 makes the decoders' window between a reader's units a count of steps
+  (the first step and the steps that fit the rest of the window, at least two) that the run ends by itself: a window asked in
+  milliseconds is ended by the pause word, which lands two steps late, so a window of one step ran four. The run's end is labelled
+  paused; with the turn rule, which the count needs, a pause and a turn's end both put the sessions back by their gap. The pause word
+  still ends a run for an arrival. A run of one session is counted too: it launches no step past the count and ends with every token
+  of its last step sent (a lone run's pause word drops the rest of the step that reads it and runs the queued one for its cache only).
+  Runs without drafts and a run waiting for an image's pixels are not counted. Nothing is added between two decode steps. `=0`:
+  neither. A value other than 0 to 3 is named at the start, and the default runs.
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
   whole; above it, it is a long prompt.
 - **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of 16,384 rows
@@ -65,7 +92,19 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
   whose time plus one decode step fits `--interleave-gap-ms` (600): 5,120 rows with one session decoding, 4,096 with
   16. The decode step is measured: the last run's step time, carried to the number of decoding sessions along the medians
   measured at 2 to 32 users (`turns::decoders_step_ms`; 143 ms at 16 decoders and 153.2 at 32 until a run is measured; 25.77 ms
-  for one). `--interleave-rows N` fixes it instead.
+  for one). `--interleave-rows N` fixes it instead. When not even 1,024 rows fit (slow decode steps: the decoders' wait beyond the
+  piece past about 430 ms), no piece keeps the gap: the engine logs "no piece of a long prompt keeps the gap" when that begins and
+  "pieces keep the gap again" when a piece fits with 5 % of the gap to spare (so an edge near the threshold does not repeat the line), and reads 1,024 rows, so the prompt keeps its pace and the decoders wait the piece and that
+  edge. Started with `--setenv DSGB10_PIECE_FINE=1` (the start line says so), the piece is then the largest multiple of 128 rows that
+  does keep the gap, and the pieces still end on every multiple of 1,024: the gap is kept and the prompt reads slower; 1,024 rows
+  only when not even 128 fit.
+- **The last piece carries the replay.** A prompt's last piece also runs the decoder's replay over its last 128 rows and the head, in
+  the same command: about 89 ms beyond its rows (measured with nobody decoding; learned from the last pieces read beside decoders).
+  Beside decoders the piece that would end the prompt is cut so that the last piece and its replay fit the gap (its rows are free:
+  the last piece always ended where the prompt does). Where no last piece fits with its replay (a wait beyond the piece of about
+  424 ms and more), it is cut to the least it may hold, 128 rows, so the decoders' silence grows with that wait and never jumps; it is
+  left whole when the part before the cut would be under 128 rows. A prompt read in one piece is judged with the replay counted; where
+  no piece fits, only a prompt too short to cut (under 256 rows) is read in one piece.
 - **The window follows the share.** After a piece of T ms the decoders get T x share / (100 - share) ms of decode
   (`--interleave-share`, 40 %: 0.67 x T), at most `--interleave-burst-max-ms` (1,000). The window's end is set at its
   first step, and a decode run ends at the step that crosses it.

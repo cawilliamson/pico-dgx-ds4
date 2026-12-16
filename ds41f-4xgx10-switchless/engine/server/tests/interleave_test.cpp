@@ -4,6 +4,7 @@
 // every case passes.
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "../interleave.h"
@@ -233,7 +234,10 @@ int main() {
   st.gap_ms = 300;
   eq(il::piece_rows(st, c, 25.77, true), 2048, "gap 300: 2154 -> 2048");
   st.gap_ms = 150;
-  eq(il::piece_rows(st, c, 25.77, true), 1024, "gap 150: below the floor -> 1024");
+  eq(il::piece_rows(st, c, 25.77, true), 1024, "gap 150: 1,024 rows do not fit (170 ms + 25.77): the default reads 1,024 (the floor)");
+  st.fine = true;
+  eq(il::piece_rows(st, c, 25.77, true), 512, "red: and with fine pieces 524 fit -> 512, a multiple of 128 (1,024 by the old floor)");
+  st.fine = false;
   st.gap_ms = 5000;
   eq(il::piece_rows(st, c, 25.77, true), 8192, "a long gap: capped by prefill_rows");
   st.gap_ms = 600;
@@ -726,6 +730,427 @@ int main() {
     check(o.k > k0, "a text piece teaches k");
     check(il::brief_reader(st, 2000, true, true) && !il::brief_reader(st, 2000, true, false) && !il::brief_reader(st, 40000, true, true),
           "with the encoder beside decode an image request of whole_rows or less is a brief reader (its pieces sized with the run's edge, as text's)");
+  }
+  {
+    il::Settings s0;
+    s0.fine = true;
+    const il::Settings sd;
+    const il::Cost c0;
+    check(!sd.fine, "the default is the 1,024 floor (fine pieces only with DSGB10_PIECE_FINE=1)");
+    eq(il::piece_rows(sd, c0, 450.0, true), 1024, "the default at an edge of 450 ms: 1,024 rows, over the gap");
+    check(!il::piece_fits(sd, c0, 450.0) && il::piece_fits(sd, c0, 420.0), "and the server is told no piece fits there (it logs it), but one does at 420 ms");
+    eq(il::piece_rows(s0, c0, 420.0, true), 1024, "an edge of 420 ms: 1,024 rows still fit (170.2 + 420 ms)");
+    eq(il::piece_rows(s0, c0, 450.0, true), 768, "red: fine, an edge of 450 ms: (600-450-76)/0.092 = 804 -> 768 rows");
+    check(il::piece_fits(s0, c0, 450.0) && c0.piece_ms(768) + 450.0 <= s0.gap_ms && c0.piece_ms(1024) + 450.0 > s0.gap_ms,
+          "768 rows and that edge fit the gap; 1,024 rows are 20 ms over it");
+    eq(il::piece_rows(s0, c0, 500.0, true), 256, "red: fine, an edge of 500 ms: 260 -> 256 rows");
+    eq(il::piece_rows(s0, c0, 515.0, true), 1024, "an edge of 515 ms: not even 128 rows fit (87.8 + 515 ms): no piece keeps the gap, 1,024 rows are read");
+    check(!il::piece_fits(s0, c0, 515.0), "(the smallest piece is over the gap there: the server logs it)");
+    eq(il::piece_rows(s0, c0, 700.0, true), 1024, "an edge past the gap: 1,024 rows");
+    {
+      il::Settings fx = s0;
+      fx.rows = 2048;
+      eq(il::piece_rows(fx, c0, 500.0, true), 2048, "a fixed piece size is kept as set");
+    }
+    const auto longest = [&](double edge, int n, int* pieces) {
+      double worst = 0;
+      int pos = 0;
+      *pieces = 0;
+      while (pos < n) {
+        const int R = il::adjust_piece(il::piece_rows(s0, c0, edge, true), pos, n, false, s0.prefill_rows);
+        worst = std::max(worst, c0.piece_ms(R) + edge);
+        pos += R, ++*pieces;
+      }
+      return worst;
+    };
+    int np = 0;
+    const double w480 = longest(480.0, 10000, &np);
+    std::printf("     an edge of 480 ms, 10,000 rows: %d pieces, the decoders' longest silence %.0f ms (gap %d)\n", np, w480, s0.gap_ms);
+    check(w480 <= s0.gap_ms, "red: at an edge of 480 ms every piece's silence fits the gap (650 ms by the old floor)");
+    {
+      int pos = 0, on_multiple = 0, n = 0;
+      while (pos < 10000) {
+        pos += il::adjust_piece(il::piece_rows(s0, c0, 480.0, true), pos, 10000, false, s0.prefill_rows);
+        on_multiple += pos % il::kAlign == 0, ++n;
+      }
+      check(on_multiple == 10000 / il::kAlign && n > on_multiple, "the smaller pieces still end on every multiple of 1,024 (where the window snapshots sit)");
+    }
+    check(!il::one_piece(s0, c0, 800, false, 192.0, 480.0), "red: an 800-row turn at that edge is read in pieces (384 rows fit, the floor read it whole)");
+    check(il::one_piece(s0, c0, 50, false, 230.0, il::Edge{530.0}.value(230.0)) && !il::one_piece(s0, c0, 1000, false, 230.0, il::Edge{530.0}.value(230.0), c0.last_extra_ms()),
+          "red: where no piece fits, a 50-row turn (too short to cut) is read whole and a 1,000-row CED turn is not (its last piece is cut)");
+    int bad_tail = 0, empty = 0, runs = 0;
+    for (double edge = 300.0; edge <= 560.0; edge += 5.0)
+      for (const int n : {200, 1000, 1100, 3000, 5000, 10290})
+        for (const int start : {0, 37, 1000}) {
+          int pos = start;
+          if (pos >= n) continue;
+          ++runs;
+          while (pos < n) {
+            const int R = il::adjust_piece(il::piece_rows(s0, c0, edge, true), pos, n, true, s0.prefill_rows, il::last_piece_rows(s0, c0, edge, true));
+            if (R <= 0) { ++empty; break; }
+            pos += R;
+            bad_tail += n - pos > 0 && n - pos < il::kReplay;
+          }
+        }
+    check(bad_tail == 0 && empty == 0, ("a CED prompt's tail is never 1-127 rows and no piece is empty (" + std::to_string(runs) + " prompts)").c_str());
+  }
+  {
+    const il::Settings s0;
+    il::Cost c0;
+    near(c0.last_ms(128), c0.piece_ms(128) + 89.0, "red: a CED prompt's last piece of 128 rows costs a piece and the replay with the head (89 ms more)");
+    const double e1 = 2.5 * 25.77;
+    eq(il::piece_rows(s0, c0, e1, true), 4096, "one decoder: pieces of 4,096 rows");
+    eq(il::last_piece_rows(s0, c0, e1, true), 3072, "red: its last piece holds at most 3,072 rows: (600-64.4-89-76)/0.092 = 4028");
+    eq(il::last_piece_rows(s0, c0, e1, false), 8192, "nobody decodes: prefill_rows, as any piece");
+    const int lf = il::last_piece_rows(s0, c0, e1, true);
+    eq(il::adjust_piece(4096, 8192, 12288, true, 8192, lf), 1024, "red: 4,096 rows left of a CED prompt: 1,024 now ...");
+    eq(il::adjust_piece(4096, 9216, 12288, true, 8192, lf), 3072, "... and 3,072 as the last piece");
+    eq(il::adjust_piece(4096, 8192, 12288, false, 8192, lf), 4096, "a prompt with no replay: as before");
+    eq(il::adjust_piece(4096, 8192, 12288, true, 8192, 0), 4096, "nobody decodes (no last_fit): as before");
+    eq(il::adjust_piece(4096, 8192, 11000, true, 8192, lf), 2808, "a last piece that fits is left alone");
+    eq(il::adjust_piece(4096, 4096, 12288, true, 8192, lf), 4096, "a piece that does not end the prompt is left alone");
+    eq(il::last_rows(10240, 1024), 1024, "the last piece starts on a multiple of 1,024: 1,024 rows of 10,240");
+    eq(il::last_rows(10000, 1024), 784, "10,000 rows: the 784 after 9,216");
+    eq(il::last_rows(10000, 2048), 1808, "with room for 2,048: the 1,808 after 8,192");
+    eq(il::last_rows(10290, 1024), 1024, "a tail of 50 rows is no replay's worth: 1,024 rows, the cut off the multiple");
+    eq(il::last_rows(10000, 64), 128, "never under the replay's 128 rows");
+    eq(il::adjust_piece(3200, 8114, 11314, true, 8192, 3172), 3200, "left whole when the part before the cut would be under 128 rows (78 here)");
+    const auto last_silence = [&](int n) {
+      int pos = 0, R = 0;
+      while (pos < n) {
+        R = il::adjust_piece(il::piece_rows(s0, c0, e1, true), pos, n, true, s0.prefill_rows, il::last_piece_rows(s0, c0, e1, true));
+        pos += R;
+      }
+      return c0.piece_ms(R) + 89.0 + e1;
+    };
+    std::printf("     one decoder, a CED prompt of 12,288 rows: the last piece's silence %.0f ms (gap %d)\n", last_silence(12288), s0.gap_ms);
+    check(last_silence(12288) <= s0.gap_ms, "red: the last piece and its replay fit the gap (606 ms with the last piece sized as any piece)");
+    check(il::one_piece(s0, c0, 4096, false, 25.77, e1), "4,096 rows fit one piece ...");
+    check(!il::one_piece(s0, c0, 4096, false, 25.77, e1, c0.last_extra_ms()), "red: ... but not with a replay: a CED prompt of 4,096 rows is two pieces");
+    check(il::one_piece(s0, c0, 3072, false, 25.77, e1, c0.last_extra_ms()), "3,072 rows and the replay fit one piece");
+    check(il::read_whole(s0, 4500, il::whole_read_ms(c0, 4500, true, false), e1) && !il::read_whole(s0, 4500, il::whole_read_ms(c0, 4500, true, false, c0.last_extra_ms()), e1),
+          "red: the gap rule counts the replay: 4,500 rows fit the gap alone (490 + 64 ms) and not with it (643 ms)");
+    eq(il::last_piece_rows(s0, c0, 425.0, true), il::kReplay, "red: at an edge of 425 ms no last piece fits with its replay: kReplay rows, not 1,024 (the default)");
+    il::Settings sfn;
+    sfn.fine = true;
+    eq(il::last_piece_rows(sfn, c0, 425.0, true), il::kReplay, "red: the same with fine pieces");
+    for (const il::Settings& sx : {s0, sfn}) {
+      double over = 0, at = 0;
+      for (double edge = 380.0; edge <= 560.0; edge += 1.0)
+        for (const int n : {1000, 20000}) {
+          double worst = 0;
+          if (il::one_piece(sx, c0, n, false, edge / 2.5, edge, c0.last_extra_ms())) {
+            worst = c0.piece_ms(n) + c0.replay_ms + edge;
+          } else {
+            int pos = 0;
+            while (pos < n) {
+              const int R = il::adjust_piece(il::piece_rows(sx, c0, edge, true), pos, n, true, sx.prefill_rows, il::last_piece_rows(sx, c0, edge, true));
+              pos += R;
+              worst = std::max(worst, c0.piece_ms(R) + (pos >= n ? c0.replay_ms : 0.0) + edge);
+            }
+          }
+          const double bound = std::max<double>(sx.gap_ms, c0.piece_ms(il::kReplay) + c0.replay_ms + edge) + c0.k * c0.per_row_ms * il::kFine;
+          if (worst - bound > over) over = worst - bound, at = edge;
+        }
+      check(over < 0.5, (std::string("red: ") + (sx.fine ? "fine" : "default") + ": a CED turn's silence is never over the gap or the least last piece's (" +
+                            std::to_string((int)over) + " ms over at an edge of " + std::to_string((int)at) + " ms)").c_str());
+    }
+    il::Cost o = c0;
+    il::observe_piece(o, 128, 0, o.piece_ms(128) + 120.0, true);
+    near(o.replay_ms, 0.8 * 89.0 + 0.2 * 120.0, "red: a last piece that took 120 ms beyond its rows moves the replay's time toward it");
+    near(o.k, 1.0, "red: and leaves the pieces' fit alone (the old rule read it as a piece 2.4 times slower)");
+  }
+  {
+    il::Settings sb;
+    sb.burst_gap = 1;
+    const il::Cost c0;
+    near(il::room_ms(sb, 160.0, 0.0), 440.0, "room: gap 600, edge 160, nothing spent: 440 ms");
+    near(il::room_ms(sb, 160.0, 359.0), 81.0, "red: after a unit of 359 ms: 81 ms");
+    check(il::room_ms(sb, 160.0, 718.0) < 0, "red: after two: none");
+    const double e4 = 123.0;
+    const il::Unit a = il::burst_unit(sb, c0, 0, 2000, true, e4, 0.0, false);
+    check(a.rows == 2000 && a.last, "a 2,000-row prompt with nothing spent is read whole (76 + 184 + 89 = 349 ms with its replay)");
+    const double spent_a = c0.piece_ms(2000) + c0.last_extra_ms();
+    const il::Unit b = il::burst_unit(sb, c0, 0, 2000, true, e4, spent_a, true);
+    check(b.rows == 0, "red: a second one in the same gap is not whole and gets no piece without fine pieces (the decoders run)");
+    il::Settings sbf = sb;
+    sbf.fine = true;
+    eq(il::burst_unit(sbf, c0, 0, 2000, true, e4, spent_a, true).rows, 512, "red: with fine pieces it gets the 512 rows that fit what is left");
+    eq(il::burst_unit(sb, c0, 0, 22700, true, e4, 0.0, false).rows, 4096, "red: a 22,700-row prompt with nothing spent: a piece of 4,096 rows");
+    struct Burst {
+      std::vector<double> first;
+      double worst = 0;
+      double all = 0;
+      int most_in_gap = 0;
+    };
+    const auto burst_run = [&](const il::Settings& st, const std::vector<int>& rows, int n0, std::vector<int> arrival = {}) {
+      Burst r;
+      std::vector<il::BurstCand> v;
+      std::vector<int> pos(rows.size(), 0);
+      for (size_t i = 0; i < rows.size(); ++i) v.push_back({rows[i], arrival.empty() ? (long long)i : arrival[i], 0, false});
+      r.first.assign(rows.size(), -1);
+      double t = 0, spent = 3.0;
+      bool ran = false;
+      int n = n0, in_gap = 0, guard = 0;
+      while (++guard < 100000) {
+        const double step = turns::decoders_step_ms((size_t)n + 1, 0, 0), edge = il::Edge{}.value(step);
+        const int i = il::burst_pick(v);
+        if (i < 0) break;
+        const il::Unit u = il::burst_unit(st, c0, pos[i], rows[i], true, edge, spent, ran);
+        if (u.rows > 0) {
+          const double ms = c0.piece_ms(u.rows) + (u.last ? c0.last_extra_ms() : 0.0);
+          if (!v[i].begun) il::burst_passed(v, i);
+          t += ms, spent += ms, pos[i] += u.rows, v[i].rows_left -= u.rows, v[i].begun = true, ran = true;
+          if (u.last) r.first[i] = t, ++n, ++in_gap;
+          continue;
+        }
+        r.worst = std::max(r.worst, spent + il::Edge{}.value(turns::decoders_step_ms((size_t)n, 0, 0)));
+        r.most_in_gap = std::max(r.most_in_gap, in_gap);
+        const double step_n = turns::decoders_step_ms((size_t)n, 0, 0);
+        t += il::burst_window_ms(st, spent, il::Edge{}.value(step_n), step_n), spent = 3.0, in_gap = 0, ran = false;
+      }
+      const double edge = il::Edge{}.value(turns::decoders_step_ms((size_t)n, 0, 0));
+      r.worst = std::max(r.worst, spent + edge), r.most_in_gap = std::max(r.most_in_gap, in_gap);
+      for (const double f : r.first) r.all = std::max(r.all, f);
+      return r;
+    };
+    const std::vector<int> b4{8000, 15300, 22700, 30000}, b8{8000, 11100, 14300, 17400, 20600, 23700, 26900, 30000};
+    for (const auto* rows : {&b4, &b8}) {
+      const Burst r = burst_run(sb, *rows, 4);
+      bool read = true, ordered = true;
+      for (size_t i = 0; i < rows->size(); ++i) read = read && r.first[i] >= 0, ordered = ordered && (i == 0 || r.first[i] > r.first[i - 1]);
+      std::printf("     a burst of %zu beside 4 decoders: the decoders' longest silence %.0f ms, the last first token %.1f s\n", rows->size(), r.worst, r.all / 1e3);
+      check(r.worst <= sb.gap_ms + 0.5, ("red: a burst of " + std::to_string(rows->size()) + " beside four decoders: every gap's silence is at most the gap (longest " +
+                                         std::to_string((int)r.worst) + " ms; the RED build models the rule before without its forced step)").c_str());
+      check(read && ordered, "and every prompt is read, the first tokens in the order of the prompts' sizes");
+    }
+    {
+      const Burst r = burst_run(sb, {30000, 22700, 15300, 8000}, 4);
+      std::printf("     b4 largest first: first tokens %.1f %.1f %.1f %.1f s\n", r.first[0] / 1e3, r.first[1] / 1e3, r.first[2] / 1e3, r.first[3] / 1e3);
+      check(r.first[3] < r.first[2] && r.first[2] < r.first[1] && r.first[1] < r.first[0], "red: b4 arriving largest first: the 8K prompt's first token comes first");
+    }
+    {
+      const Burst r = burst_run(sb, std::vector<int>(32, 250), 1);
+      bool all = true;
+      for (const double f : r.first) all = all && f >= 0;
+      std::printf("     32 prompts of 250 rows beside one decoder: %d at most in a gap, the last first token %.1f s, the longest silence %.0f ms\n", r.most_in_gap,
+                  r.all / 1e3, r.worst);
+      check(r.most_in_gap >= 2, "a batch forming: at least two prompts are read in one gap while the edge allows");
+      check(r.worst <= sb.gap_ms + 0.5 && all && r.all <= 16000.0,
+            ("red: 32 prompts of 250 rows: every gap's silence at most the gap (longest " + std::to_string((int)r.worst) +
+             " ms; a 250-row prompt left whole after the gap's units waits for the decoders when it no longer fits), and all 32 joined within 16 s")
+                .c_str());
+    }
+    {
+      std::vector<il::BurstCand> v{{30000, 0, 0, false}};
+      int passed_it = 0;
+      bool picked_long = false;
+      for (int k = 1; k <= 40 && !picked_long; ++k) {
+        v.push_back({2000, k, 0, false});
+        const int i = il::burst_pick(v);
+        if (i == 0) picked_long = true;
+        else ++passed_it, il::burst_passed(v, i), v[i].rows_left = 0;
+      }
+      check(picked_long && passed_it <= il::kBurstPassed, ("a 30,000-row prompt is read after at most 8 smaller arrivals passed it (shortest first starves nothing: " + std::to_string(passed_it) + ")").c_str());
+    }
+    check(il::burst_pick({{100, 0, 0, true}, {100, 1, 0, true}, {100, 2, 0, true}, {50, 3, 0, false}}) != 3,
+          "an unbegun prompt waits while three are begun (each holds a line)");
+    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 0.0, false).rows, 384, "red: fine pieces, an edge of 480 ms, nothing spent: 384 rows");
+    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 100.0, true).rows, 0, "red: with 100 ms of the budget's units spent: none, the decoders run");
+    eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 0.0, false).rows, 1024, "red: without fine pieces: 1,024 rows with nothing spent");
+    eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 1.0, true).rows, 0, "red: and none once a unit of the budget ran in this gap");
+    eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 3.0, false).rows, 1024, "red: an edge of 480 ms, 3 ms spent, nothing budgeted since the run: 1,024 rows");
+    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 3.0, false).rows, 384, "red: the same with fine pieces: 384 rows");
+    check(il::short_turn_whole(false, 3.0) && !il::short_turn_whole(true, 3.0),
+          "red: a turn too short to cut is read whole where no piece fits when nothing of the budget ran, 3 ms spent or not; not once one did");
+    {
+      const double e1 = il::Edge{}.value(25.77);
+      eq(il::burst_unit(sb, c0, 8192, 12288, true, e1, 0.0, false).rows, 1024, "red: 4,096 rows left of a CED prompt beside one decoder: 1,024 now (with its replay 606 ms) ...");
+      const il::Unit l = il::burst_unit(sb, c0, 9216, 12288, true, e1, 0.0, false);
+      check(l.rows == 3072 && l.last, "... and 3,072 as its last unit, with the replay");
+    }
+    check(!il::decode_now(2, true, true, 500.0, 2000.0) && il::decode_now(2, false, true, 500.0, 2000.0), "red: value 2: a member waits while the burst is read, an earlier decoder does not");
+    check(il::decode_now(2, true, true, 2000.0, 2000.0) && il::decode_now(2, true, false, 10.0, 2000.0), "a member joins at the turn bound, and every one once the burst is read");
+    check(il::decode_now(1, true, true, 10.0, 2000.0) && il::decode_now(0, true, true, 10.0, 2000.0), "values 0 and 1: everyone decodes");
+    {
+      const il::BurstReader text{true, true, false, false}, image_waits{true, true, true, false}, unbegun{true, false, false, true}, stuck{true, false, false, false};
+      check(il::burst_reads(text) && il::burst_reads(unbegun), "a brief reader that reads, and one that can begin, are a burst");
+      check(!il::burst_reads(image_waits), "red: a begun image reader whose pixels are not here is no burst: false [true]");
+      check(!il::burst_reads(stuck), "red: nor is a queued prompt no line or memory is free for: false [true]");
+      check(!il::burst_reads({false, true, false, false}), "a long prompt is never one");
+      int tokens = 0;
+      for (double t = 0, last = 0; t < 1500.0; t += 25.0)
+        if (il::decode_now(2, true, il::burst_reads(image_waits), t - last, 2000.0)) ++tokens, last = t;
+      eq(tokens, 60, "red: the text prompt's session decodes at every step of the image reader's wait: 60 tokens [0]");
+      il::State s;
+      s.decoders = s.reader = s.pending = true;
+      int empty = 0;
+      for (int pass = 0; pass < 1000 && il::next(s) == il::Next::Decode; ++pass)
+        if (!il::decode_now(2, true, il::hold_members(true, s), 0.0, 2000.0)) ++empty;
+      eq(empty, 0, "red: no reader reads and only a member is left: no pass of 1,000 takes nobody [1000]");
+      s.pending = false, s.owed_ms = 100;
+      check(il::hold_members(true, s), "a reader reads: the members wait out the decoders' window, as before");
+    }
+    {
+      std::vector<il::Decoder> parked{{10.0, false}, {10.2, false}};
+      near(il::spent_since_ms(20.0, parked), 0.0, "every decoder parked: nothing spent (a run with no flight cannot reset the count)");
+      check(il::burst_unit(sb, c0, 0, 2000, true, e4, il::spent_since_ms(20.0, parked), false).rows > 0, "and the reader reads on");
+      std::vector<il::Decoder> one{{10.0, false}, {19.7, true}};
+      near(il::spent_since_ms(20.0, one), 300.0, "red: one that can run, its last token 0.3 s ago, beside one parked 10 s ago: 300 ms");
+      near(il::spent_since_ms(20.0, {}), 0.0, "nobody decoding: 0");
+    }
+    {
+      const double e = e4, spent = c0.piece_ms(2000) + c0.last_extra_ms();
+      const int R = il::piece_rows(sb, c0, e, true);
+      const bool first = il::decoders_first(1, false, true, spent);
+      const double silence = first ? c0.piece_ms(R) + e : spent + c0.piece_ms(R) + e;
+      check(first && silence <= sb.gap_ms + 0.5, ("red: a long prompt's piece after a burst's whole read in one gap waits for the decoders' run (its silence " +
+                                                   std::to_string((int)silence) + " ms)").c_str());
+      check(!il::decoders_first(1, true, true, spent) && !il::decoders_first(0, false, true, spent), "the budget's own units, and value 0: no extra run");
+      check(!il::decoders_first(1, false, false, 5.0), "red: a long prompt's piece right after a decode run (5 ms spent, nothing budgeted since) reads at once");
+    }
+    {
+      const double e = e4, step = e4 / 2.5;
+      int long_left = 60000, pieces = 0, passes = 0;
+      std::vector<int> burst{2000, 3000, 2500};
+      size_t bi = 0;
+      bool ran = false;
+      double spent = 3.0, worst = 0;
+      while ((long_left > 0 || bi < burst.size()) && ++passes < 2000) {
+        if (bi < burst.size()) {
+          const il::Unit u = il::burst_unit(sb, c0, 0, burst[bi], true, e, spent, ran);
+          if (u.rows > 0) {
+            spent += c0.piece_ms(u.rows) + (u.last ? c0.last_extra_ms() : 0.0), ran = true;
+            if (u.last) ++bi;
+            continue;
+          }
+        } else if (!il::decoders_first(1, false, ran, spent)) {
+          const int R = std::min(long_left, il::piece_rows(sb, c0, e, true));
+          spent += c0.piece_ms(R), long_left -= R, ++pieces;
+        }
+        worst = std::max(worst, spent + e);
+        spent = 3.0, ran = false;
+        (void)step;
+      }
+      check(long_left == 0 && bi == burst.size(), ("red: a long prompt beside a burst is read (" + std::to_string(pieces) + " pieces in " + std::to_string(passes) +
+                                                    " passes; the burst read), not held behind decode runs").c_str());
+      check(worst <= sb.gap_ms + 3.5, ("red: and every gap's silence is the gap's (longest " + std::to_string((int)worst) + " ms)").c_str());
+    }
+    {
+      std::vector<il::BurstCand> v{{900000, 0, 0, false}};
+      int passed_it = 0;
+      bool begun_long = false;
+      for (int k = 1; k <= 40 && !begun_long; ++k) {
+        v.push_back({40000, k, 0, false});
+        const int i = il::burst_pick(v);
+        if (i == 0) begun_long = true;
+        else ++passed_it, il::burst_passed(v, i), v[i].rows_left = 0;
+      }
+      check(begun_long && passed_it <= il::kBurstPassed, ("a 900,000-row long prompt begins after at most 8 shorter long prompts began past it (" +
+                                                           std::to_string(passed_it) + ")").c_str());
+    }
+    {
+      const std::vector<il::Decoder> d{{8.5, false}, {11.0, true}, {11.02, true}};
+      near(il::oldest_tok(d), 11.0, "the oldest last token is the runnable sessions' (11.0 s), not the held member's (8.5 s)");
+      near(il::edge_silence_ms(true, 11.05, 11.04, il::oldest_tok(d)), 50.0, "red: so a unit's silence is the edge (50 ms) against the runnable sessions, not the member's wait");
+    }
+    check(il::third_reader(true, false, true) && !il::third_reader(true, true, true), "red: with the budget a brief third begins beside a brief second (not beside a third)");
+    check(!il::third_reader(true, false, false) && il::third_reader(false, false, false), "without it, as before: only beside a second that is not brief");
+    {
+      const il::Settings s0;
+      check(s0.burst_gap == 0, "a Settings no start has read holds the burst rule before (the engine's default is set at its start: start_controls)");
+      const double rd = il::whole_read_ms(c0, 20000, true, false, c0.last_extra_ms());
+      check(il::read_whole_now(s0, c0, 20000, false, rd, e4, e4 / 2.5, true, c0.last_extra_ms()), "value 0: a 20,000-row prompt in a burst is read whole (the rule before)");
+      check(!il::read_whole_now(sb, c0, 20000, false, rd, e4, e4 / 2.5, true, c0.last_extra_ms()), "red: value 1: it is not: the gap's budget decides");
+    }
+  }
+  {
+    il::Edge e;
+    e.ms = 30.0;
+    near(e.value(143.0), 143.0, "today: a full step is charged (143 ms)");
+    near(e.value(143.0, 42.0, true), 42.0, "red: measured: the first step (42 ms), no margin yet");
+    near(e.value(143.0, 42.0, false), 143.0, "the control's bit off: as today");
+    const il::Edge none;
+    near(none.value(143.0), 357.5, "today before any unit: 2.5 steps (357.5 ms)");
+    near(none.value(143.0, 42.0, true), 185.0, "red: measured, before any unit: the first step and one step (185 ms)");
+    near(il::edge_silence_ms(false, 10.300, 10.000, 9.857), 300.0, "today: against the last token any session sent (300 ms)");
+    near(il::edge_silence_ms(true, 10.300, 10.000, 9.857), 443.0, "red: measured: against the oldest last token of the sessions in the turns (300 + 143 ms)");
+    il::Edge m;
+    m.ms = 30.0;
+    for (const double x : {12.0, 0.0, 3.0, 5.0, 7.0, 9.0, 10.0, 11.0}) m.add_overrun(x);
+    near(m.value(143.0, 42.0, true), 54.0, "red: eight units with overruns of 0 to 12 ms: the value carries 12 ms (42 + 12)");
+    m.add_overrun(0.0);
+    near(m.value(143.0, 42.0, true), 53.0, "red: a ninth with 0 drops the oldest (12): it carries 11 ms");
+    il::Edge o;
+    o.observe(200.0, 160.0);
+    o.observe(250.0, 160.0);
+    near(o.margin(), 50.0, "a unit whose edge passes the mean is an overrun of the difference");
+    {
+      il::Settings s16;
+      const il::Cost c0;
+      il::Edge m16;
+      m16.ms = 40.0;
+      m16.add_overrun(10.0);
+      eq(il::fit_rows(s16, c0, m16.value(143.0), false), 4096, "today at 16 decoders: 600 - 143 leaves a piece of 4,096 rows");
+      eq(il::fit_rows(s16, c0, m16.value(143.0, 42.0, true), false), 5120, "red: measured (52 ms): a piece of 5,120 rows");
+    }
+    eq(il::window_steps(48.0, 22.0, 48.0), 2, "red: a window of one step (48 ms; first step 22, step 48): 2 steps");
+    eq(il::window_steps(302.0, 22.0, 60.0), 6, "red: a share window of 302 ms (first 22, step 60): 6 steps");
+    eq(il::window_steps(0.0, 22.0, 48.0), 0, "no window: 0 (the path before)");
+    eq(il::window_steps(1.0, 22.0, 48.0), 2, "red: never 1");
+    eq(il::run_steps(48.0, 22.0, 48.0, false), 4, "a window of one step ended by the pause word: 4 steps (the measured minimum)");
+    eq(il::run_steps(48.0, 22.0, 48.0, true), 2, "red: counted: 2 steps");
+    eq(il::run_count(6, 3), 3, "the turn rule's 3 against a window's 6: 3");
+    eq(il::run_count(2, 9), 2, "red: a window's 2 against the turn rule's 9: 2");
+    eq(il::run_count(2, 1), 1, "a forced step (1) stays 1");
+    eq(il::run_count(0, 5), 5, "no window: the turn rule's");
+    check(turns::ends_paused(false, true) && !turns::ends_paused(false, false) && turns::ends_paused(true, false),
+          "red: a window's count ends labelled as a pause, the turn rule's count as a turn's end (with the turn rule both re-enter by their gap)");
+    check(turns::solo_may_launch(1, 2) && !turns::solo_may_launch(2, 2) && turns::solo_may_launch(5, 0),
+          "red: a lone run with a count of 2 launches the given step and one verify step, no third; with no count, as today");
+    check(!turns::solo_feeds_last(true) && turns::solo_feeds_last(false), "red: its end by the count feeds no last token; a stop id, the length or the word still do");
+    {
+      const il::SoloRun w = il::solo_run(48.0, 22.0, 48.0, false), k = il::solo_run(48.0, 22.0, 48.0, true);
+      check(w.steps == 4 && w.whole == 2 && w.part, "a window of one step by the word: 4 steps, the third's tokens after its first and the fourth's not emitted");
+      check(k.steps == 2 && k.whole == 2 && !k.part, ("red: counted: 2 steps, every token emitted (" + std::to_string(k.steps) + " steps, " +
+                                                     std::to_string(k.whole) + " whole)").c_str());
+    }
+    {
+      const il::Settings s0;
+      check(!s0.edge_measured && !s0.window_counted, "a Settings no start has read: neither bit (the engine's default, both, is set at its start)");
+    }
+  }
+  {
+    const il::Settings sd;
+    const il::Cost c0;
+    bool st = true;
+    int changes = 0;
+    for (int i = 0; i < 20; ++i) {
+      const bool now = il::gap_state(st, sd, c0, i % 2 ? 432.0 : 428.0);
+      changes += now != st, st = now;
+    }
+    check(changes == 1, ("red: an edge moving around the threshold changes the line's state once, not every piece (" + std::to_string(changes) + " changes)").c_str());
+    check(il::gap_state(false, sd, c0, 390.0), "it leaves the state once a piece fits with 5 % of the gap to spare (390 ms)");
+    check(il::control_taken("DSGB10_BURST_GAP", "1") && il::control_taken("DSGB10_BURST_GAP", "2") && !il::control_taken("DSGB10_BURST_GAP", "3") &&
+              !il::control_taken("DSGB10_BURST_GAP", "on") && !il::control_taken("DSGB10_RUN_EDGE", "4") && il::control_taken("DSGB10_RUN_EDGE", "3") &&
+              !il::control_taken("DSGB10_PIECE_FINE", "2") && !il::control_taken("DSGB10_BURST_GAP", "1x"),
+          "a control's value it does not take is named (the start prints it, and the default runs)");
+    {
+      il::Settings d;
+      il::start_controls(d, nullptr, nullptr);
+      std::printf("     unset: burst_gap %d, edge_measured %d, window_counted %d\n", d.burst_gap, (int)d.edge_measured, (int)d.window_counted);
+      check(d.burst_gap == 1 && d.edge_measured && d.window_counted, "red: unset, the engine runs DSGB10_BURST_GAP=1 and DSGB10_RUN_EDGE=3 (both bits) [2; before: 0, neither]");
+      il::Settings z;
+      il::start_controls(z, "0", "0");
+      check(z.burst_gap == 0 && !z.edge_measured && !z.window_counted, "0 still selects the rules before: the burst rule, neither bit");
+      il::Settings o;
+      il::start_controls(o, "2", "2");
+      check(o.burst_gap == 2 && !o.edge_measured && o.window_counted, "a value it takes is that value: 2, and bit 2 alone");
+      il::Settings b;
+      il::start_controls(b, "on", "4");
+      std::printf("     a value it does not take: burst_gap %d, edge_measured %d, window_counted %d\n", b.burst_gap, (int)b.edge_measured, (int)b.window_counted);
+      check(b.burst_gap == 1 && b.edge_measured && b.window_counted, "red: a value it does not take runs the default: 1 and 3 [2; before: 0, neither]");
+    }
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;

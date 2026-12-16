@@ -286,6 +286,9 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_STEP_GROUPS=1\|2` | Force the groups a run of more than 16 entries steps in. |
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step (the older rule). |
+| `DSGB10_PIECE_FINE=1` | Where not even 1,024 rows keep the gap (slow decode steps), a long prompt's piece is the largest multiple of 128 rows that does; the pieces still end on every multiple of 1,024. |
+| `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget a gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
+| `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
 | `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |
 | `DSGB10_IMAGE_SCRATCH=1` | Make a piece's image through device scratch (the older path). |
 | `DSGB10_MOE_QUEUE=0` | The experts of 2 to 16-row steps by fixed shares instead of the task queue. Same bits. |

@@ -904,6 +904,7 @@ struct Flight {
   double t_parked = 0;               // when (now_s); the oldest parked flight comes back first
   turns::Wait wt;                    // the turn rule's tie: whether the last run took it, and when its last wait ended
   double t_tok = 0;                  // when its last token went out (its first token comes from its prompt): the turn rule's order is the oldest first
+  bool burst_member = false;
   double gap_max = 0;                // its longest time between two tokens in its response so far, ms (the closing line)
 };
 
@@ -935,6 +936,28 @@ class Server {
   };
   Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
       : m_(m), ring_(ring), wd_(wd), o_(o), keep_age_s_(o.keep_age_s), extend_(o.extend), io_(io), budget_(budget), slot_(m.slots(), 0), il_(o.interleave) {
+    // DSGB10_PIECE_FINE, DSGB10_BURST_GAP, DSGB10_RUN_EDGE: see docs/options.md; the start prints what runs.
+    for (const char* name : {"DSGB10_BURST_GAP", "DSGB10_RUN_EDGE", "DSGB10_PIECE_FINE"})
+      if (const char* e = std::getenv(name); e && *e && !il::control_taken(name, e))
+        std::printf("serve: %s=%s is not a value it takes (DSGB10_BURST_GAP: 0, 1 or 2; DSGB10_RUN_EDGE: 0, 1, 2 or 3; DSGB10_PIECE_FINE: 0 or 1): the default runs\n", name, e);
+    il::start_controls(il_, std::getenv("DSGB10_BURST_GAP"), std::getenv("DSGB10_RUN_EDGE"));
+    if (il_.burst_gap == 1 || il_.burst_gap == 2)
+      std::printf("serve: DSGB10_BURST_GAP=%d: prompts beside decoders share one budget a gap (the time spent since the decoders' last run counted), "
+                  "the fewest rows first, the decoders' run the run's edge%s; no burst is read whole by itself\n", il_.burst_gap,
+                  il_.burst_gap == 2 ? ", and while a burst is read only the sessions that decoded before it run (a member past --wait-bound-ms joins)" : "");
+    else
+      std::printf("serve: DSGB10_BURST_GAP=0: the burst rule before (a test control): prompts arriving together are read whole\n");
+    if (il_.edge_measured || il_.window_counted)
+      std::printf("serve: DSGB10_RUN_EDGE=%d:%s%s\n", (il_.edge_measured ? 1 : 0) | (il_.window_counted ? 2 : 0),
+                  il_.edge_measured ? " the edge charged is the one measured (the runs' first step, or the measured edge, and a margin of the last eight units)" : "",
+                  il_.window_counted ? " the decoders' window between a reader's units is a count of steps, the run ending by itself (as paused)" : "");
+    else
+      std::printf("serve: DSGB10_RUN_EDGE=0: the edge charged is a full step, the decoders' window a time (a test control)\n");
+    if (const char* e = std::getenv("DSGB10_PIECE_FINE"); e && il::control_taken("DSGB10_PIECE_FINE", e) && std::atoi(e) == 1) {
+      il_.fine = true;
+      std::printf("serve: DSGB10_PIECE_FINE=1: when no 1,024-row piece of a long prompt keeps the gap beside decoders, its pieces are the "
+                  "largest multiple of 128 rows that does (the gap kept, the prompt slower)\n");
+    }
     if (o.kv_split || o.imager) {  // the marks, in numbers: the room off keeps between requests (max(256 MiB, 1/16 of the pool)) is the high mark
       const size_t cap = m.state_ceiling(), room = std::max<size_t>(256ull << 20, cap / 16);
       const model::Model::PoolStats ps = m.pool_stats();
@@ -2230,13 +2253,16 @@ class Server {
   }
   // A request read whole now (go()), then decoding; one that waits for the pool goes back to the front of wait_
   void begin_whole(Flight&& f) {
+    const bool beside = il_.burst_gap && !rot_.empty();
     const Begin b = go(f, false);
+    if (b == Begin::Began && beside) budget_ran_ = true;
     if (b == Begin::Began) {  // it decodes in the next run, first; with the turn rule behind the requests that have gone longer without a token
       cb_grant_.moved(f.rq.h.req_id);
       wait_end(f.rq, "it goes on");  // a queued prompt read whole by a burst may have been told it waited
       f.t_paused = now_s();
       f.t_tok = f.t_first > 0 ? f.t_first : f.t_paused;
       f.wt = turns::Wait{false, f.t_tok};  // its first token is its prompt's: it ties behind older waits
+      f.burst_member = il_.burst_gap == 2 && !rot_.empty() && burst_on();
       enter_rot(std::move(f));
       stalled_ = false;
     } else if (b == Begin::Waits) {  // back to the front of the queue it came from, asked again after its retry time
@@ -2303,14 +2329,16 @@ class Server {
   }
 
   // What read_whole adds to an image request's read: for a request with pixels the run's edge (measured: il::Edge), else one step
-  double run_edge_ms(const Flight& f) const { return il::read_edge_ms(f.rq.pixel, step_ms(), edge_.value(step_ms())); }
+  double run_edge_ms(const Flight& f) const { return il::read_edge_ms(f.rq.pixel, step_ms(), edge_ms(step_ms())); }
   // The decoders' silence across the units of requests read in pieces beside them (il::Edge): the last TOKENS before a unit and the first
   // after it. `tok_at_` is the time of the last token sent; `pend_` the unit whose silence is open.
   il::Edge edge_;
+  double edge_ms(double step_ms) const { return edge_.value(step_ms, first_ms_, il_.edge_measured); }
   double tok_at_ = 0;
   struct Pend {
     uint64_t req = 0;
     double pre = 0, unit_ms = 0;
+    double oldest = 0;
     int kind = -1;  // 0 an encode unit, 1 a row piece; -1 none
   } pend_;
   struct UnitStat {
@@ -2325,12 +2353,13 @@ class Server {
     if (rot_.empty() || !tok_at_) return;
     unit_stats_[req].n[kind]++;
     unit_stats_[req].longest_ms[kind] = std::max(unit_stats_[req].longest_ms[kind], unit_ms);
-    pend_ = {req, tok_at_, unit_ms, kind};
+    const double oldest = il::oldest_tok(decoders_runnable());
+    pend_ = {req, tok_at_, unit_ms, oldest, kind};
   }
   void note_token() {
     const double now = now_s();
     if (pend_.kind >= 0) {
-      const double sil = 1e3 * (now - pend_.pre);
+      const double sil = il::edge_silence_ms(il_.edge_measured, now, pend_.pre, pend_.oldest);
       UnitStat& u = unit_stats_[pend_.req];
       u.silence_ms[pend_.kind] = std::max(u.silence_ms[pend_.kind], sil);
       u.edge_sum += std::max(0.0, sil - pend_.unit_ms), u.edge_n++;
@@ -2350,7 +2379,7 @@ class Server {
                   "(longest %.1f ms, longest silence across one %.1f ms), the run edge %.1f ms mean (now %.1f ms)\n", (unsigned long long)req,
                   brief ? ", a brief reader (the run's edge between its pieces)" : "", u.n[0],
                   u.longest_ms[0], u.silence_ms[0], u.n[1], u.longest_ms[1], u.silence_ms[1], u.edge_n ? u.edge_sum / u.edge_n : 0.0,
-                  edge_.value(step_ms()));
+                  edge_ms(step_ms()));
     unit_stats_.erase(it);
   }
   // The device time of a request's whole read while sessions decode (0: nobody decodes), text or image (il::whole_read_ms, the gap rule):
@@ -2362,14 +2391,80 @@ class Server {
       const int q = (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows;
       enc = vitsched::encode_ms(vit_imgs(f), q, enc_cost_);
     }
-    return il::whole_read_ms(il_cost_, rows, true, f.img.rows > 0, enc);
+    return il::whole_read_ms(il_cost_, rows, true, f.img.rows > 0, enc + last_extra_ms(rows));
   }
+  double last_extra_ms(int rows) const { return o_.ced && rows >= kReplay ? il_cost_.last_extra_ms() : 0.0; }
 
   // Whether a request is read whole now (il::read_whole_now): the gap rule, a burst (prompts arriving together are read
   // whole as before), or a text prompt beside decoders whose rows fit one brief piece
   bool whole_now(const Flight& f, int rows, bool resume = false) {
+    if (il_.burst_gap && !rot_.empty()) {
+      const double sp = spent_ms(), edge = std::max(run_edge_ms(f), burst_edge_ms());
+      if (il::read_whole(il_, rows, whole_ms(f, rows, resume), edge + sp)) return true;
+      return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(il_, il_cost_, rows, f.img.rows > 0, whole_ms(f, rows, resume), edge, step_ms(), false, last_extra_ms(rows));
+    }
     const bool b = il::burst_for(resume, (int)ready_.size() + (io_.submit_waiting() ? 1 : 0), briefs_unbegun(), false);
-    return il::read_whole_now(il_, il_cost_, rows, f.img.rows > 0, whole_ms(f, rows, resume), run_edge_ms(f), step_ms(), b);
+    return il::read_whole_now(il_, il_cost_, rows, f.img.rows > 0, whole_ms(f, rows, resume), run_edge_ms(f), step_ms(), b, last_extra_ms(rows));
+  }
+  // The gap's budget: time spent since the decoders' last run, the next run's edge, the runnable sessions.
+  std::vector<il::Decoder> decoders_runnable() const {
+    std::vector<il::Decoder> d;
+    d.reserve(rot_.size());
+    for (const Flight& f : rot_) d.push_back({f.t_tok, il::decodes(f.parked, f.rq.wait.waits()) && !(il_.burst_gap == 2 && f.burst_member)});
+    return d;
+  }
+  double spent_ms() const {
+    if (rot_.empty() || (il_.burst_gap == 2 && !decoding_established())) return 0.0;
+    return il::spent_since_ms(now_s(), decoders_runnable());
+  }
+  double burst_edge_ms() const { return edge_ms(plan_step_ms(decoders_now() + 1)); }
+  struct Long;
+  bool decoding_established() const {
+    for (const Flight& f : rot_)
+      if (!f.burst_member) return true;
+    return false;
+  }
+  bool burst_on_beside(const Long& x) {
+    for (const auto& y : pfq_)
+      if (y.get() != &x && il::burst_reads(burst_reader_state(*y))) return true;
+    return false;
+  }
+  bool burst_on() {
+    for (const auto& x : pfq_)
+      if (il::burst_reads(burst_reader_state(*x))) return true;
+    return false;
+  }
+  il::BurstReader burst_reader_state(const Long& x) {
+    il::BurstReader b;
+    b.brief = x.brief, b.begun = x.begun || x.joining;
+    if (!b.brief) return b;
+    if (b.begun) {
+      b.waits = x.begun ? x.r.pending >= 0 && (x.r.room || pull_waits(x)) : il::join_waits(x.joining, x.jw);
+      return b;
+    }
+    bool beside = true;
+    std::set<uint64_t> keep;
+    for (const auto& y : pfq_)
+      if (y->begun) keep.insert(y->f.rq.h.session_id), beside = beside && il::may_begin_beside(y->f.img.rows > 0, x.f.img.rows > 0);
+    b.can_begin = beside && !x.start_waited && il::begin_fits(pick_slot(keep, need_long(x), x.f.rq.h.session_id, bkf(x.f), ask_of(x.f.rq)) >= 0, x.jw, now_s());
+    return b;
+  }
+  // The reader of the next piece under the gap's budget: the begun brief reader with the fewest rows left.
+  Long& burst_reader(Long& def) {
+    if (!il_.burst_gap || rot_.empty()) return def;
+    std::vector<Long*> c;
+    std::vector<il::BurstCand> v;
+    for (Long* x : {brief_, push_, pfq_.empty() ? nullptr : pfq_.front().get()})
+      if (x && x->begun && x->brief && x->f.img.rows == 0 && !x->ahead && !x->joining && !pull_waits(*x) &&
+          std::find(c.begin(), c.end(), x) == c.end())
+        c.push_back(x), v.push_back({x->r.n - x->r.pos, x->arrival, x->passed, true});
+    const int i = il::burst_pick(v);
+    return i < 0 ? def : *c[(size_t)i];
+  }
+  void burst_began(const Long& x) {
+    if (!il_.burst_gap) return;
+    for (auto& y : pfq_)
+      if (y.get() != &x && !y->begun && y->arrival < x.arrival) ++y->passed;
   }
   int briefs_unbegun() const {
     int n = 0;
@@ -2381,6 +2476,7 @@ class Server {
   // (il::brief_whole_pass); its rows are counted again first (its conversation may have let go of what it gave back when it was
   // queued) and it is read whole only if those rows still allow it; the read is owed to the decoders as an admission's is.
   void briefs_whole() {
+    if (il_.burst_gap) return;  // the gap's budget reads a burst's prompts in its units, none whole by itself
     if (!il::burst((int)ready_.size() + (io_.submit_waiting() ? 1 : 0), briefs_unbegun(), true)) return;
     int read = 0;
     for (size_t i = 0; i < pfq_.size();) {
@@ -2464,6 +2560,7 @@ class Server {
           wait_say(q.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
         } else {
           q.begun = true, q.start_waited = false, cb_grant_.moved(q.f.rq.h.req_id);
+          burst_began(q);
           wait_end(q.f.rq, "it goes on");
           std::printf("serve: req %llu begins as the front reader while req %llu waits for %s\n", (unsigned long long)q.f.rq.h.req_id,
                       (unsigned long long)W.f.rq.h.req_id, W.r.room ? "the store's room" : "its pixels");
@@ -2491,7 +2588,14 @@ class Server {
           else wait_say(q.f.rq, fe::kWaitSlot, "no line can be had for its " + std::to_string(need_long(q)) + " positions now");
         }
       }
-      const int k = il::first_that_begins(fits);
+      int k = il::first_that_begins(fits);
+      if (k >= 0 && il_.burst_gap && !rot_.empty()) {  // the gap's budget: of those that can begin, the fewest rows (il::burst_pick)
+        std::vector<il::BurstCand> v;
+        std::vector<int> at;
+        for (size_t i = 0; i < fits.size(); ++i)
+          if (fits[i]) v.push_back({pfq_[i]->rows, pfq_[i]->arrival, pfq_[i]->passed, false}), at.push_back((int)i);
+        if (const int b = il::burst_pick(v); b >= 0) k = at[(size_t)b];
+      }
       if (k > 0) {
         std::unique_ptr<Long> x = std::move(pfq_[k]);
         pfq_.erase(pfq_.begin() + k);
@@ -2512,17 +2616,25 @@ class Server {
                 il::join_waits(L.joining, L.jw);                                              // its begin, or its return's next unit
     Long* cand = nullptr;  // the second reader's candidate: the first queued one of at most push_rows rows that fits; with a second reader
                            // that is not brief reading, a brief one as the third (the gap rule, il::third_reader)
-    const bool third = push_ && il::third_reader(push_->brief, brief_ != nullptr);
+    const bool budget_on = il_.burst_gap && !rot_.empty();
+    const bool third = push_ && il::third_reader(push_->brief, brief_ != nullptr, budget_on);
     std::set<uint64_t> beside{L.f.rq.h.session_id};
     if (third) beside.insert(push_->f.rq.h.session_id);
-    if (L.begun && (!push_ || third) && st.push_rows > 0)
-      for (size_t i = 1; i < pfq_.size() && !cand; ++i) {
+    if (L.begun && (!push_ || third) && st.push_rows > 0) {
+      std::vector<Long*> ok;
+      std::vector<il::BurstCand> v;
+      for (size_t i = 1; i < pfq_.size() && (budget_on || ok.empty()); ++i) {
         Long& q = *pfq_[i];
         if (!q.begun && q.rows <= st.push_rows && (!third || q.brief) && il::may_begin_beside(L.f.img.rows > 0, q.f.img.rows > 0, q.joining) &&
             (!third || il::may_begin_beside(push_->f.img.rows > 0, q.f.img.rows > 0, q.joining)) &&
             il::begin_fits(pick_slot(beside, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()))
-          cand = &q;
+          ok.push_back(&q), v.push_back({q.rows, q.arrival, q.passed, false});
       }
+      if (!ok.empty()) {
+        const int k = budget_on ? il::burst_pick(v) : 0;
+        cand = ok[(size_t)std::max(0, k)];
+      }
+    }
     s.push_fits = cand != nullptr;
     // a reader whose next unit waits for pixels reads nothing (pull_waits): with every reader so, the pass goes to an arrival, a
     // second reader, the decoders or the loop's sleep, and nobody is owed anything for it
@@ -2555,7 +2667,7 @@ class Server {
             admit(std::move(e.rq));
           }
         }
-        if (s.decoders) owe(il::window_ms(st, 1e3 * (now_s() - t0)));  // a whole prompt read meanwhile
+        if (s.decoders && !il_.burst_gap) owe(il::window_ms(st, 1e3 * (now_s() - t0)));
         break;
       }
       case il::Next::BeginReader: {
@@ -2567,6 +2679,7 @@ class Server {
           const Begin b = pf_begin(cand->f, cand->resume, beside, cand->r);
           if (b == Begin::Began) {
             cand->begun = true, cand->start_waited = false, (third ? brief_ : push_) = cand, cb_grant_.moved(cand->f.rq.h.req_id);
+            burst_began(*cand);
             wait_end(cand->f.rq, "it goes on");
           } else if (b == Begin::Ended) {
             drop_long(cand);
@@ -2578,6 +2691,7 @@ class Server {
           const Begin b = pf_begin(L.f, L.resume, {}, L.r);
           if (b == Begin::Began) {
             L.begun = true, L.start_waited = false, pf_waits_ = false, cb_grant_.moved(L.f.rq.h.req_id);
+            burst_began(L);
             wait_end(L.f.rq, "it goes on");
           } else if (b == Begin::Ended) {
             drop_long(&L);  // it ended at its start
@@ -2586,11 +2700,18 @@ class Server {
             wait_say(L.f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
           }
         }
-        // the decoders have waited since their last run (the arrival, its admission, this setup): owed before a piece
-        if (s.decoders) owe(il::window_ms(st, 1e3 * (now_s() - il::credit_start(dec_end_, t0, owed_upto_))));
+        if (s.decoders && !(il_.burst_gap && X.brief)) owe(il::window_ms(st, 1e3 * (now_s() - il::credit_start(dec_end_, t0, owed_upto_))));
+        else if (s.decoders) budget_ran_ = true;
         break;
       }
       case il::Next::Piece: {
+        if (L.joining && !rot_.empty() && il_.burst_gap) {
+          const double sp = spent_ms();
+          if (il::decoders_first(il_.burst_gap, false, budget_ran_, sp)) {
+            owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
+            break;
+          }
+        }
         if (L.joining) {  // the request's first units: the join, one command at a time, each followed by the decoders' window
           if (!L.jw.may_try(t0)) {  // no number a moment ago: arrivals, releases and the other commands go on while it waits
             idle_wait();
@@ -2617,9 +2738,17 @@ class Server {
           break;
         }
         // a brief third reader first, then the second reader, then the front; one whose pixels are pending reads nothing (pull_waits)
-        Long& P = brief_ && !pull_waits(*brief_) ? *brief_ : push_ && !pull_waits(*push_) ? *push_ : L;
+        Long& P = burst_reader(brief_ && !pull_waits(*brief_) ? *brief_ : push_ && !pull_waits(*push_) ? *push_ : L);
         Reader& r = P.r;
         const bool dec = !rot_.empty();
+        const bool budget = il_.burst_gap && dec && P.brief && P.f.img.rows == 0 && !P.ahead;
+        if (dec && il_.burst_gap) {
+          const double sp = spent_ms();
+          if (il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {
+            owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
+            break;
+          }
+        }
         if (P.ahead) {  // a whole read whose images are not all here (pull::read_of): phase 1, one encode unit a pass, then phase 2
           const int e = vit_step(r, r.n - r.pos);  // the unit the rest of the prompt reaches, sized as a read in pieces sizes it
           if (e == 2) break;                       // its pixels are not here: nothing ran, nothing is owed
@@ -2629,7 +2758,7 @@ class Server {
             break;
           }
           if (e == 1) {  // a unit ran beside decoders: their window, as after a piece (with interleaving off nothing is owed: a whole read)
-            if (dec && il_.on) owe(il::reader_window_ms(st, 1e3 * (now_s() - t0), false, edge_.value(step_ms()), step_ms()));
+            if (dec && il_.on) owe(il::reader_window_ms(st, 1e3 * (now_s() - t0), false, edge_ms(step_ms()), step_ms()));
             break;
           }
           // every image the read encodes is written: phase 2, the whole read through go()'s own pieces (it encodes nothing, waits for
@@ -2651,7 +2780,7 @@ class Server {
         }
         il::Settings sr = st;  // the pieces are bounded by this request's capacity, not the standing one
         sr.prefill_rows = r.cap;
-        double sz = il::sizing_step_ms(P.brief, step_ms(), edge_.value(step_ms()));  // every reader: sized with the run's edge (the gap rule)
+        double sz = il::sizing_step_ms(P.brief, step_ms(), edge_ms(step_ms()));
 #ifdef DSGB10_TEST_FAULTS
         // DSGB10_PIECE_ONE_STEP=1, a test control: a long prompt's pieces sized with one step (the rule before the edge sizing), the
         // build otherwise the same, so the two sizings are measured on one binary
@@ -2663,24 +2792,53 @@ class Server {
         }();
         if (one_step && !P.brief) sz = step_ms();
 #endif
+        // no piece keeps the gap at this edge: logged when it begins and when it ends
+        if (const bool fits = !dec || il::gap_state(piece_fits_, sr, il_cost_, sz); fits != piece_fits_) {
+          piece_fits_ = fits;
+          if (fits) std::printf("serve: a long prompt's pieces keep the gap again (the decoders' wait beyond a piece %.0f ms)\n", sz);
+          else
+            std::printf("serve: no piece of a long prompt keeps the gap of %d ms beside decoders (the wait beyond a piece %.0f ms): pieces of %d rows, "
+                        "the decoders wait about %.0f ms%s\n", sr.gap_ms, sz, il::piece_rows(sr, il_cost_, sz, dec), il_cost_.piece_ms(il::piece_rows(sr, il_cost_, sz, dec)) + sz,
+                        sr.fine ? "" : " (DSGB10_PIECE_FINE=1 sizes smaller pieces when one of 128 rows or more fits)");
+        }
         // an image request's piece is sized so its image rows cost no more than a text piece (il::piece_rows_img)
         const auto img_of = [&](int rows) { return img_rows_in(P.f, r.pos, rows); };
-        const int R = il::adjust_piece(il::piece_rows_img(sr, il_cost_, sz, dec, img_of), r.pos, r.n, r.ced, r.cap);
+        const int last_fit = r.ced && dec ? il::last_piece_rows(sr, il_cost_, sz, dec) : 0;
+        int R = il::adjust_piece(il::piece_rows_img(sr, il_cost_, sz, dec, img_of), r.pos, r.n, r.ced, r.cap, last_fit);
+        if (budget) {
+          const double sp = spent_ms(), be = burst_edge_ms();
+          if (il_.burst_gap == 2 && !decoding_established()) {
+            double w = 0;
+            oldest_req(now_s(), &w);
+            if (w >= (double)o_.wait_bound_ms) {
+              owe(il::burst_window_ms(st, w, edge_ms(step_ms()), step_ms()));
+              break;
+            }
+          }
+          const il::Unit u = il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_);
+          if (u.rows == 0) {
+            owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));
+            break;
+          }
+          R = u.rows;
+          budget_ran_ = true;
+        }
         const int next = il::piece_rows(sr, il_cost_, sz, dec);
         const int img_in = img_rows_in(P.f, r.pos, R);
         const int before = r.pos;
         const bool ok = pf_piece(r, R, next);
         if (ok && r.pending >= 0) break;  // its unit's pixels are not here: nothing ran, nothing is owed or measured
         const double ms = 1e3 * (now_s() - t0);
-        if (ok && r.pos > before) il::observe_piece(il_cost_, R, img_in, ms);  // a text piece teaches k, one with image rows their cost (an encode unit moves no rows)
+        if (ok && r.pos > before) il::observe_piece(il_cost_, R, img_in, ms, r.ced && r.pos >= r.n);
         if (ok && r.pos > before) note_unit(P.f.rq.h.req_id, 1, ms);  // every request read in pieces: the line's second half (a text prompt is the control)
         if (ok && P.brief) brief_reqs_.insert(P.f.rq.h.req_id);  // its line says so
-        if (dec) owe(il::reader_window_ms(st, ms, P.brief, edge_.value(step_ms()), step_ms()));  // a brief reader's decoders: the run's edge, or the share when shorter (the gap rule)
+        if (dec && !budget) owe(il::reader_window_ms(st, ms, P.brief, edge_ms(step_ms()), step_ms()));
         if (!ok || r.pos >= r.n) {
           if (pf_end(r)) {  // it decodes from here, first in the next run
             P.f.t_paused = now_s();
             turns::reader_token(P.f.t_tok, P.f.gap_max, P.resume, P.f.t_first, P.f.t_paused);  // as the whole resume below (run())
             P.f.wt = turns::Wait{false, P.f.t_tok};
+            P.f.burst_member = il_.burst_gap == 2 && budget && burst_on_beside(P);
             enter_rot(std::move(P.f));
             stalled_ = false;  // a request that just began to decode is not behind an idle command
           }
@@ -2694,7 +2852,12 @@ class Server {
         burst_end_ = 0;
         pull_run_ = s.pending && owed_ms_ <= 0 && pixels_wait();  // the decoders' turn while a read's pixels are pending: it ends when they come
                                                                   // (pause_wanted); a wait for the store's room is asked again after the window
+        // DSGB10_RUN_EDGE bit 2: the window as a count of steps the run ends by itself
+        window_steps_ = il_.window_counted && o_.turn_rule && !pull_run_ ? il::window_steps(burst_ms_, first_ms_, step_ms()) : 0;
+        burst_held_ = il_.burst_gap == 2 && il::hold_members(burst_on(), s);
         run();
+        burst_held_ = false;
+        window_steps_ = 0;
         pull_run_ = false;
         burst_ms_ = 0;
         owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t0), true);
@@ -3152,7 +3315,7 @@ class Server {
     }
     if (beside) return vit_beside(r, R);
     double budget = std::numeric_limits<double>::max();
-    if (!r.whole && il_.on && !rot_.empty()) budget = std::max(1.0, (double)il_.gap_ms - edge_.value(step_ms()));
+    if (!r.whole && il_.on && !rot_.empty()) budget = std::max(1.0, (double)il_.gap_ms - edge_ms(step_ms()));
 #ifdef DSGB10_TEST_FAULTS
     if (const char* b = std::getenv("DSGB10_VIT_BUDGET_MS")) budget = std::atof(b);  // tests: the encode cut as finely as asked (0.001: a block at a time)
 #endif
@@ -4579,9 +4742,19 @@ class Server {
     double park_oldest = 0;  // the parked flight that comes back first (the one parked longest ago)
     for (const Flight& x : rot_)
       if (x.parked && (park_oldest == 0 || x.t_parked < park_oldest)) park_oldest = x.t_parked;
+    int members_held = 0;
+    const bool burst_now = burst_held_;
     while (fl.size() < cap && !rot_.empty()) {
       Flight f = std::move(rot_.front());
       rot_.pop_front();
+      if (f.burst_member) {
+        if (!burst_now) f.burst_member = false;
+        else if (!il::decode_now(il_.burst_gap, true, true, 1e3 * (now_s() - f.t_tok), (double)o_.wait_bound_ms)) {
+          ++members_held;
+          later.push_back(std::move(f));
+          continue;
+        }
+      }
       busy_facs.add(f.fac);
       // without mix the run takes the flights of the first one's factor; the others wait in line for the next run (turns,
       // --slice, lead_other_factor make them alternate)
@@ -4701,6 +4874,7 @@ class Server {
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
+    if (fl.empty() && members_held > 0) owed_ms_ = 0;
     ext_last_ = ext_waits;     // a parked flight comes back only after a pass in which no holder waited to grow
     pool_waits_ = pool_waits;  // read by the idle imager, its age and the rides (splitpace::rot_stalled, pool_waiter)
     stalled_ = splitpace::rot_stalled((int)fl.size(), pool_waits, pf_computing());
@@ -4752,7 +4926,10 @@ class Server {
       if (fl.empty() && pool_waits > 0 && (pfq_.empty() || (pf_room_waits() && !pf_computing()))) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 #endif
-    if (fl.empty()) return;
+    if (fl.empty()) {
+      budget_ran_ = false;  // no session can run
+      return;
+    }
     last_fac_ = fl[0].fac;
     // requests wait for a slot: a turn each. The older rule: o_.slice tokens. The turn rule: a number of steps from the bound (a burst's
     // forced step: one), the same for every entry; none when nobody waits
@@ -4781,6 +4958,7 @@ class Server {
     run_ended_.clear();  // every flight of the run is finished or back in rot_: the freed slots are assigned from here by the real passes
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
     dec_end_ = now_s();
+    budget_ran_ = false;  // the decoders ran
   }
 
   // A standstill parks flight f (in rot_, off its pass): its turn saved, then one command on every rank that images what has no image,
@@ -4851,6 +5029,7 @@ class Server {
     c.spec_gate = o_.spec_gate;
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
+    if (o_.spec && window_steps_ > 0) c.turn_steps = window_steps_;
     // the room for the bookmarks this run can cross (reclaim::run_reach), not for the whole reply's
     room_for_bookmarks(reclaim::run_snaps(pos, reclaim::run_reach(c.max_new, 0, 1, o_.snap_every), o_.snap_every, dspark::draft_rows() + 2), {h.session_id}, h.session_id, bkf(f));
     const double t_dec = now_s();
@@ -4883,6 +5062,9 @@ class Server {
       if (step_hook(word, ctl, 1u)) ctl = pause = true;
     });
     if (word) m_.set_ctl(0);
+    if (g_log_detail && c.turn_steps > 0)
+      std::printf("serve: req %llu run of one: %d steps of %d counted, %s\n", (unsigned long long)h.req_id, e.vsteps + 1, c.turn_steps,
+                  e.why == kEndPause ? "ended by the window's count" : "ended otherwise");
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
@@ -4899,7 +5081,7 @@ class Server {
                          : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
                          : e.why == kEndContext                          ? window_end(f)
                          : (int)f.out.size() >= max_new                  ? fe::kLength
-                         : pause                                         ? kPaused
+                         : pause || e.why == kEndPause                  ? kPaused
                                                                          : kTurn;
     if (end == kPaused) pause_note();
     return end;
@@ -4949,6 +5131,10 @@ class Server {
     // DSGB10_NO_AHEAD=1 (test only, a control): no step is queued behind the one running, so every pause meets a loop with nothing queued
     if (drafts && getenv("DSGB10_NO_AHEAD") && atoi(getenv("DSGB10_NO_AHEAD")) > 0) c.ahead = 0;
     if (o_.turn_rule && turns && drafts) c.turn_steps = tsteps;  // every rank stops launching after that many steps
+    if (o_.turn_rule && drafts && window_steps_ > 0) {
+      c.turn_steps = il::run_count(window_steps_, turns ? tsteps : 0);
+      if (c.turn_steps == window_steps_) c.flags |= kBatchWindow;
+    }
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;
@@ -6594,6 +6780,8 @@ class Server {
     bool start_waited = false;  // its begin answered Waits (a prompt waiting at its start waits for the pool as a request in wait_ does)
     double wait_t0 = 0;         // when its return began to wait for the pool (its first unit that found no number since one moved): the bound counts from here
     bool wait_said = false;     // the line of that wait was printed
+    long long arrival = 0;
+    int passed = 0;
   };
   // How long L's return has waited for the pool (since its first unit that found no number after the last one that moved), ms
   static double return_waited_ms(const Long& L, double t) { return L.wait_said ? 1e3 * (t - L.wait_t0) : 0.0; }
@@ -6655,11 +6843,13 @@ class Server {
 
   // A new long prompt into the queue: a brief reader before the first long prompt that has not begun (il::queue_at, the gap rule), else last
   void enqueue_long(std::unique_ptr<Long> L) {
+    if (L->arrival == 0) L->arrival = ++long_seq_;
     std::vector<il::Queued> q;
     for (const auto& x : pfq_) q.push_back({x->begun || x->joining, x->brief});
     pfq_.insert(pfq_.begin() + (std::ptrdiff_t)il::queue_at(q, L->brief), std::move(L));
   }
   std::set<uint64_t> brief_reqs_;  // requests read as brief readers, for their "read in pieces" line (erased with it)
+  long long long_seq_ = 0;
   // A long prompt left pfq_: an empty queue has no front that waits for the pool (splitpace::pf_waits_left; the imager's tick did it alone)
   void pfq_left() { pf_waits_ = splitpace::pf_waits_left(pf_waits_, pfq_.empty()); }
   // A long prompt out of the queue (ended, or read and decoding); the second reader that is now the front is the front
@@ -6682,6 +6872,10 @@ class Server {
   }
   std::deque<std::unique_ptr<Long>> pfq_;
   il::Settings il_;             // interleaved prefill's settings: the flags', then what CONFIG frames set (apply_config)
+  bool piece_fits_ = true;
+  bool budget_ran_ = false;
+  bool burst_held_ = false;
+  int window_steps_ = 0;
   il::Cost il_cost_;
   double owed_ms_ = 0;         // decode time owed to the decoders for the prompt work done while they waited
   double burst_ms_ = 0;        // the window of the decode run in progress (0: no window)

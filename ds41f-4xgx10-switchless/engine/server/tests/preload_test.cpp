@@ -528,6 +528,87 @@ int main() {
     check(kept != std::string::npos && pub != std::string::npos && loop != std::string::npos && kept < pub && pub < loop,
           "the server lists its held sessions once the kept ones are loaded, before it serves");
   }
+  {  // the slow-step rule's control
+    const std::string sv = read("server/serve.cpp");
+    const size_t ctor = sv.find("il_(o.interleave) {"), fine = sv.find("std::getenv(\"DSGB10_PIECE_FINE\")");
+    check(ctor != std::string::npos && fine != std::string::npos && fine > ctor && fine < ctor + 4000 &&
+              sv.find("serve: DSGB10_PIECE_FINE=1:") != std::string::npos,
+          "DSGB10_PIECE_FINE is read at the server's start and printed there");
+    check(sv.find("#ifdef DSGB10_TEST_FAULTS", ctor) > fine, "and it is in every build (the owner's choice is measured on the served binary)");
+    check(sv.find("il::gap_state(piece_fits_, sr, il_cost_, sz)") != std::string::npos && sv.find("serve: no piece of a long prompt keeps the gap") != std::string::npos &&
+              sv.find("serve: a long prompt's pieces keep the gap again") != std::string::npos,
+          "the server logs when no piece keeps the gap, and when pieces keep it again");
+  }
+  {  // the gap's budget for a burst
+    const std::string sv = read("server/serve.cpp");
+    const size_t ctor = sv.find("il_(o.interleave) {"), bg = sv.find("std::getenv(\"DSGB10_BURST_GAP\")");
+    check(ctor != std::string::npos && bg != std::string::npos && bg > ctor && bg < ctor + 2500 && sv.find("serve: DSGB10_BURST_GAP=%d:") != std::string::npos,
+          "DSGB10_BURST_GAP is read at the server's start and printed there");
+    check(sv.find("if (il_.burst_gap) return;  // the gap's budget reads a burst's prompts in its units") != std::string::npos,
+          "with it on, the burst rule's whole reads of queued brief readers are off");
+    check(sv.find("if (il::read_whole(il_, rows, whole_ms(f, rows, resume), edge + sp)) return true;") != std::string::npos,
+          "an arrival is read whole only when it fits what this gap has left");
+    check(sv.find("const il::Unit u = il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_);") != std::string::npos &&
+              sv.find("owe(il::burst_window_ms(st, sp, edge_ms(step_ms()), step_ms()));") != std::string::npos,
+          "a brief reader's unit is the gap's budget, and the decoders run (the edge) when nothing more fits");
+    check(sv.find("Long& P = burst_reader(") != std::string::npos, "the next brief reader is the one with the fewest rows left (il::burst_pick)");
+    check(sv.find("else if (!il::decode_now(il_.burst_gap, true, true, 1e3 * (now_s() - f.t_tok), (double)o_.wait_bound_ms)) {") != std::string::npos,
+          "value 2: a run holds a burst's members until the burst is read or their wait reaches the bound");
+  }
+  {  // the gap's budget's fixes
+    const std::string sv = read("server/serve.cpp");
+    check(sv.find("return il::spent_since_ms(now_s(), decoders_runnable());") != std::string::npos, "the time spent counts from the sessions that can run (il::spent_since_ms)");
+    check(sv.find("if (il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)) {") != std::string::npos, "a unit outside the budget after the budget's units waits for the decoders' run");
+    check(sv.find("if (L.joining && !rot_.empty() && il_.burst_gap) {") != std::string::npos && sv.find("if (il::decoders_first(il_.burst_gap, false, budget_ran_, sp)) {") != std::string::npos,
+          "a join's unit after the budget's units waits for the decoders' run too");
+    size_t began = 0;
+    for (size_t at = sv.find("burst_began("); at != std::string::npos; at = sv.find("burst_began(", at + 1)) ++began;
+    check(began == 4, "passes are counted at every begin with the budget, long prompts' too (the front, the yield, the second and third: " + std::to_string(began) + ")");
+    check(sv.find("const double oldest = il::oldest_tok(decoders_runnable());") != std::string::npos,
+          "the edge's silence is measured against the sessions the next run can take (a held member is not one)");
+    check(sv.find("il::third_reader(push_->brief, brief_ != nullptr, budget_on)") != std::string::npos &&
+              sv.find("const int k = budget_on ? il::burst_pick(v) : 0;") != std::string::npos &&
+              sv.find("if (const int b = il::burst_pick(v); b >= 0) k = at[(size_t)b];") != std::string::npos,
+          "with the budget the front, the second and the third reader begin by fewest rows");
+    check(sv.find("il::gap_state(piece_fits_, sr, il_cost_, sz)") != std::string::npos, "the gap line keeps its state with a margin (il::gap_state)");
+    check(sv.find("!il::control_taken(name, e)") != std::string::npos && sv.find("is not a value it takes") != std::string::npos,
+          "a control set to a value it does not take is named at the start");
+  }
+  {  // the run's edge
+    const std::string sv = read("server/serve.cpp"), cm = read("server/cmd.cpp");
+    const size_t ctor = sv.find("il_(o.interleave) {"), re = sv.find("std::getenv(\"DSGB10_RUN_EDGE\")");
+    check(ctor != std::string::npos && re != std::string::npos && re > ctor && re < ctor + 3500 && sv.find("serve: DSGB10_RUN_EDGE=%d:") != std::string::npos,
+          "DSGB10_RUN_EDGE is read at the server's start and printed there");
+    size_t direct = 0;
+    for (size_t at = sv.find("edge_.value("); at != std::string::npos; at = sv.find("edge_.value(", at + 1)) ++direct;
+    check(direct == 1 && sv.find("return edge_.value(step_ms, first_ms_, il_.edge_measured);") != std::string::npos,
+          "every charge of the edge goes through edge_ms (the measured form with bit 1)");
+    check(sv.find("il::edge_silence_ms(il_.edge_measured, now, pend_.pre, pend_.oldest)") != std::string::npos,
+          "the edge's silence is measured against the oldest last token with bit 1");
+    check(sv.find("window_steps_ = il_.window_counted && o_.turn_rule") != std::string::npos && sv.find("c.flags |= kBatchWindow;") != std::string::npos,
+          "bit 2: the window's count goes into the run's command, flagged as the window's");
+    size_t wq = 0;
+    for (size_t at = cm.find("window_q"); at != std::string::npos; at = cm.find("window_q", at + 1)) ++wq;
+    const size_t def = cm.find("const bool window_q = (c.flags & kBatchWindow) != 0;"), loop = cm.find("auto may_launch", def);
+    size_t sml = 0;
+    for (size_t at = cm.find("turns::solo_may_launch(launched, c.turn_steps)"); at != std::string::npos; at = cm.find("turns::solo_may_launch(launched, c.turn_steps)", at + 1)) ++sml;
+    check(sml == 4 && cm.find("turns::solo_feeds_last(by_count)") != std::string::npos &&
+              sv.find("if (o_.spec && window_steps_ > 0) c.turn_steps = window_steps_;") != std::string::npos &&
+              sv.find(": pause || e.why == kEndPause") != std::string::npos,
+          "a lone run's window is counted (spec_loop: its launches and its end; decode_one: the count and the end as a pause)");
+    check(sv.find("serve: req %llu run of one: %d steps of %d counted, %s") != std::string::npos, "a counted lone run says its steps after it (detail log)");
+    check(sv.find("return il::short_turn_whole(budget_ran_, sp) && il::read_whole_now(") != std::string::npos &&
+              sv.find("il::burst_unit(sr, il_cost_, r.pos, r.n, r.ced, be, sp, budget_ran_)") != std::string::npos,
+          "the budget's floor piece and a short turn's whole read ask whether a budgeted unit ran (not the time spent)");
+    check(sv.find("if (b == Begin::Began && beside) budget_ran_ = true;") != std::string::npos &&
+              sv.find("if (s.decoders && il_.burst_gap) budget_ran_ = true;") == std::string::npos,
+          "an admission marks the gap only when it read a prompt whole (begin_whole)");
+    check(sv.find("budget_ran_ = false;  // the decoders ran") != std::string::npos && sv.find("budget_ran_ = false;  // no session can run") != std::string::npos &&
+              sv.find("il::decoders_first(il_.burst_gap, budget, budget_ran_, sp)") != std::string::npos,
+          "a unit outside the budget asks whether a budgeted unit ran since the last run (cleared at every run's end, an empty one too), not the time spent");
+    check(def != std::string::npos && loop != std::string::npos && wq == 3,
+          "nothing between two decode steps: the loop reads one flag taken before it, in its two end kinds only (turns::ends_paused)");
+  }
   {  // the old sizing's test control exists only in fault builds
     const std::string sv = read("server/serve.cpp");
     const size_t c = sv.find("DSGB10_PIECE_ONE_STEP"), f = sv.rfind("#ifdef DSGB10_TEST_FAULTS", c);

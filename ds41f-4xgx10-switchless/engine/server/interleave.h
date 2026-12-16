@@ -5,8 +5,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace il {
@@ -20,6 +23,13 @@ struct Settings {
   int burst_max_ms = 1000;   // --interleave-burst-max-ms: one decode window at most
   int rows = 0;              // --interleave-rows: a fixed piece size while others decode (0: from the gap)
   int prefill_rows = 8192;   // --prefill-rows: the buffers, and the piece size when nobody decodes
+  // DSGB10_PIECE_FINE, see docs/options.md
+  bool fine = false;
+  // DSGB10_BURST_GAP, see docs/options.md
+  int burst_gap = 0;
+  // DSGB10_RUN_EDGE, see docs/options.md
+  bool edge_measured = false;
+  bool window_counted = false;
 };
 
 // A piece's cost on the device: k x (fixed + per_row x rows); k scales the fit to what the pieces take (EWMA)
@@ -30,7 +40,17 @@ struct Cost {
   // what an image row costs beyond a text row (its quarters gathered into the row): learned from the pieces that read image rows
   // (observe_piece); starts at 0.006 ms, an estimate from an image read's pieces of 525-530 ms where text's take 502 at the same size
   double img_row_ms = 0.006;
+  // A CED prompt's last piece also runs the replay and the head; learned from pieces read beside decoders.
+  double replay_ms = 89.0;
   double piece_ms(int rows, int img_rows = 0) const { return k * (fixed_ms + per_row_ms * rows) + img_row_ms * img_rows; }
+  double last_extra_ms() const {
+#ifdef PICO_OLD_RULES
+    return 0.0;
+#else
+    return replay_ms;
+#endif
+  }
+  double last_ms(int rows, int img_rows = 0) const { return piece_ms(rows, img_rows) + last_extra_ms(); }
 };
 
 // The edge of a decode run, measured: a run that is paused ends with a step whose tokens are not emitted, and the next run's first
@@ -40,6 +60,8 @@ struct Cost {
 // counts one step.
 struct Edge {
   double ms = 0;  // 0: no unit measured yet
+  double over[8] = {};  // the last eight overruns
+  int n_over = 0, at = 0;
   double value(double step_ms) const {
 #ifdef PICO_OLD_RULES
     return step_ms;
@@ -47,28 +69,137 @@ struct Edge {
     return std::max(step_ms, ms > 0 ? ms : 2.5 * step_ms);
 #endif
   }
+  // The silence after a unit: the longer of the measured mean and the first step, plus the worst overrun.
+  double value(double step_ms, double first_ms, bool measured) const {
+#ifdef PICO_EDGE_V1
+    (void)first_ms, (void)measured;
+    return value(step_ms);
+#endif
+    if (!measured) return value(step_ms);
+    if (ms <= 0) return first_ms + step_ms;
+    return std::max(first_ms, ms) + margin();
+  }
+  double margin() const {
+    double m = 0;
+    for (int i = 0; i < n_over; ++i) m = std::max(m, over[i]);
+    return m;
+  }
+  void add_overrun(double x) {
+    over[at] = std::max(0.0, x), at = (at + 1) % 8, n_over = std::min(8, n_over + 1);
+  }
   // the decoders' silence across a unit of unit_ms (their last token before it to their first after it)
   void observe(double silence_ms, double unit_ms) {
 #ifndef PICO_OLD_RULES
     const double s = std::max(0.0, silence_ms - unit_ms);
+    add_overrun(ms > 0 ? s - ms : 0.0);
     ms = ms > 0 ? 0.8 * ms + 0.2 * s : s;
 #else
     (void)silence_ms, (void)unit_ms;
 #endif
   }
 };
+// The decoders' silence across a unit, in s, from the oldest last token when the edge is measured.
+inline double edge_silence_ms(bool measured, double first_after_s, double last_any_s, double oldest_s) {
+#ifdef PICO_EDGE_V1
+  measured = false;
+#endif
+  return 1e3 * (first_after_s - (measured && oldest_s > 0 ? std::min(last_any_s, oldest_s) : last_any_s));
+}
+// The decoders' window in steps: the first step plus the steps that fit, at least two; 0 without a window.
+inline int window_steps(double window_ms, double first_ms, double step_ms) {
+#ifdef PICO_EDGE_V1
+  (void)window_ms, (void)first_ms, (void)step_ms;
+  return 0;
+#endif
+  if (window_ms <= 0) return 0;
+  const int more = step_ms > 0 ? (int)std::ceil(std::max(0.0, window_ms - first_ms) / step_ms) : 1;
+  return std::max(2, 1 + more);
+}
+inline int run_steps(double window_ms, double first_ms, double step_ms, bool counted) {
+#ifdef PICO_EDGE_V1
+  counted = false;
+#endif
+  if (counted) return window_steps(window_ms, first_ms, step_ms);
+  int k = 0;
+  for (double t = first_ms; t < window_ms; t += step_ms) ++k;
+  return k + 3;
+}
+// A lone session's run for a window: `whole` steps emit every token, `part`: one more emits its first only.
+struct SoloRun {
+  int steps = 0;
+  int whole = 0;
+  bool part = false;
+};
+inline SoloRun solo_run(double window_ms, double first_ms, double step_ms, bool counted) {
+  const int n = run_steps(window_ms, first_ms, step_ms, counted);
+#ifdef PICO_EDGE_V1
+  counted = false;
+#endif
+  if (counted) return {n, n, false};
+  return {n, n - 2, true};
+}
+// The steps of a run when a window and the turn rule both apply: the smaller; 0 when neither does.
+inline int run_count(int window_steps, int turn_steps) {
+#ifdef PICO_EDGE_V1
+  window_steps = 0;
+#endif
+  if (window_steps <= 0) return turn_steps;
+  if (turn_steps <= 0) return window_steps;
+  return std::min(window_steps, turn_steps);
+}
 
 constexpr int kAlign = 1024;   // pieces in multiples of this (window snapshots sit on its multiples)
 constexpr int kReplay = 128;   // a CED prompt's last piece holds at least this many rows
+constexpr int kFine = 128;     // the unit of a piece below kAlign
 
-// The piece size while sessions decode (step_ms: what the decoders wait beyond the piece, the run's edge: sizing_step_ms): the largest
-// multiple of kAlign, at most prefill_rows, whose cost plus that fits the gap; never below kAlign. With nobody decoding: prefill_rows.
+// The largest piece that keeps the gap, in rows; 0 when none does.
+inline int fit_rows(const Settings& st, const Cost& c, double step_ms, bool fine) {
+  const double room = st.gap_ms - step_ms - c.k * c.fixed_ms;
+  const int fit = room > 0 ? (int)(room / (c.k * c.per_row_ms)) : 0;
+  if (fit >= kAlign) return std::max(kAlign, std::min(fit / kAlign * kAlign, st.prefill_rows / kAlign * kAlign));
+#ifndef PICO_OLD_RULES
+  if (fine && fit >= kFine) return std::min(fit / kFine * kFine, st.prefill_rows);
+#else
+  (void)fine;
+#endif
+  return 0;
+}
+// Piece size while sessions decode (kAlign rows when none keeps the gap); prefill_rows when nobody decodes.
 inline int piece_rows(const Settings& st, const Cost& c, double step_ms, bool decoders) {
   if (!decoders) return st.prefill_rows;
   if (st.rows > 0) return std::max(kAlign, std::min(st.rows / kAlign * kAlign, st.prefill_rows));
-  const double room = st.gap_ms - step_ms - c.k * c.fixed_ms;
-  const int fit = room > 0 ? (int)(room / (c.k * c.per_row_ms)) : 0;
-  return std::max(kAlign, std::min(fit / kAlign * kAlign, st.prefill_rows / kAlign * kAlign));
+  const int f = fit_rows(st, c, step_ms, st.fine);
+  return f > 0 ? f : kAlign;
+}
+// Whether a piece keeps the gap at this edge.
+inline bool piece_fits(const Settings& st, const Cost& c, double step_ms) { return fit_rows(st, c, step_ms, st.fine) > 0; }
+// The "no piece keeps the gap" log line clears only when a piece fits with kGapLineMargin to spare.
+constexpr double kGapLineMargin = 0.05;
+inline bool gap_state(bool was_fitting, const Settings& st, const Cost& c, double step_ms) {
+#ifdef PICO_GAP_FLAP
+  (void)was_fitting;
+  return piece_fits(st, c, step_ms);
+#else
+  return was_fitting ? piece_fits(st, c, step_ms) : piece_fits(st, c, step_ms + kGapLineMargin * st.gap_ms);
+#endif
+}
+
+// The most rows a CED prompt's last piece may hold beside decoders, replay included; kReplay when none fits.
+inline int last_piece_rows(const Settings& st, const Cost& c, double step_ms, bool decoders) {
+#ifdef PICO_OLD_RULES
+  return piece_rows(st, c, step_ms, decoders);
+#else
+  if (!decoders) return st.prefill_rows;
+  const int f = fit_rows(st, c, step_ms + c.last_extra_ms(), true);
+  return f > 0 ? f : kReplay;
+#endif
+}
+// The tail kept for a CED prompt's last piece: the largest one that starts on a kAlign multiple and fits.
+inline int last_rows(int n, int last_fit) {
+  last_fit = std::max(last_fit, kReplay);
+  const int tail = n % kAlign;
+  const int t = last_fit >= tail ? tail + (last_fit - tail) / kAlign * kAlign : 0;
+  return t >= kReplay ? t : last_fit;
 }
 
 // An image request's piece size beside decoders: the text size (piece_rows), smaller by kAlign while the piece's image rows
@@ -86,8 +217,16 @@ inline int piece_rows_img(const Settings& st, const Cost& c, double step_ms, boo
   }
   return r;
 }
-// A piece read: a text piece teaches k, a piece with image rows teaches img_row_ms (what it took beyond its text cost, a row)
-inline void observe_piece(Cost& c, int rows, int img_rows, double ms) {
+// Learns from a piece read: k from text, img_row_ms from image rows, replay_ms from a CED last piece.
+inline void observe_piece(Cost& c, int rows, int img_rows, double ms, bool replay = false) {
+#ifndef PICO_OLD_RULES
+  if (replay) {
+    c.replay_ms = 0.8 * c.replay_ms + 0.2 * std::max(0.0, ms - c.piece_ms(rows, img_rows));
+    return;
+  }
+#else
+  (void)replay;
+#endif
   if (img_rows > 0) {
     const double extra = (ms - c.k * (c.fixed_ms + c.per_row_ms * rows)) / img_rows;
     c.img_row_ms = 0.8 * c.img_row_ms + 0.2 * std::max(0.0, extra);
@@ -166,16 +305,16 @@ inline double reader_window_ms(const Settings& st, double unit_ms, bool brief, d
   return std::max(step_ms, std::min(edge_ms, window_ms(st, unit_ms)));
 }
 
-// The gap rule: a text prompt beside decoders whose rows fit one brief piece is read whole. A piece is never under kAlign rows, so
-// cutting such a prompt could not shorten the decoders' wait, only add a queue place and a window; with a long edge (sixteen decoders,
-// or steps of 210 ms and more at long contexts) the gap rule alone would cut even a 50-row turn. PICO_OLD_RULES: no such rule (and no
-// brief readers).
-inline bool one_piece(const Settings& st, const Cost& c, int rows, bool image, double step_ms, double edge_ms) {
+// A text prompt beside decoders that fits one brief piece is read whole, and so is one too short to cut
+// when no piece keeps the gap; a longer one is read in pieces.
+inline bool one_piece(const Settings& st, const Cost& c, int rows, bool image, double step_ms, double edge_ms, double last_extra_ms = 0.0) {
 #ifdef PICO_OLD_RULES
-  (void)st, (void)c, (void)rows, (void)image, (void)step_ms, (void)edge_ms;
+  (void)st, (void)c, (void)rows, (void)image, (void)step_ms, (void)edge_ms, (void)last_extra_ms;
   return false;
 #else
-  return st.on && !image && rows <= std::min(st.whole_rows, piece_rows(st, c, sizing_step_ms(true, step_ms, edge_ms), true));
+  if (!st.on || image || rows > st.whole_rows) return false;
+  const int f = fit_rows(st, c, sizing_step_ms(true, step_ms, edge_ms) + last_extra_ms, true);
+  return f > 0 ? rows <= f : rows < kFine + kReplay;
 #endif
 }
 
@@ -259,14 +398,18 @@ inline bool read_whole(const Settings& st, int rows_to_compute, double img_ms, d
 // Whether a request is read whole now: the gap rule (read_whole), a burst (the rows rule, text only), or a text prompt that fits one
 // brief piece (one_piece). `read_ms` 0: nobody decodes.
 inline bool read_whole_now(const Settings& st, const Cost& c, int rows, bool image, double read_ms, double edge_ms, double step_ms,
-                           bool in_burst) {
+                           bool in_burst, double last_extra_ms = 0.0) {
   if (read_whole(st, rows, read_ms, edge_ms)) return true;
 #if !defined(PICO_NO_BURST) && !defined(PICO_OLD_RULES)
+#ifdef PICO_BURST_WHOLE
   if (in_burst && !image && st.on && rows <= st.whole_rows) return true;
+#else
+  if (in_burst && st.burst_gap == 0 && !image && st.on && rows <= st.whole_rows) return true;
+#endif
 #else
   (void)in_burst;
 #endif
-  return read_ms > 0.0 && one_piece(st, c, rows, image, step_ms, edge_ms);
+  return read_ms > 0.0 && one_piece(st, c, rows, image, step_ms, edge_ms, last_extra_ms);
 }
 
 // The gap rule: which queued long prompt begins when none is reading: the first that can (`fits[i]`: not begun, a line, memory
@@ -285,11 +428,16 @@ inline int first_that_begins(const std::vector<bool>& fits) {
 // The gap rule: whether a brief reader may begin as a third reader, beside the front and a second reader that is reading: only when
 // that second reader is not brief itself (one brief reader at a time) and no third is reading. It reads first, so a 6K prompt never
 // waits for a second reader of up to push_rows (131,072 rows, about 20 s with the share's windows). PICO_OLD_RULES: never.
-inline bool third_reader(bool second_brief, bool third_reading) {
+inline bool third_reader(bool second_brief, bool third_reading, bool budget = false) {
 #ifdef PICO_OLD_RULES
-  (void)second_brief, (void)third_reading;
+  (void)second_brief, (void)third_reading, (void)budget;
   return false;
 #else
+#ifndef PICO_BURST_WHOLE
+  if (budget) return !third_reading;
+#else
+  (void)budget;
+#endif
   return !second_brief && !third_reading;
 #endif
 }
@@ -580,9 +728,9 @@ inline bool second_reader(const Settings& st, int rows_to_compute) {
   return st.on && rows_to_compute > st.whole_rows && rows_to_compute <= st.push_rows;
 }
 
-// A CED prompt's piece of R rows at pos of n: shortened (or lengthened up to the buffers) so that the rows left after it
-// are 0 or at least kReplay; the first piece ends on a kAlign multiple when it can
-inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows) {
+// Adjusts a CED prompt's piece so that 0 or at least kReplay rows are left; the first ends on kAlign.
+// With last_fit, a piece that would end the prompt stops short so that the last piece fits beside decoders.
+inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows, int last_fit = 0) {
   R = std::min(R, n - pos);
   if (pos % kAlign && R > kAlign - pos % kAlign) R = R - (pos + R) % kAlign;  // end on a multiple
   const int left = n - pos - R;
@@ -590,8 +738,189 @@ inline int adjust_piece(int R, int pos, int n, bool ced, int prefill_rows) {
     if (R + left <= prefill_rows) R += left;  // the tail joins this piece
     else R -= kReplay - left;                 // or this piece leaves kReplay rows
   }
+#ifndef PICO_OLD_RULES
+  if (ced && last_fit > 0 && pos + R >= n && R > last_fit) {
+    const int t = last_rows(n, last_fit);
+    if (R - t >= kFine) R -= t;
+  }
+#else
+  (void)last_fit;
+#endif
   return R;
 }
+
+// Whether a test control's value is one it takes; any other value runs the default and the start says so.
+inline bool control_taken(const char* name, const char* value);
+// The engine's defaults for DSGB10_BURST_GAP and DSGB10_RUN_EDGE, set at the server's start.
+constexpr int kBurstGapDefault = 1, kRunEdgeDefault = 3;
+inline void start_controls(Settings& s, const char* burst_gap, const char* run_edge) {
+  s.burst_gap = burst_gap && *burst_gap && control_taken("DSGB10_BURST_GAP", burst_gap) ? std::atoi(burst_gap) : kBurstGapDefault;
+  const int e = run_edge && *run_edge && control_taken("DSGB10_RUN_EDGE", run_edge) ? std::atoi(run_edge) & 3 : kRunEdgeDefault;
+  s.edge_measured = (e & 1) != 0, s.window_counted = (e & 2) != 0;
+}
+inline bool control_taken(const char* name, const char* value) {
+  if (!value || !*value) return true;
+  for (const char* p = value; *p; ++p)
+    if (*p < '0' || *p > '9') return false;
+  const long v = std::strtol(value, nullptr, 10);
+  const std::string n = name;
+  if (n == "DSGB10_BURST_GAP") return v >= 0 && v <= 2;
+  if (n == "DSGB10_RUN_EDGE") return v >= 0 && v <= 3;
+  if (n == "DSGB10_PIECE_FINE") return v == 0 || v == 1;
+  return true;
+}
+
+// ---- the gap's budget ----
+// Prompts arriving together share one budget between two decode runs; each unit is judged against the rest.
+
+// What one gap leaves for prompt work after the run's edge and the time already spent.
+inline double room_ms(const Settings& st, double edge_ms, double spent_ms) {
+#ifdef PICO_BURST_WHOLE
+  spent_ms = 0;
+#endif
+  return st.gap_ms - edge_ms - spent_ms;
+}
+
+
+// ms since the session longest without a token, among those that can run, last had one; 0 if none can.
+struct Decoder {
+  double t_tok = 0;
+  bool runnable = true;
+};
+// The oldest last token among the sessions that can run; 0 when none can.
+inline double oldest_tok(const std::vector<Decoder>& d) {
+  double oldest = 0;
+  for (const Decoder& x : d)
+    if (x.runnable && x.t_tok > 0 && (oldest == 0 || x.t_tok < oldest)) oldest = x.t_tok;
+  return oldest;
+}
+inline double spent_since_ms(double now_s, const std::vector<Decoder>& d) {
+#ifdef PICO_BURST_WHOLE
+  (void)now_s, (void)d;
+  return 0.0;
+#endif
+  const double oldest = oldest_tok(d);
+  return oldest > 0 ? std::max(0.0, 1e3 * (now_s - oldest)) : 0.0;
+}
+// Whether the decoders run before a unit that is not the budget's: true once a budgeted unit ran this gap.
+inline bool decoders_first(int burst_gap, bool budgeted, bool budget_ran, double spent_ms = 0.0) {
+#ifdef PICO_BURST_WHOLE
+  (void)burst_gap, (void)budgeted, (void)budget_ran, (void)spent_ms;
+  return false;
+#elif defined(PICO_SPENT_FIRST)
+  (void)budget_ran;
+  return burst_gap != 0 && !budgeted && spent_ms > 0;
+#else
+  (void)spent_ms;
+  return burst_gap != 0 && !budgeted && budget_ran;
+#endif
+}
+
+// Whether a turn too short to cut may be read whole when no piece fits: only if no budgeted unit ran.
+inline bool short_turn_whole(bool budget_ran, double spent_ms) {
+#ifdef PICO_SPENT_FIRST
+  (void)budget_ran;
+  return spent_ms <= 0;
+#else
+  (void)spent_ms;
+  return !budget_ran;
+#endif
+}
+
+// The next unit of a prompt inside the gap's budget: the rest if it fits the room, else the piece that fits;
+// 0 rows when no piece fits and a budgeted unit already ran this gap (the decoders run first).
+struct Unit {
+  int rows = 0;
+  bool last = false;
+};
+inline Unit burst_unit(const Settings& st, const Cost& c, int pos, int n, bool ced, double edge_ms, double spent_ms, bool budget_ran) {
+  const int left = n - pos;
+  if (left <= 0) return {};
+#ifdef PICO_BURST_WHOLE
+  (void)st, (void)c, (void)ced, (void)edge_ms, (void)spent_ms, (void)budget_ran;
+  return {left, true};
+#endif
+  if (c.piece_ms(left) + (ced ? c.last_extra_ms() : 0.0) <= room_ms(st, edge_ms, spent_ms)) return {left, true};
+  const double beyond = edge_ms + spent_ms;
+  int R = fit_rows(st, c, beyond, st.fine);
+  if (R == 0) {
+#ifdef PICO_SPENT_FIRST
+    if (spent_ms > 0) return {};
+#else
+    if (budget_ran) return {};
+#endif
+    R = piece_rows(st, c, beyond, true);
+  }
+  R = adjust_piece(R, pos, n, ced, st.prefill_rows, ced ? last_piece_rows(st, c, beyond, true) : 0);
+  const Unit u{R, pos + R >= n};
+#ifndef PICO_WHOLE_OVERRUN
+  if (budget_ran && c.piece_ms(u.rows) + (u.last && ced ? c.last_extra_ms() : 0.0) > room_ms(st, edge_ms, spent_ms)) return {};
+#endif
+  return u;
+}
+
+// The next prompt of a burst: the fewest rows left first; one passed over kBurstPassed times keeps its place.
+// At most kMaxBegun prompts are begun at once.
+constexpr int kBurstPassed = 8;
+constexpr int kMaxBegun = 3;
+struct BurstCand {
+  int rows_left = 0;
+  long long arrival = 0;
+  int passed = 0;         // later arrivals picked before it
+  bool begun = false;
+};
+inline int burst_pick(const std::vector<BurstCand>& v) {
+#ifdef PICO_BURST_WHOLE
+  for (int i = 0; i < (int)v.size(); ++i)
+    if (v[i].rows_left > 0) return i;
+  return -1;
+#endif
+  int begun = 0;
+  for (const BurstCand& x : v) begun += x.begun && x.rows_left > 0;
+  int best = -1;
+  for (int i = 0; i < (int)v.size(); ++i) {
+    const BurstCand& x = v[i];
+    if (x.rows_left <= 0 || (!x.begun && begun >= kMaxBegun)) continue;
+    if (best < 0) {
+      best = i;
+      continue;
+    }
+    const BurstCand& b = v[best];
+    const bool xs = x.passed >= kBurstPassed, bs = b.passed >= kBurstPassed;
+    if (xs != bs) {
+      if (xs) best = i;
+    } else if (xs ? x.arrival < b.arrival : (x.rows_left != b.rows_left ? x.rows_left < b.rows_left : x.arrival < b.arrival)) {
+      best = i;
+    }
+  }
+  return best;
+}
+// A prompt began: every earlier prompt that waits unbegun was passed over once more.
+inline void burst_passed(std::vector<BurstCand>& v, int picked) {
+  if (picked < 0) return;
+#ifdef PICO_BURST_WHOLE
+  return;
+#endif
+  for (int i = 0; i < (int)v.size(); ++i)
+    if (i != picked && v[i].rows_left > 0 && !v[i].begun && v[i].arrival < v[picked].arrival) ++v[i].passed;
+}
+// The decoders' window between two gaps: the run's edge.
+inline double burst_window_ms(const Settings& st, double unit_ms, double edge_ms, double step_ms) {
+  return reader_window_ms(st, unit_ms, true, edge_ms, step_ms);
+}
+// burst_gap 2: whether a session decodes during a burst; a member only once its wait reaches the turn bound.
+inline bool decode_now(int burst_gap, bool member, bool burst_on, double waited_ms, double bound_ms) {
+#ifdef PICO_BURST_WHOLE
+  return true;
+#endif
+  return burst_gap != 2 || !member || !burst_on || waited_ms >= bound_ms;
+}
+// A queued prompt to the burst rule: `waits` for pixels, encoder or store room; `can_begin`: a line fits.
+struct BurstReader {
+  bool brief = false, begun = false, waits = false, can_begin = false;
+};
+// Whether a burst is being read: a brief reader that can make progress now.
+inline bool burst_reads(const BurstReader& r) { return r.brief && (r.begun ? !r.waits : r.can_begin); }
 
 // What the scheduler does next (one decision a pass of its loop). With two readers, the second (at most push_rows rows to
 // compute) reads first: it is the short one, so it does not wait behind the long one
@@ -620,5 +949,7 @@ inline Next next(const State& s) {
   if (s.decoders) return Next::Decode;
   return Next::Idle;
 }
+// Whether this pass holds a burst's members out of the decoders' run: only while some reader reads.
+inline bool hold_members(bool burst_on, const State& s) { return burst_on && s.reader && !s.pending; }
 
 }  // namespace il
