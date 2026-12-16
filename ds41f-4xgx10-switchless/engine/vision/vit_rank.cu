@@ -109,31 +109,27 @@ bool RankRun::step(GatherPoint* g) {
       }
       const DevBlock& b = w.blocks[bi_];
       rmsnorm(blocks_view(X, n, Q), b.norm1, XN, n, st);
-      gemm(rows_view(XN, kDim), b.wqkv, b.bqkv, rows_out(QKV, 3 * Q), n, 3 * Q, kDim, st);
-      rope_apply(QKV, QKV + Q, 3 * Q, n, kHeads / kRanks, COS, SIN, st);
+      gemm_rope(rows_view(XN, kDim), b.wqkv, b.bqkv, rows_out(QKV, 3 * Q), n, 3 * Q, kDim, 2 * Q, COS, SIN, st);
       attention(QKV, 3 * Q, QKV + Q, 3 * Q, QKV + 2 * Q, 3 * Q, BIG + i * xb, Q, n, kHeads / kRanks, st);
       stage_ = kX1;
       return issue(BIG, xb, "o");
     }
     case kX1: {
       const DevBlock& b = w.blocks[bi_];
-      gemm(blocks_view(BIG, n, Q), b.wo, b.bo, rows_out(Y, Q), n, Q, kDim, st);
-      add(X + i * xb, Q, Y, Q, X + i * xb, Q, n, Q, st);
+      gemm_add(blocks_view(BIG, n, Q), b.wo, b.bo, X + i * xb, Q, rows_out(X + i * xb, Q), n, Q, kDim, st);
       stage_ = kH;
       return issue(X, xb, "x1");
     }
     case kH: {
       const DevBlock& b = w.blocks[bi_];
       rmsnorm(blocks_view(X, n, Q), b.norm2, XN, n, st);
-      gemm(rows_view(XN, kDim), b.w1, nullptr, rows_out(Y, 2 * MQ), n, 2 * MQ, kDim, st);
-      swiglu(Y, 2 * MQ, MQ, BIG + i * (size_t)n * MQ, MQ, n, st);
+      gemm_swiglu(rows_view(XN, kDim), b.w1, rows_out(BIG + i * (size_t)n * MQ, MQ), n, MQ, kDim, st);
       stage_ = kX2;
       return issue(BIG, (size_t)n * MQ, "h");
     }
     case kX2: {
       const DevBlock& b = w.blocks[bi_];
-      gemm(blocks_view(BIG, n, MQ), b.w2, nullptr, rows_out(Y, Q), n, Q, kInter, st);
-      add(X + i * xb, Q, Y, Q, X + i * xb, Q, n, Q, st);
+      gemm_add(blocks_view(BIG, n, MQ), b.w2, nullptr, X + i * xb, Q, rows_out(X + i * xb, Q), n, Q, kInter, st);
       trace_pending_ = c_.trace != nullptr;
       bi_++;
       stage_ = bi_ < b1_ ? kO : b1_ == nblocks_ ? kG1 : kEnd;

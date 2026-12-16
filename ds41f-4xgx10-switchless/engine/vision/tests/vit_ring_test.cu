@@ -11,8 +11,8 @@
 //             blocks [0, k) then [k, 32) by two RankRuns, every buffer but x and the rotary table poisoned between.
 //   control   --wrong swap-shard: ranks 1 and 2 exchange block 17's slices (over the ring's host sockets) and every
 //             rank's span must then differ from the unsplit run's; swapped back, the bytes are equal again.
-//   time      an image's time on rank 0's stream, with the part of it inside the gathers, at 1,521 / 3,025 / 5,625 /
-//             8,649 / 9,189 patches: one uncounted run, then --repeats (5) runs, ranks started together by a host
+//   time      an image's time on rank 0's stream, with the part of it inside the gathers, at 1,521 / 3,025 / 5,476 (74x74:
+//             a 1024 x 1024 image) / 5,625 / 8,649 / 9,189 patches: one uncounted run, then --repeats (5) runs, ranks started together by a host
 //             barrier; median, min and max, and each rank's median. "in gathers" is the GPU time from before each
 //             gather's launch to after it, summed: it includes the wait for the slowest rank's compute before it.
 //   pair      images through vit::run_overlapped (two in flight: each image's compute on its own stream, every gather
@@ -634,6 +634,7 @@ int main(int argc, char** argv) {
         p = q + 1;
       }
     }
+    else if (a == "--pdl") vit::set_pdl(std::atoi(next().c_str()) != 0);  // the kernels' programmatic dependent launch (default on), for a comparison
     else if (a == "--wrong") wrong = next();
     else if (a == "--raw") raws.push_back(next());
     else if (a == "--dump-spans") dump_spans = next();
@@ -720,7 +721,8 @@ int main(int argc, char** argv) {
     cases.push_back(std::move(c));
   };
   add("39x39", 39, 39, 1), add("55x55", 55, 55, 2), add("73x55", 73, 55, 3), add("75x75", 75, 75, 4),
-      add("93x93", 93, 93, 5), add("3x3063", 3, 3063, 6), add("1533x3", 1533, 3, 7);
+      add("93x93", 93, 93, 5), add("3x3063", 3, 3063, 6), add("1533x3", 1533, 3, 7),
+      add("74x74", 74, 74, 8);
   for (const std::string& r : raws) {
     const size_t colon = r.rfind(':'), x = r.rfind('x');
     int h, wd;
@@ -832,7 +834,7 @@ int main(int argc, char** argv) {
       std::printf("%-8s %8s | %8s %8s %8s %6s | %8s %6s | %7s | each rank's median wall\n", "image", "patches", "median", "min",
                   "max", "spr %", "gathers", "of it", "gathers");
     }
-    for (int target : {1521, 3025, 5625, 8649, 9189}) {
+    for (int target : {1521, 3025, 5476, 5625, 8649, 9189}) {
       size_t i = 0;
       while (i < cases.size() && cases[i].patches() != target) i++;
       if (i == cases.size()) {
@@ -902,7 +904,7 @@ int main(int argc, char** argv) {
     std::vector<Case> twins;
     for (const auto& t : {std::make_tuple("39x39b", 39, 39, 11), std::make_tuple("55x55b", 55, 55, 12),
                           std::make_tuple("75x75b", 75, 75, 14), std::make_tuple("93x93b", 93, 93, 15),
-                          std::make_tuple("3x3063b", 3, 3063, 16)}) {
+                          std::make_tuple("3x3063b", 3, 3063, 16), std::make_tuple("74x74b", 74, 74, 17)}) {
       Case c{std::get<0>(t), std::get<1>(t), std::get<2>(t), {}};
       if (rank == 0) c.px = gen_image(c.nh, c.nw, std::get<3>(t));
       twins.push_back(std::move(c));

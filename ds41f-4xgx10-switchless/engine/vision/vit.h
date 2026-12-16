@@ -39,6 +39,23 @@ inline OutView blocks_out(bf16* p, int rows, int cb) { return {p, (size_t)rows *
 void gemm(const View& a, const bf16* w, const bf16* bias, const OutView& out, int M, int N, int K,
           cudaStream_t st);
 
+// out = bf16(resid + bf16(a . w^T + bias)): the bytes of gemm() then add(); resid [M][ldr] may be the output.
+void gemm_add(const View& a, const bf16* w, const bf16* bias, const bf16* resid, int ldr, const OutView& out, int M, int N, int K,
+              cudaStream_t st);
+
+// gemm() and rope_apply() in one kernel: the columns [0,
+// rope_cols) (q, k heads of 64) are rotated by cos / sin
+// [M][32] fp32 in the epilogue; the same bytes as the two kernels. rope_cols a multiple of 64.
+void gemm_rope(const View& a, const bf16* w, const bf16* bias, const OutView& out, int M, int N, int K, int rope_cols, const float* cos,
+               const float* sin, cudaStream_t st);
+
+// w1 and the swiglu in one kernel: w is [2 width][K] (gate rows, then up rows), out [M][width]; the bytes of
+// gemm() then swiglu(). width a multiple of 32.
+void gemm_swiglu(const View& a, const bf16* w, const OutView& out, int M, int width, int K, cudaStream_t st);
+
+// Programmatic dependent launch of k_gemm, k_attn and k_rmsnorm (default on; bench_vit --pdl 0 turns it off).
+void set_pdl(bool on);
+
 // Dense bidirectional attention over n tokens, `heads` heads of 64: q, k, v are [n][heads * 64] with their own
 // row strides, scale 1/8, fp32 online softmax over all n keys in order, probabilities rounded to bf16 before
 // the value product, one rounding of the output [n][ldo]. A head's result does not depend on the other heads.

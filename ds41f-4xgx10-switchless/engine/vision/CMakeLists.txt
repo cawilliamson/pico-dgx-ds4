@@ -17,6 +17,10 @@ target_compile_definitions(vision_dsw_roundtrip PRIVATE DSW_CONVERT_PATH="$<TARG
 target_link_libraries(vision_dsw_roundtrip PRIVATE vit_host)
 
 add_library(vit_kernels STATIC vit_kernels.cu vit_tower.cu vit_rank.cu vit_overlap.cpp)
+# k_gemm's pipeline: 2 stages = two CTAs an SM (the default); 3 or 4 = one CTA an SM with a deeper pipeline
+# (a build of its own for the comparison: -DVIT_GEMM_STAGES=4)
+set(VIT_GEMM_STAGES 2 CACHE STRING "k_gemm's stages: 2, 3 or 4")
+target_compile_definitions(vit_kernels PRIVATE VIT_GEMM_STAGES=${VIT_GEMM_STAGES})
 target_include_directories(vit_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(vit_kernels PUBLIC vit_host CUDA::cudart_static)
 
@@ -29,6 +33,10 @@ target_link_libraries(vit_host_test PRIVATE vit_host)
 add_executable(vit_test tests/vit_test.cu)
 target_compile_options(vit_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
 target_link_libraries(vit_test PRIVATE vit_kernels)
+
+# GPU: vit::gemm and vit::attention against the earlier kernels (tests/vit_legacy.cuh), in bytes; one GPU
+add_executable(vit_bits_test tests/vit_bits_test.cu)
+target_link_libraries(vit_bits_test PRIVATE vit_kernels)
 
 # GPU: time of every kernel at the encoder's shapes, a rank's share of a block, the unsplit tower
 add_executable(bench_vit tests/bench_vit.cu)

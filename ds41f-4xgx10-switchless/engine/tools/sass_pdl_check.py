@@ -13,7 +13,10 @@ or the tile: x, xq / xs, NormIn's x, G16Args' x, at / sc); FAMILIES names other 
 start at 0x380 on this target. The register slice is by name (a .64 / .WIDE / LDC.64 result writes the next register too, an
 LDCU.128 the next three); predicates are not followed.
 
-  sass_pdl_check.py OBJECT_OR_SASS [--cuobjdump PATH] [-v]   exit 0 clean, 1 an early read, 2 no kernel with a wait
+The image encoder's kernels (vision/vit_kernels.cu) are in FAMILIES; the GEMM's A tile is read by cp.async
+(LDGSTS), which --ldgsts scans as loads (tools/sass_pdl_vit_check.sh runs it on the real build).
+
+  sass_pdl_check.py OBJECT_OR_SASS [--cuobjdump PATH] [-v] [--ldgsts]   exit 0 clean, 1 early read, 2 no wait
 """
 import argparse
 import re
@@ -28,6 +31,9 @@ PRODUCED = {'0x380', '0x388'}  # parameters that hold the predecessor's output, 
 FAMILIES = {
     r'k_moe_up': {'0x380', '0x388', '0x390', '0x398'},
     r'k_moe_down': {'0x438', '0x440'},
+    r'k_gemm': {'0x380', '0x3d0'},
+    r'k_attn': {'0x380', '0x390', '0x3a0'},
+    r'k_rmsnorm': {'0x380'},
 }
 ALLOW = {}  # name regex -> why its early reads of those parameters are safe (none today)
 
@@ -35,6 +41,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('path')
 ap.add_argument('--cuobjdump', default='/usr/local/cuda/bin/cuobjdump')
 ap.add_argument('-v', action='store_true')
+ap.add_argument('--ldgsts', action='store_true', help='also scan LDGSTS (cp.async global -> shared) as loads')
 a = ap.parse_args()
 text = open(a.path, errors='replace').read() if a.path.endswith('.sass') else subprocess.run(
     [a.cuobjdump, '-sass', a.path], capture_output=True, text=True, check=True).stdout
@@ -68,7 +75,8 @@ def dests(ins):
 
 
 def params_of(ins, idx):
-    m = re.search(r'(?:desc\[U?R\d+\])?\[(U?R)(\d+)(?:\.64)?[^\]]*\]\s*$', ins[idx].split(',', 1)[-1])  # the address, not desc[..]
+    # the address, not desc[..]; an LDGSTS ends with its zero-fill predicate
+    m = re.search(r'(?:desc\[U?R\d+\])?\[(U?R)(\d+)(?:\.64)?[^\]]*\]\s*(?:,\s*!?U?P\w+)?\s*$', ins[idx].split(',', 1)[-1])
     if not m:
         return set()
     regs = {'%s%d' % (m.group(1), int(m.group(2)) + k) for k in range(2)}
@@ -95,7 +103,8 @@ for name, ins in kernels.items():
     produced = next((s for p, s in FAMILIES.items() if re.search(p, name)), PRODUCED)
     hits = []
     for i in range(w):
-        if re.search(r'\bLDG\.', ins[i]) and '.NA.' not in ins[i]:
+        is_load = re.search(r'\bLDG\.', ins[i]) or (a.ldgsts and re.search(r'\bLDGSTS\.', ins[i]))
+        if is_load and '.NA.' not in ins[i]:
             p = params_of(ins, i) & produced
             if p:
                 hits.append('%s <- %s' % (ins[i].split()[1] if ins[i].startswith('@') else ins[i].split()[0], ','.join(sorted(p))))
