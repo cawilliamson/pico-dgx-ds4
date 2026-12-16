@@ -3803,6 +3803,14 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
         result = core.img_take(I("key"), U("rows"), I("slot"));
       } else if (k == "img_free") {
         core.img_free(I("key"));
+      } else if (k == "img_trim") {
+        core.img_trim(I("key"), U("below"));
+      } else if (k == "image_some") {
+        if (!has_flags) core.g.imager = true, core.g.mark = true;
+        result = core.image_some(I("h"), I("budget"));
+      } else if (k == "clean_some") {
+        if (!has_flags) core.g.imager = true, core.g.mark = true;
+        result = core.clean_some(I("numbers"));
       } else if (k == "evict_step") {
         result = core.evict_step(I("h"));
       } else if (k == "evict_piece") {
@@ -3945,6 +3953,48 @@ std::string record_scenario(const std::string& dir, bool with_disk_answers, int 
     c.slot_unreserve(0);
     c.take_evicted();
     (void)with_disk_answers;
+  }
+  const std::string path = wr.path();
+  st::g_w = saved;
+  return path;
+}
+
+std::string record_rest_copy(const std::string& dir) {
+  st::Writer wr(dir);
+  st::Writer* saved = st::g_w;
+  st::g_w = &wr;
+  {
+    World w(400, /*ring=*/true);
+    StoreCore& c = *w.core;
+    imager_on(w);
+    size_t kb = 0;
+    std::string why;
+    c.kept_check(dir + "/rank0", 7, 86400, &kb, &why);
+    c.disk(dir + "/rank0", 60 * Pool::round(w.g.image_bytes), 512 << 20, false, 7);
+    c.trace_open();
+    c.pin({}, {1}, {});
+    c.set_factor(1, 16);
+    c.slot_reserve(0, 40, 0), c.slot_attach(0, 1), c.ensure(0, 100000);
+    for (const Refs& l : w.sess(1).lists)
+      for (const Ref n : l) w.dev.wrote(n.num());
+    c.save(1, 0, 100000, 0);
+    if (const Nums* e = c.end_take(1, 100000))
+      for (const uint32_t n : *e) w.dev.wrote(n);
+    c.slot_release(0);
+    c.pin({1}, {}, {});
+    const int todo = c.image_todo(1);
+    const int some = c.image_some(1, 2);
+    check(some > 0 && c.image_todo(1) > 0, "rest copy: the end copy queued " + std::to_string(some) + " of " + std::to_string(todo) +
+                                               " pieces and left some (" + std::to_string(c.image_todo(1)) + ")");
+    c.pin({}, {}, {});
+    const int cleaned = c.clean_some(64);  // a short consumer's copy
+    check(cleaned > 0, "rest copy: the short consumer's copy queued " + std::to_string(cleaned) + " jobs (more than 0)");
+    check(c.img_take(5, 3000, -1), "rest copy: the image rows are taken");  // 4 numbers of 819 rows (img_rows.h kPerNumber)
+    const size_t held = c.img_numbers();
+    c.img_trim(5, 2000);
+    check(held >= 4 && c.img_numbers() == held - 2, "rest copy: the trim gave back the rows behind it and kept the rest (" +
+                                                              std::to_string(held) + " -> " + std::to_string(c.img_numbers()) + ")");
+    c.img_free(5);
   }
   const std::string path = wr.path();
   st::g_w = saved;
@@ -4682,6 +4732,22 @@ int main(int argc, char** argv) {
       ++tried;
     }
     check(tried == 3, "three records could be changed in the scenario");
+  }
+  {
+    const std::string d = dir + "/rest";
+    mkdir(d.c_str(), 0700);
+    const std::string p = record_rest_copy(d);
+    st::Trace t;
+    std::string err;
+    const bool ok = st::read_file(p, &t, &err);
+    check(ok, "the rest-copy scenario reads: " + err);
+    if (ok) {
+      std::map<std::string, int> kinds;
+      const Replay r = replay(t, p, &kinds, nullptr);
+      check(kinds["image_some"] == 1 && kinds["clean_some"] == 1 && kinds["img_trim"] == 1,
+            "red: a request's end copy, a short consumer's copy and an image-row trim are each recorded as their own entry");
+      check(r.ok, "red: the rest-copy scenario replays equal at every record: " + r.why);
+    }
   }
   if (set.size() == 2) {
     const std::vector<std::string> all = missing_kinds(set);

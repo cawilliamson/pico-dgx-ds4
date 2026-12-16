@@ -2244,17 +2244,19 @@ void StoreCore::image_all(int h) {
 // piece since the image was queued; the store's records learn of it only at the run's save). The wait also ends whatever an earlier idle command
 // queued on the stream, so every job up to this command's is settled, on every rank alike.
 int StoreCore::image_some(int h, int budget) {
+  store_trace::Scope sc(store_trace::Kind::image_some, this);
+  sc.arg("h", h).arg("budget", budget);
   Store& s = store_of();
-  if (!g.imager || !s.has_disk || budget <= 0) return 0;
+  if (!g.imager || !s.has_disk || budget <= 0) return sc.ret(0);
   const std::vector<int> live = s.live;
   const uint64_t before = s.img_seq;
   const int queued = image_impl(h, budget, live, kQNow);
-  if (s.img_seq == before) return 0;
+  if (s.img_seq == before) return sc.ret(0);
   dev.image_wait();
   // the jobs made true, and the conversations at rest marked as an idle settle marks them (never one on a line, live or pinned); the requests in
   // flight are named, so an earlier job for the partial tail piece of a conversation a request now runs on is void (it may have been appended to)
   settle(s.img_seq, rule(TestRule::kRestSettleNoLive) ? std::vector<int>{} : live);
-  return queued;
+  return sc.ret(queued);
 }
 
 // The cache at rest that has no copy yet, copied now for a consumer that is short by `numbers`: the least recently used conversations no line
@@ -2265,8 +2267,10 @@ int StoreCore::image_some(int h, int budget) {
 // is short of `numbers` and the last pass imaged something. Every rank at the same place in the same command, no exchange (the counts read
 // the store's records only). Returns the jobs.
 int StoreCore::clean_some(int numbers) {
+  store_trace::Scope sc(store_trace::Kind::clean_some, this);
+  sc.arg("numbers", numbers);
   Store& s = store_of();
-  if (!g.imager || !s.has_disk || numbers <= 0) return 0;
+  if (!g.imager || !s.has_disk || numbers <= 0) return sc.ret(0);
   const std::vector<int> live = s.live;
   std::vector<int> keep = s.pinned;
   keep.insert(keep.end(), live.begin(), live.end());
@@ -2295,7 +2299,7 @@ int StoreCore::clean_some(int numbers) {
     settle(s.img_seq, live);
     queued += pass;
   }
-  return queued;
+  return sc.ret(queued);
 }
 
 // the ghost c (or another holder's block already revived) is entry (h, k, i)'s block again: no read, no exchange, no device call
@@ -3064,7 +3068,7 @@ void StoreCore::img_free(int key) {
 // The flight's leading numbers whose rows are all below row `below` back to the pool (a pulling read past them, img_rows.h trim). As at
 // img_free, reads of them are queued on the model's stream ahead of any later write.
 void StoreCore::img_trim(int key, size_t below) {
-  store_trace::Scope sc(store_trace::Kind::img_free, this);
+  store_trace::Scope sc(store_trace::Kind::img_trim, this);
   sc.arg("key", key).arg_u("below", below);
   if (!store_s) return;
   store_s->img.trim(key, below, [&](Nums& v) { give_nums(v); });
