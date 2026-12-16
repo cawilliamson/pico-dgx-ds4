@@ -559,6 +559,9 @@ pub async fn encode_pixels_counted(addr: &str, records: &[Value], timeout: Durat
 /// down: that call goes to the next worker, and the worker keeps its place (one user's slow images must not push every user's calls
 /// off a healthy worker).
 ///
+/// A worker that died during a call gets no more calls until it answers a ping. An image that ends two
+/// workers is refused for `IMAGE_REFUSED_FOR` without a call.
+///
 /// Fairness between requests: each request's calls carry its key first (`Load`), and go to the up workers where that request has the
 /// fewest calls in flight; while every worker is up a request has at most `CALLS_PER_WORKER` calls in flight on each worker (the
 /// worker's share for one request: its downloads per request, and a decode slot), so none of its calls waits in a worker behind its
@@ -579,6 +582,74 @@ pub struct Workers {
     turn: std::sync::atomic::AtomicUsize,
     /// a worker that answered nothing at all for this long while a call of it waits is taken for hung (`WORKER_HUNG_AFTER`)
     hung_after: Duration,
+    /// workers that ended a call without an answer; no call goes to one until it answers a ping
+    ended: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    ping_every: Duration,
+    refused: std::sync::Mutex<Refused>,
+    refused_for: Duration,
+    /// held by the one call that is tried again after a worker ended with it
+    retry: tokio::sync::Mutex<()>,
+}
+
+/// Images that ended two workers, and until when each is refused (at most `MAX_REFUSED`).
+#[derive(Debug, Default)]
+struct Refused(std::collections::HashMap<[u8; 16], Instant>);
+
+impl Refused {
+    /// Whether `key` is refused at `now`; refusals that ran out are dropped.
+    fn has(&mut self, key: &[u8; 16], now: Instant) -> bool {
+        self.0.retain(|_, until| *until > now);
+        self.0.contains_key(key)
+    }
+
+    /// Refuses `key` until `until`; at the bound the refusal that ends first is dropped.
+    fn add(&mut self, key: [u8; 16], until: Instant, now: Instant) {
+        self.0.retain(|_, u| *u > now);
+        if self.0.len() >= MAX_REFUSED && !self.0.contains_key(&key) {
+            if let Some(first) = self.0.iter().min_by_key(|(_, u)| **u).map(|(k, _)| *k) {
+                self.0.remove(&first);
+            }
+        }
+        self.0.insert(key, until);
+    }
+}
+
+/// What identifies an image to the refused list: its record's text, or its bytes when fetched from a URL.
+#[derive(Clone, Copy, Debug)]
+pub enum Content<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl Content<'_> {
+    /// The first 128 bits of its SHA-256, hashed 1 MiB at a time.
+    async fn key(&self) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let (kind, bytes): (u8, &[u8]) = match self {
+            Content::Text(t) => (0, t.as_bytes()),
+            Content::Bytes(b) => (1, b),
+        };
+        let mut h = Sha256::new();
+        h.update([kind]);
+        for piece in bytes.chunks(RAW_PIECE) {
+            h.update(piece);
+            if bytes.len() > RAW_PIECE {
+                tokio::task::yield_now().await;
+            }
+        }
+        h.finalize()[..16].try_into().unwrap()
+    }
+}
+
+/// An image in a call: its 1-based place in the request, named in errors, and what identifies it.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageRef<'a> {
+    pub n: usize,
+    pub content: Content<'a>,
+}
+
+fn content_of(record: &Value) -> Option<Content<'_>> {
+    inline_text(record).or_else(|| record.get("url").and_then(Value::as_str)).map(Content::Text)
 }
 
 /// One request's share of the workers: its key, which its calls name first, and its calls in flight on each worker.
@@ -605,12 +676,29 @@ enum Reply {
     Final(String),
     /// no connection (refused, unroutable, the connect timed out)
     NoConnect(String),
-    /// connected, then no reply in the call's time, or the connection cut
+    /// connected, then no reply in time (or the worker hung)
     NoAnswer(String),
+    /// connected, then the connection ended before an answer
+    Ended(String),
 }
 
 /// How long a connect to a worker may take: a Spark that is off answers no SYN (seconds behind a dropping firewall).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long to wait for an answer after sending the call failed (a refusing worker answers, then closes).
+const ANSWER_AFTER_CUT: Duration = Duration::from_secs(1);
+
+/// How long an image that ended two media workers is refused.
+pub const IMAGE_REFUSED_FOR: Duration = Duration::from_secs(600);
+
+/// The most images in the refused list; the one that ends first goes when it is full.
+const MAX_REFUSED: usize = 1024;
+
+/// How often a worker that ended a call is pinged, until it answers.
+pub const ENDED_PING_EVERY: Duration = Duration::from_millis(500);
+
+/// How long a call waits when every worker has ended; a dead worker is restarted in seconds.
+const ENDED_WAIT: Duration = Duration::from_secs(10);
 
 /// A call in flight to worker `i`, counted while it lasts.
 struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -627,7 +715,22 @@ impl Workers {
         let busy = addrs.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
         let down_until = std::sync::Mutex::new(vec![None; addrs.len()]);
         let answered = std::sync::Mutex::new(vec![None; addrs.len()]);
-        Workers { addrs, busy, down_until, answered, down_for: WORKER_DOWN_FOR, next_req: std::sync::atomic::AtomicU64::new(1), turn: Default::default(), hung_after: WORKER_HUNG_AFTER }
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(vec![false; addrs.len()]));
+        Workers {
+            addrs,
+            busy,
+            down_until,
+            answered,
+            down_for: WORKER_DOWN_FOR,
+            next_req: std::sync::atomic::AtomicU64::new(1),
+            turn: Default::default(),
+            hung_after: WORKER_HUNG_AFTER,
+            ended,
+            ping_every: ENDED_PING_EVERY,
+            refused: Default::default(),
+            refused_for: IMAGE_REFUSED_FOR,
+            retry: Default::default(),
+        }
     }
 
     /// A new request's share: its own key, no calls in flight.
@@ -639,6 +742,16 @@ impl Workers {
     /// The same workers with another time down after a call they did not answer (a test's short one).
     pub fn with_down_for(mut self, d: Duration) -> Workers {
         self.down_for = d;
+        self
+    }
+
+    pub fn with_refused_for(mut self, d: Duration) -> Workers {
+        self.refused_for = d;
+        self
+    }
+
+    pub fn with_ping_every(mut self, d: Duration) -> Workers {
+        self.ping_every = d;
         self
     }
 
@@ -669,8 +782,75 @@ impl Workers {
 
     /// Whether worker `i` answers a ping in time (its liveness, apart from its calls).
     async fn ping(&self, i: usize) -> bool {
-        let wait = self.hung_after.clamp(Duration::from_millis(200), Duration::from_secs(2));
-        matches!(call_one(&self.addrs[i], br#"{"ping":1}"#, RawPart::None, wait, MAX_HEADER, 0).await, Reply::Answer(h, _) if h.get("ok").and_then(Value::as_bool) == Some(true))
+        ping_at(&self.addrs[i], self.ping_wait()).await
+    }
+
+    fn ping_wait(&self) -> Duration {
+        self.hung_after.clamp(Duration::from_millis(200), Duration::from_secs(2))
+    }
+
+    fn is_ended(&self, i: usize) -> bool {
+        self.ended.lock().unwrap().get(i).copied().unwrap_or(false)
+    }
+
+    fn end(&self, i: usize) {
+        match self.ended.lock().unwrap().get_mut(i) {
+            Some(e) if !*e => *e = true,
+            _ => return,
+        }
+        let (addr, ended, every, wait) = (self.addrs[i].clone(), self.ended.clone(), self.ping_every, self.ping_wait());
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.ended.lock().unwrap()[i] = false;
+            return;
+        };
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if ping_at(&addr, wait).await {
+                    if let Some(e) = ended.lock().unwrap().get_mut(i) {
+                        *e = false;
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Waits up to `ENDED_WAIT` or `most` until one worker answers a ping; whether one is back.
+    async fn one_is_back(&self, most: Duration) -> bool {
+        let t0 = Instant::now();
+        while self.ended.lock().unwrap().iter().all(|e| *e) {
+            if t0.elapsed() >= ENDED_WAIT.min(most) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    /// The error for `image` when it ended two workers recently; an empty list costs no hashing.
+    async fn refusal(&self, image: &ImageRef<'_>) -> Option<String> {
+        if self.refused.lock().unwrap().0.is_empty() {
+            return None;
+        }
+        let key = image.content.key().await;
+        let refused = self.refused.lock().unwrap().has(&key, Instant::now());
+        refused.then(|| self.refused_error(image.n))
+    }
+
+    /// Refuses `image` for `refused_for` and returns the request's error.
+    async fn refuse(&self, image: &ImageRef<'_>) -> String {
+        let key = image.content.key().await;
+        let now = Instant::now();
+        self.refused.lock().unwrap().add(key, now + self.refused_for, now);
+        eprintln!("media worker: image {} ended two workers; it is refused for {} s", image.n, self.refused_for.as_secs());
+        self.refused_error(image.n)
+    }
+
+    fn refused_error(&self, n: usize) -> String {
+        let s = self.refused_for.as_secs();
+        let time = if s >= 60 { format!("{} minute{}", s / 60, if s / 60 == 1 { "" } else { "s" }) } else { format!("{s} s") };
+        format!("cannot read image {n}: it ended two media workers while they read it, so it is refused for {time}")
     }
 
     /// How long a worker that gave no answer is tried last.
@@ -681,7 +861,8 @@ impl Workers {
     /// Whether each worker is down now (tried last), in the list's order.
     pub fn down(&self) -> Vec<bool> {
         let now = Instant::now();
-        self.down_until.lock().unwrap().iter().map(|d| d.is_some_and(|t| t > now)).collect()
+        let ended = self.ended.lock().unwrap().clone();
+        self.down_until.lock().unwrap().iter().enumerate().map(|(i, d)| d.is_some_and(|t| t > now) || ended.get(i).copied().unwrap_or(false)).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -697,16 +878,17 @@ impl Workers {
         self.busy.iter().map(|b| b.load(std::sync::atomic::Ordering::Relaxed)).collect()
     }
 
-    /// The workers in the order a call of `load`'s request tries them: those up before those down, then the fewest calls of this
-    /// request in flight, then the fewest calls in flight, then in turn (each call starts one further down the list, so a reader that
-    /// pulls one image at a time spreads its calls over every worker instead of sending all to the first).
+    /// The workers in the order a call of `load`'s request tries them: up before down, then the fewest calls
+    /// of this request in flight, then the fewest in flight, then in turn (so a reader that pulls one image
+    /// at a time spreads its calls). Workers that ended a call and answered no ping since are left out.
     fn order(&self, load: &Load) -> Vec<usize> {
         use std::sync::atomic::Ordering::Relaxed;
         let now = Instant::now();
         let n = self.addrs.len().max(1);
         let first = self.turn.fetch_add(1, Relaxed) % n;
+        let ended = self.ended.lock().unwrap().clone();
         let down = self.down_until.lock().unwrap();
-        let mut o: Vec<usize> = (0..self.addrs.len()).collect();
+        let mut o: Vec<usize> = (0..self.addrs.len()).filter(|&i| !ended.get(i).copied().unwrap_or(false)).collect();
         o.sort_by_key(|&i| (down.get(i).copied().flatten().is_some_and(|t| t > now), load.on.get(i).map_or(0, |c| c.load(Relaxed)), self.busy[i].load(Relaxed), (i + n - first) % n));
         o
     }
@@ -734,74 +916,129 @@ impl Workers {
     /// `call` with the most JSON its answer may carry (`max_header`): a clip's answer carries its frames in its JSON (video.rs
     /// `MAX_CLIP_REPLY`); PLAN and PIXELS answers a few hundred bytes (`MAX_HEADER`).
     pub async fn call_with<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_header: usize, max_data: usize) -> Result<(Value, Vec<u8>), String> {
+        self.call_image(load, body, raw, timeout, max_header, max_data, None).await
+    }
+
+    /// As `call`, for a call that carries an image; an image that ended two workers is refused.
+    pub async fn call_for<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_data: usize, image: Option<ImageRef<'_>>) -> Result<(Value, Vec<u8>), String> {
+        self.call_image(load, body, raw, timeout, MAX_HEADER, max_data, image).await
+    }
+
+    /// As `call`, naming the call's image when it has one. A call a worker ended goes to one other worker at
+    /// most; when that one ends too the request gets an error that names the image.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_image<B: serde::Serialize>(&self, load: &Load, body: &B, raw: RawPart<'_>, timeout: Duration, max_header: usize, max_data: usize, image: Option<ImageRef<'_>>) -> Result<(Value, Vec<u8>), String> {
         if self.addrs.is_empty() {
             return Err("no media worker (--media-addr)".into());
+        }
+        if let Some(refusal) = match &image {
+            Some(img) => self.refusal(img).await,
+            None => None,
+        } {
+            return Err(refusal);
         }
         let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let mut last = String::new();
         let mut unreachable: Option<(Value, Vec<u8>)> = None;
+        let mut ended = 0usize;
         // at most CALLS_PER_WORKER calls of a request on each worker: a call waits here, in the front-end, for a slot of an up
         // worker; with workers down the up ones keep their cap (down ones are tried only when no worker is up)
-        let t0 = Instant::now();
-        let order = loop {
-            let down = self.down();
-            let all = self.order(load);
-            let up_any = all.iter().any(|&i| !down[i]);
-            let room: Vec<usize> = all.into_iter().filter(|&i| load.on[i].load(std::sync::atomic::Ordering::Relaxed) < CALLS_PER_WORKER && (!down[i] || !up_any)).collect();
-            if !room.is_empty() {
-                break room;
-            }
-            if t0.elapsed() >= timeout {
-                return Err("no media worker had room for this request's call in its time".into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        for i in order {
-            self.busy[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _busy = Busy(&self.busy[i]);
-            load.on[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _mine = Busy(&load.on[i]);
-            let started = Instant::now();
-            let reply = tokio::select! {
-                r = call_one(&self.addrs[i], &body, raw, timeout, max_header, max_data) => r,
-                _ = self.hung(i, started) => {
-                    // its ping failed: hung, down, whatever it answered before (an earlier good ping counts as an answer)
-                    self.mark(i, true);
-                    Reply::NoAnswer(format!("it answered nothing for {} s and then no ping", self.hung_after.as_secs_f64()))
+        let mut t0 = Instant::now();
+        let mut _retry = None;
+        'again: loop {
+            let order = loop {
+                if !self.one_is_back(timeout).await {
+                    return Err(format!("no media worker answered: {}", if last.is_empty() { "every worker ended a call and has not answered a ping yet" } else { last.as_str() }));
                 }
+                let down = self.down();
+                let all = self.order(load);
+                let up_any = all.iter().any(|&i| !down[i]);
+                let room: Vec<usize> = all.into_iter().filter(|&i| load.on[i].load(std::sync::atomic::Ordering::Relaxed) < CALLS_PER_WORKER && (!down[i] || !up_any)).collect();
+                if !room.is_empty() {
+                    break room;
+                }
+                if t0.elapsed() >= timeout {
+                    return Err("no media worker had room for this request's call in its time".into());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             };
-            match &reply {
-                Reply::NoConnect(_) => self.mark(i, true),
-                // connected, then nothing in the call's time: down only if it answered nobody meanwhile (hung), else busy
-                Reply::NoAnswer(_) => {
-                    if !self.answered_since(i, started) {
+            let mut tried = false;
+            for i in order {
+                if self.is_ended(i) {
+                    continue;
+                }
+                tried = true;
+                self.busy[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let busy = Busy(&self.busy[i]);
+                load.on[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mine = Busy(&load.on[i]);
+                let started = Instant::now();
+                let reply = tokio::select! {
+                    r = call_one(&self.addrs[i], &body, raw, timeout, max_header, max_data) => r,
+                    _ = self.hung(i, started) => {
                         self.mark(i, true);
+                        Reply::NoAnswer(format!("it answered nothing for {} s and then no ping", self.hung_after.as_secs_f64()))
+                    }
+                };
+                match &reply {
+                    Reply::NoConnect(_) => self.mark(i, true),
+                    Reply::Ended(_) => self.end(i),
+                    Reply::NoAnswer(_) => {
+                        if !self.answered_since(i, started) {
+                            self.mark(i, true);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = self.answered.lock().unwrap().get_mut(i) {
+                            *t = Some(Instant::now());
+                        }
+                        self.mark(i, false);
                     }
                 }
-                _ => {
-                    if let Some(t) = self.answered.lock().unwrap().get_mut(i) {
-                        *t = Some(Instant::now());
+                match reply {
+                    Reply::Answer(h, d) if h.get("code").and_then(Value::as_str) == Some("unreachable") => {
+                        eprintln!("media worker {}: it could not connect to the URL's host; the call goes to the next", self.addrs[i]);
+                        unreachable = Some((h, d));
                     }
-                    self.mark(i, false);
+                    Reply::Answer(h, d) => return Ok((h, d)),
+                    Reply::Final(e) => return Err(e),
+                    Reply::Ended(e) => {
+                        eprintln!("media worker {}: it ended the call without an answer ({e}); it gets no call until it answers a ping", self.addrs[i]);
+                        ended += 1;
+                        if ended >= 2 {
+                            return Err(match &image {
+                                Some(img) => self.refuse(img).await,
+                                None => format!("no media worker answered: {e}"),
+                            });
+                        }
+                        last = e;
+                        drop((busy, mine));
+                        if !self.one_is_back(timeout).await {
+                            return Err(format!("no media worker answered: {last}"));
+                        }
+                        _retry = Some(tokio::time::timeout(timeout, self.retry.lock()).await.map_err(|_| format!("no media worker answered: {last}"))?);
+                        if let Some(img) = &image {
+                            if let Some(refusal) = self.refusal(img).await {
+                                return Err(refusal);
+                            }
+                        }
+                        t0 = Instant::now();
+                        continue 'again;
+                    }
+                    Reply::NoConnect(e) | Reply::NoAnswer(e) => {
+                        let down = self.down().get(i).copied().unwrap_or(false);
+                        eprintln!("media worker {}: no answer ({e}); the call goes to the next{}", self.addrs[i], if down { format!(", and it is tried last for {} s", self.down_for.as_secs_f64()) } else { " (it answers others: busy, not down)".into() });
+                        last = e;
+                    }
                 }
             }
-            match reply {
-                Reply::Answer(h, d) if h.get("code").and_then(Value::as_str) == Some("unreachable") => {
-                    eprintln!("media worker {}: it could not connect to the URL's host; the call goes to the next", self.addrs[i]);
-                    unreachable = Some((h, d));
-                }
-                Reply::Answer(h, d) => return Ok((h, d)),
-                Reply::Final(e) => return Err(e),
-                Reply::NoConnect(e) | Reply::NoAnswer(e) => {
-                    let down = self.down().get(i).copied().unwrap_or(false);
-                    eprintln!("media worker {}: no answer ({e}); the call goes to the next{}", self.addrs[i], if down { format!(", and it is tried last for {} s", self.down_for.as_secs_f64()) } else { " (it answers others: busy, not down)".into() });
-                    last = e;
-                }
+            if !tried && t0.elapsed() < timeout {
+                continue;
             }
-        }
-        match unreachable {
-            Some(a) => Ok(a),
-            None => Err(format!("no media worker answered: {last}")),
+            return match unreachable {
+                Some(a) => Ok(a),
+                None => Err(format!("no media worker answered: {last}")),
+            };
         }
     }
 }
@@ -972,7 +1209,8 @@ fn raw_record(n: usize, record: &Value) -> Value {
 }
 
 /// One call on one worker: its JSON, its raw part, then the answer's JSON and bytes (read at once: a URL image's room was taken before
-/// its call was sent), all within `timeout`.
+/// its call was sent), all within `timeout`. A connection that ends before the answer is `Ended`; a refusal
+/// the worker answered is still read when it closed before it read what was sent.
 async fn call_one(addr: &str, body: &[u8], raw: RawPart<'_>, timeout: Duration, max_header: usize, max_data: usize) -> Reply {
     let t0 = Instant::now();
     let mut s = match tokio::time::timeout(CONNECT_TIMEOUT.min(timeout), TcpStream::connect(addr)).await {
@@ -982,35 +1220,55 @@ async fn call_one(addr: &str, body: &[u8], raw: RawPart<'_>, timeout: Duration, 
     };
     let timeout = timeout.saturating_sub(t0.elapsed());
     let fut = async {
-        s.write_all(&(body.len() as u32).to_le_bytes()).await.map_err(|e| e.to_string())?;
-        s.write_all(body).await.map_err(|e| e.to_string())?;
-        raw.write_to(&mut s).await.map_err(|e| e.to_string())?;
-        let mut n4 = [0u8; 4];
-        s.read_exact(&mut n4).await.map_err(|e| e.to_string())?;
-        let header_len = u32::from_le_bytes(n4) as usize;
-        if header_len > max_header {
-            return Ok(Err("image encoder: JSON reply too large".to_string()));
+        let sent: Result<(), String> = async {
+            s.write_all(&(body.len() as u32).to_le_bytes()).await.map_err(|e| e.to_string())?;
+            s.write_all(body).await.map_err(|e| e.to_string())?;
+            raw.write_to(&mut s).await.map_err(|e| e.to_string())
         }
-        let mut h = vec![0u8; header_len];
-        s.read_exact(&mut h).await.map_err(|e| e.to_string())?;
-        let mut n8 = [0u8; 8];
-        s.read_exact(&mut n8).await.map_err(|e| e.to_string())?;
-        let n = u64::from_le_bytes(n8) as usize;
-        if n > max_data {
-            return Ok(Err("image encoder: reply too large".to_string()));
+        .await;
+        match sent {
+            Ok(()) => read_reply(&mut s, max_header, max_data).await,
+            // a refusing worker may close before it read all that was sent; the answer is still to be read
+            Err(e) => match tokio::time::timeout(ANSWER_AFTER_CUT, read_reply(&mut s, max_header, max_data)).await {
+                Ok(Ok(answer)) => Ok(answer),
+                _ => Err(e),
+            },
         }
-        let mut data = vec![0u8; n];
-        s.read_exact(&mut data).await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(serde_json::from_slice::<Value>(&h).map(|h| (h, data)).map_err(|e| format!("image encoder: {e}")))
     };
     match tokio::time::timeout(timeout, fut).await {
         Err(_) => Reply::NoAnswer("no reply in time".into()),
-        Ok(Err(e)) => Reply::NoAnswer(e),
+        Ok(Err(e)) => Reply::Ended(e),
         Ok(Ok(Err(e))) => Reply::Final(e),
         Ok(Ok(Ok((h, d)))) => Reply::Answer(h, d),
     }
 }
 
+/// A worker's answer: the JSON (at most `max_header` bytes) and the bytes (at most `max_data`).
+/// The outer Err: the connection ended or failed; the inner Err: an answer that breaks the protocol.
+async fn read_reply(s: &mut TcpStream, max_header: usize, max_data: usize) -> Result<Result<(Value, Vec<u8>), String>, String> {
+    let mut n4 = [0u8; 4];
+    s.read_exact(&mut n4).await.map_err(|e| e.to_string())?;
+    let header_len = u32::from_le_bytes(n4) as usize;
+    if header_len > max_header {
+        return Ok(Err("image encoder: JSON reply too large".to_string()));
+    }
+    let mut h = vec![0u8; header_len];
+    s.read_exact(&mut h).await.map_err(|e| e.to_string())?;
+    let mut n8 = [0u8; 8];
+    s.read_exact(&mut n8).await.map_err(|e| e.to_string())?;
+    let n = u64::from_le_bytes(n8) as usize;
+    if n > max_data {
+        return Ok(Err("image encoder: reply too large".to_string()));
+    }
+    let mut data = vec![0u8; n];
+    s.read_exact(&mut data).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::from_slice::<Value>(&h).map(|h| (h, data)).map_err(|e| format!("image encoder: {e}")))
+}
+
+/// Whether the worker at `addr` answers a ping within `wait`.
+async fn ping_at(addr: &str, wait: Duration) -> bool {
+    matches!(call_one(addr, br#"{"ping":1}"#, RawPart::None, wait, MAX_HEADER, 0).await, Reply::Answer(h, _) if h.get("ok").and_then(Value::as_bool) == Some(true))
+}
 
 /// One image as a worker planned it: its span rows, the hash of its bytes (as the worker made it), its grid in patches, its size in
 /// bytes and pixels, and for an http(s) image the bytes the worker fetched (PIXELS is given them: nothing is fetched twice, so the
@@ -1147,7 +1405,8 @@ async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Valu
         None => (record, RawPart::None),
     };
     let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: None, charge: None };
-    let (h, data) = workers.call(load, &call, raw, timeout, MAX_IMAGE_BYTES).await?;
+    let image = content_of(record).map(|content| ImageRef { n: i + 1, content });
+    let (h, data) = workers.call_for(load, &call, raw, timeout, MAX_IMAGE_BYTES, image).await?;
     if let Some(g) = grow {
         g.add(data.len()); // a URL image's bytes, counted as they came (the request keeps them for its pixels)
     }
@@ -1177,7 +1436,8 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
         l.add_f(MAX_IMAGE_BYTES as i64).await?;
         l.need_w(2 * crate::charge::FETCH).await?;
         let call = FetchCall { req: load.id, fetch: record, timeout_ms: timeout.as_millis() as u64, lease: LeaseField { id: l.req_id, w: l.w() }, charge: crate::charge::FETCH };
-        let (h, data) = workers.call(load, &call, RawPart::None, timeout, MAX_IMAGE_BYTES).await?;
+        let image = content_of(record).map(|content| ImageRef { n: i + 1, content });
+        let (h, data) = workers.call_for(load, &call, RawPart::None, timeout, MAX_IMAGE_BYTES, image).await?;
         l.add_f(data.len() as i64 - MAX_IMAGE_BYTES as i64).await?;
         if let Some(g) = grow {
             g.add(data.len()); // a URL image's bytes, counted as they came
@@ -1243,7 +1503,12 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
             (None, None) => (record, RawPart::None),
         };
         let call = PlanCall { req: load.id, plan: named, max_side: side, timeout_ms: timeout.as_millis() as u64, lease: lease(l), charge: Some(claim) };
-        let (h, _) = workers.call(load, &call, raw, timeout, MAX_IMAGE_BYTES).await?;
+        let image = match &fetched {
+            Some(b) => Some(Content::Bytes(b.as_slice())),
+            None => content_of(record),
+        }
+        .map(|content| ImageRef { n: i + 1, content });
+        let (h, _) = workers.call_for(load, &call, raw, timeout, MAX_IMAGE_BYTES, image).await?;
         if let Some(asked) = over_lease(&h) {
             eprintln!("{}", first_look_over_lease_line(claim, asked));
             if attempt == 0 {
@@ -1450,7 +1715,12 @@ impl PulledImages {
             None => (None, None),
         };
         let call = PixelsCall { req: self.load.id, pixels: named, max_side: self.side, timeout_ms: self.timeout.as_millis() as u64, lease, charge };
-        let (h, data) = self.workers.call(&self.load, &call, raw, self.timeout, PATCH_BYTES * MAX_PATCHES).await?;
+        let image = match &p.url_bytes {
+            Some(b) => Some(Content::Bytes(b.as_slice())),
+            None => content_of(record),
+        }
+        .map(|content| ImageRef { n: k as usize + 1, content });
+        let (h, data) = self.workers.call_for(&self.load, &call, raw, self.timeout, PATCH_BYTES * MAX_PATCHES, image).await?;
         if let Some(asked) = over_lease(&h) {
             // after the SUBMIT the lease never grows: a charge bug ends the request at once
             return Err(pixel_over_lease_error(k + 1, p.pixel_charge, asked));
@@ -2452,6 +2722,12 @@ pub(crate) mod tests {
 
     /// `fake_worker`; `reach` false: a worker that cannot reach any http(s) host (its PLAN of a URL image answers code "unreachable").
     pub(crate) async fn fake_worker_reach(dead: bool, reach: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        fake_worker_full(dead, reach, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), true).await
+    }
+
+    /// `fake_worker_reach` with a ping switch (no ping is answered while `pings` is false) and, when `ends`,
+    /// images that end the worker: tag 666 on its PLAN and PIXELS call, tag 667 on its PIXELS call only.
+    pub(crate) async fn fake_worker_full(dead: bool, reach: bool, pings: std::sync::Arc<std::sync::atomic::AtomicBool>, ends: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2459,7 +2735,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = l.accept().await else { return };
-                let sent = sent2.clone();
+                let (sent, pings) = (sent2.clone(), pings.clone());
                 tokio::spawn(async move {
                     let mut n4 = [0u8; 4];
                     if s.read_exact(&mut n4).await.is_err() {
@@ -2479,7 +2755,14 @@ pub(crate) mod tests {
                     if dead {
                         return;
                     }
+                    let tag = req.get("plan").or_else(|| req.get("pixels")).and_then(parse_pimg).map(|p| p.3);
+                    if ends && (tag == Some(666) || (tag == Some(667) && req.get("pixels").is_some())) {
+                        return;
+                    }
                     if req.get("ping").is_some() {
+                        if !pings.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         // a ping: answered at once, whatever the worker's calls do
                         let h = json!({"ok": true}).to_string().into_bytes();
                         let mut out = (h.len() as u32).to_le_bytes().to_vec();
@@ -2504,6 +2787,29 @@ pub(crate) mod tests {
                     out.extend(data);
                     let _ = s.write_all(&out).await;
                 });
+            }
+        });
+        (addr, sent)
+    }
+
+    async fn fake_hung_counting() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent2 = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut n4 = [0u8; 4];
+                if s.read_exact(&mut n4).await.is_ok() {
+                    let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                    if s.read_exact(&mut body).await.is_ok() {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                            sent2.lock().unwrap().push(v);
+                        }
+                    }
+                }
+                held.push(s);
             }
         });
         (addr, sent)
@@ -2827,30 +3133,285 @@ pub(crate) mod tests {
         assert!(src.pixels(4).await.unwrap_err().contains("asked for image 5 of 4"));
     }
 
-    /// A worker that gave no answer (no connection, none in time) is marked down for a while (10 s) and tried last meanwhile: a down
-    /// Spark costs one try, not one per call. Its first call after that time is a probe: it is tried in its turn again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_worker_that_gave_no_answer_is_tried_last_while_it_is_down() {
-        let (d, sd) = fake_worker(true).await;
+        let (d, sd) = fake_hung_counting().await;
         let (a, sa) = fake_worker(false).await;
         let one = || std::sync::Arc::new(vec![pimg(544, 544, 1000, 1)]);
-        let w = workers(&[&d, &a]);
+        let quiet = Duration::from_millis(300);
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("{d},{a}"))).with_hung_after(quiet));
         for _ in 0..5 {
             plan_images(&w, &one(), PT, 614_400, None).await.unwrap();
         }
         assert_eq!(sa.lock().unwrap().len(), 5);
-        let nd = sd.lock().unwrap().len();
+        let nd = calls_of(&sd, "plan", None);
         assert_eq!(nd, 1, "tried first once, then last while it is down: {nd} calls reached it");
         assert_eq!(Workers::new(Some("127.0.0.1:1")).down_for(), Duration::from_secs(10));
         // after its time down, its next call tries it first again
-        let w = std::sync::Arc::new(Workers::new(Some(&format!("{d},{a}"))).with_down_for(Duration::from_millis(300)));
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("{d},{a}"))).with_down_for(Duration::from_millis(300)).with_hung_after(quiet));
         plan_images(&w, &one(), PT, 614_400, None).await.unwrap();
-        let n = sd.lock().unwrap().len();
+        let n = calls_of(&sd, "plan", None);
         plan_images(&w, &one(), PT, 614_400, None).await.unwrap();
-        assert_eq!(sd.lock().unwrap().len(), n, "down: not tried first");
+        assert_eq!(calls_of(&sd, "plan", None), n, "down: not tried first");
         tokio::time::sleep(Duration::from_millis(400)).await;
         plan_images(&w, &one(), PT, 614_400, None).await.unwrap();
-        assert_eq!(sd.lock().unwrap().len(), n + 1, "its first call after its time down is a probe");
+        assert_eq!(calls_of(&sd, "plan", None), n + 1, "its first call after its time down is a probe");
+    }
+
+    fn calls_of(s: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, kind: &str, tag: Option<u64>) -> usize {
+        s.lock().unwrap().iter().filter(|c| c.get(kind).is_some_and(|r| tag.is_none_or(|t| parse_pimg(r).is_some_and(|p| p.3 == t)))).count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_image_that_ends_a_worker_goes_to_one_other_worker_only() {
+        let mut addrs = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let (a, s) = fake_worker(false).await;
+            addrs.push(a);
+            sent.push(s);
+        }
+        let w = workers(&addrs.iter().map(String::as_str).collect::<Vec<_>>());
+        let recs = std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 666)]);
+        let e = plan_images(&w, &recs, PT, 614_400, None).await.unwrap_err();
+        assert!(e.starts_with("cannot read image 2") && e.contains("ended two media workers"), "{e}");
+        assert!(is_request_error(&e), "the image's fault, not the workers': {e}");
+        let reached: usize = sent.iter().map(|s| calls_of(s, "plan", Some(666))).sum();
+        assert_eq!(reached, 2, "the image reached {reached} workers: one, and one other");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_image_that_ended_two_workers_is_refused_again_without_a_call() {
+        let mut addrs = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let (a, s) = fake_worker(false).await;
+            addrs.push(a);
+            sent.push(s);
+        }
+        let w = workers(&addrs.iter().map(String::as_str).collect::<Vec<_>>());
+        let bad = std::sync::Arc::new(vec![pimg(544, 544, 1000, 666)]);
+        let first = plan_images(&w, &bad, PT, 614_400, None).await.unwrap_err();
+        let asked = |sent: &[std::sync::Arc<std::sync::Mutex<Vec<Value>>>]| sent.iter().map(|s| calls_of(s, "plan", Some(666))).sum::<usize>();
+        assert_eq!(asked(&sent), 2);
+        let again = plan_images(&w, &bad, PT, 614_400, None).await.unwrap_err();
+        assert_eq!(again, first, "the same error");
+        assert_eq!(asked(&sent), 2, "no call for a refused image");
+        let t0 = Instant::now();
+        let ok = loop {
+            match plan_images(&w, &std::sync::Arc::new(vec![pimg(544, 544, 1000, 1)]), PT, 614_400, None).await {
+                Ok(p) => break p,
+                Err(e) => assert!(t0.elapsed() < Duration::from_secs(5), "never served again: {e}"),
+            }
+        };
+        assert_eq!(ok.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_worker_that_ended_gets_no_call_until_it_answers_a_ping() {
+        let pings = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (d, sd) = fake_worker_full(false, true, pings.clone(), true).await;
+        let (a, _) = fake_worker_full(false, true, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), false).await;
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("{d},{a}"))).with_down_for(Duration::from_millis(200)));
+        let one = |tag| std::sync::Arc::new(vec![pimg(544, 544, 1000, tag)]);
+        plan_images(&w, &one(666), PT, 614_400, None).await.unwrap();
+        assert_eq!(calls_of(&sd, "plan", None), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..4 {
+            plan_images(&w, &one(1), PT, 614_400, None).await.unwrap();
+        }
+        assert_eq!(calls_of(&sd, "plan", None), 1, "a worker that ended and answers no ping was sent a call");
+        assert_eq!(w.down()[0], true, "it counts as down");
+        pings.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = Instant::now();
+        while calls_of(&sd, "plan", None) < 2 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never given a call again");
+            plan_images(&w, &one(1), PT, 614_400, None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A stand-in worker that dies as a process does: the PLAN of tag 666 ends it with every call in flight.
+    async fn fake_worker_that_dies_whole() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (die, _) = tokio::sync::broadcast::channel::<()>(8);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (die, mut dead) = (die.clone(), die.subscribe());
+                tokio::spawn(async move {
+                    let serve = async {
+                        let mut n4 = [0u8; 4];
+                        s.read_exact(&mut n4).await.ok()?;
+                        let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                        s.read_exact(&mut body).await.ok()?;
+                        let req: Value = serde_json::from_slice(&body).ok()?;
+                        let mut raw = vec![0u8; req.get("plan").and_then(|r| r.get("raw")).and_then(Value::as_u64).unwrap_or(0) as usize];
+                        s.read_exact(&mut raw).await.ok()?;
+                        let (h, d) = if req.get("ping").is_some() {
+                            (json!({"ok": true}), Vec::new())
+                        } else {
+                            match req.get("plan").and_then(parse_pimg).map(|p| p.3) {
+                                Some(666) => {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    let _ = die.send(());
+                                    return None;
+                                }
+                                Some(950..=959) => tokio::time::sleep(Duration::from_millis(400)).await,
+                                _ => {}
+                            }
+                            answer_of(&req)
+                        };
+                        let h = h.to_string().into_bytes();
+                        let mut out = (h.len() as u32).to_le_bytes().to_vec();
+                        out.extend(h);
+                        out.extend((d.len() as u64).to_le_bytes());
+                        out.extend(d);
+                        s.write_all(&out).await.ok()
+                    };
+                    tokio::select! { _ = serve => {}, _ = dead.recv() => {} }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_image_beside_the_one_that_ends_workers_is_served_not_refused() {
+        let (a, b) = (fake_worker_that_dies_whole().await, fake_worker_that_dies_whole().await);
+        let w = std::sync::Arc::new(Workers::new(Some(&format!("{a},{b}"))).with_ping_every(Duration::from_millis(50)));
+        let one = |tag| std::sync::Arc::new(vec![pimg(544, 544, 1000, tag)]);
+        let good: Vec<_> = (951..=954)
+            .map(|tag| {
+                let (w, r) = (w.clone(), one(tag));
+                tokio::spawn(async move { plan_images(&w, &r, PT, 614_400, None).await.map(|p| p.len()) })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.in_flight(), vec![2, 2], "the premise: the bad image comes while both workers read others' images");
+        let e = plan_images(&w, &one(666), PT, 614_400, None).await.unwrap_err();
+        assert!(e.contains("ended two media workers"), "{e}");
+        for (g, tag) in good.into_iter().zip(951..) {
+            assert_eq!(g.await.unwrap(), Ok(1), "image {tag} only shared a worker with the bad one");
+        }
+        assert_eq!(w.refused.lock().unwrap().0.len(), 1, "the bad image alone is refused");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pixel_call_that_ends_two_workers_names_the_image() {
+        let mut addrs = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let (a, s) = fake_worker(false).await;
+            addrs.push(a);
+            sent.push(s);
+        }
+        let w = workers(&addrs.iter().map(String::as_str).collect::<Vec<_>>());
+        let recs = std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 667)]);
+        let p = plan_images(&w, &recs, PT, 614_400, None).await.unwrap();
+        let src = PulledImages::new(w.clone(), recs.clone(), p, PT);
+        let e = src.pixels(1).await.unwrap_err();
+        assert!(e.starts_with("cannot read image 2") && e.contains("ended two media workers"), "{e}");
+        let asked = |sent: &[std::sync::Arc<std::sync::Mutex<Vec<Value>>>]| sent.iter().map(|s| calls_of(s, "pixels", Some(667))).sum::<usize>();
+        assert_eq!(asked(&sent), 2, "one worker and one other");
+        assert_eq!(src.pixels(1).await.unwrap_err(), e, "the same error again");
+        assert_eq!(asked(&sent), 2, "no call for a refused image");
+        assert!(src.pixels(0).await.is_ok(), "the other image of the request is served");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_timeout_and_an_answered_refusal_are_not_poison_signs() {
+        let (a, sa) = fake_worker(false).await;
+        let (b, sb) = fake_worker(false).await;
+        let w = workers(&[&a, &b]);
+        // tag 900 takes 3 s, the call gets 0.6 s
+        let slow = std::sync::Arc::new(vec![pimg(544, 544, 1000, 900)]);
+        let e = plan_images(&w, &slow, Duration::from_millis(600), 614_400, None).await.unwrap_err();
+        assert!(!e.contains("ended"), "{e}");
+        let reached = |s: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>| calls_of(s, "plan", Some(900));
+        let n = reached(&sa) + reached(&sb);
+        assert_eq!(plan_images(&w, &slow, PT, 614_400, None).await.unwrap().len(), 1);
+        assert!(reached(&sa) + reached(&sb) > n, "the image was refused without a call");
+        let n0 = calls_of(&sa, "plan", Some(400)) + calls_of(&sb, "plan", Some(400));
+        for _ in 0..3 {
+            let e = plan_images(&w, &std::sync::Arc::new(vec![pimg(544, 544, 1000, 400)]), PT, 614_400, None).await.unwrap_err();
+            assert!(e.starts_with("cannot read the image:") && !e.contains("ended"), "{e}");
+        }
+        assert_eq!(calls_of(&sa, "plan", Some(400)) + calls_of(&sb, "plan", Some(400)) - n0, 3, "each asked once: nothing was refused for it");
+    }
+
+    #[test]
+    fn the_refused_list_is_bounded_and_forgets_what_ran_out() {
+        let key = |k: u32| {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&k.to_le_bytes());
+            b
+        };
+        let (mut r, now) = (Refused::default(), Instant::now());
+        for k in 0..(MAX_REFUSED + 50) as u32 {
+            r.add(key(k), now + Duration::from_secs(600 + k as u64), now);
+        }
+        assert_eq!(r.0.len(), MAX_REFUSED);
+        assert!(!r.has(&key(0), now), "the one that ran out first went");
+        assert!(r.has(&key(MAX_REFUSED as u32 + 49), now), "the newest stays");
+        assert!(!r.has(&key(MAX_REFUSED as u32 + 49), now + Duration::from_secs(10_000)), "past its time it is not refused");
+        assert!(r.0.is_empty(), "what ran out is dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_image_is_taken_again_after_its_time() {
+        let mut addrs = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let (a, s) = fake_worker(false).await;
+            addrs.push(a);
+            sent.push(s);
+        }
+        let w = std::sync::Arc::new(Workers::new(Some(&addrs.join(","))).with_refused_for(Duration::from_millis(600)).with_ping_every(Duration::from_millis(50)));
+        let bad = std::sync::Arc::new(vec![pimg(544, 544, 1000, 666)]);
+        let asked = |sent: &[std::sync::Arc<std::sync::Mutex<Vec<Value>>>]| sent.iter().map(|s| calls_of(s, "plan", Some(666))).sum::<usize>();
+        let first = plan_images(&w, &bad, PT, 614_400, None).await.unwrap_err();
+        assert!(first.contains("refused for 0 s"), "{first}");
+        assert_eq!(plan_images(&w, &bad, PT, 614_400, None).await.unwrap_err(), first);
+        assert_eq!(asked(&sent), 2);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _ = plan_images(&w, &bad, PT, 614_400, None).await;
+        assert!(asked(&sent) > 2, "after its time the image went to the workers again ({} calls)", asked(&sent));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refusal_the_worker_answered_before_it_read_the_bytes_is_the_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refuser = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut n4 = [0u8; 4];
+                    if s.read_exact(&mut n4).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let h = json!({"ok": false, "error": "image larger than 33554432 bytes"}).to_string().into_bytes();
+                    let mut out = (h.len() as u32).to_le_bytes().to_vec();
+                    out.extend(h);
+                    out.extend(0u64.to_le_bytes());
+                    let _ = s.write_all(&out).await;
+                    // closes with the raw part unread, once the answer has arrived
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                });
+            }
+        });
+        let (b, sb) = fake_worker(false).await;
+        let w = workers(&[&refuser, &b]);
+        // a 12 MiB inline image: its bytes go raw after the JSON, more than a socket buffer holds
+        let big = json!({"url": format!("data:image/png;base64,{}", "A".repeat(12 << 20))});
+        let e = plan_images(&w, &std::sync::Arc::new(vec![big]), PT, 614_400, None).await.unwrap_err();
+        assert_eq!(e, "cannot read the image: image larger than 33554432 bytes");
+        assert_eq!(calls_of(&sb, "plan", None), 0, "the refusal was answered: no other worker was asked");
+        assert_eq!(w.down(), vec![false, false], "a worker that answered is not ended");
     }
 
     /// PIXELS of a URL image: the bytes PLAN fetched go raw after the call's JSON (`{"raw": n}` in its record), never as a base64 copy.

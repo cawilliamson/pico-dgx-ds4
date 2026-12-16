@@ -130,7 +130,13 @@ leases (its `CAPS` name a largest lease) each image request runs under its memor
 of version 8 or 9 each image is PLANned on the least busy worker and the engine pulls its pixels as it reaches it ([protocol.md](protocol.md#a-request-whose-images-are-pulled));
 a worker that cannot be connected to, or answers nothing to anyone for 10 s and then no ping, is hung: the call goes to the next worker
 and the hung one is skipped and tried last for 10 s (its first call after that is a probe); one that answers others, or the ping, is alive
-and its call waits its whole time, never sent again (a 60 s download, a clip); an answer is final. While every worker is up, each request
+and its call waits its whole time, never sent again (a 60 s download, a clip); an answer is final. A worker whose connection ended before
+it answered (it died, or closed the connection) is not a slow one: it gets no call until it answers a ping (sent every 0.5 s), and the call
+goes to one other worker at most, the calls a worker's end cut one at a time (so an image that only shared a worker with a bad one is served). When that one ends too, the image is what ends workers: the request is answered 400 naming it ("cannot
+read image 2: it ended two media workers while they read it, so it is refused for 10 minutes"), and the image (by its content: the SHA-256
+of its text or of the bytes that were fetched) is refused with the same answer, without a call, for 10 minutes; the list keeps 1,024
+images, the refusal that runs out first leaving when it is full. A call that ran out of time, a worker that hung, and an error a worker
+answered are none of this. While every worker is up, each request
 has at most two calls in flight on each worker, sent where it has the fewest (with workers down the up ones take the rest, bounded by
 their own per-request lane shares), and a request's frames of
 pixels go to the engine behind every waiting control frame (a text request's SUBMIT never queues behind pulled images). DeepSeek's

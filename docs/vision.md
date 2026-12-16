@@ -288,7 +288,8 @@ turns included; a clip's frames count as images. DeepSeek's other limits apply a
 768 x 768 image and 1,024 at most. Text requests are never counted, delayed or refused by these limits.
 
 An image request that cannot run is answered in plain words and never reaches the engine: 400 for a bad image, too many images,
-rows over the cap, an image over DeepSeek's limits (32 MiB, the sides; inline images are checked before a stream opens), an image in an
+rows over the cap, an image over DeepSeek's limits (32 MiB, the sides; inline images are checked before a stream opens), an image that
+ended two media workers (refused for 10 minutes: [media.md](media.md#the-front-end)), an image in an
 assistant message, or a `file_id` (the Files API is not served); 408 for a body that sends nothing for `--body-idle-s` (30), or that
 sends under `--body-min-kib-s` (16 KiB/s) over one, the front-end's own waits for a lease's grant not counted (its lease, if any, closes:
 a slow body keeps neither memory it was lent nor the front-end's);
