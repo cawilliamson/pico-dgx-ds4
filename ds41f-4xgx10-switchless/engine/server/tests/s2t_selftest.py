@@ -6,12 +6,14 @@ sockets). Each case runs the real test code with its engine-facing calls replace
   fault C   the same for step C
   back      the starting size is the 4096 MiB the start asked for, which the cache holds as whole 264-byte slots (a hair under
             4096 MiB): the size back after the grow and the shrink is compared like with like
-  leak      a rank's MemAvailable falls with the test holding nothing more: the image encoder container's device memory (nvidia-smi
-            stub, cgroup not pico-engine) is taken out, and the engine's own must not grow
+  leak      a rank's MemAvailable falls while the test holds nothing more: the engine's memory must not grow;
+            each injected defect (cgroup, VmRSS, GPU memory, MemAvailable) must fail on its own check
+  numbers   the simulated engine holds ceil(rows / kPerNumber) image numbers (kPerNumber: model/img_rows.h)
   python3 s2t_selftest.py [DIR]     DIR holds the two tests (default: this file's folder)
 """
 import importlib.util
 import os
+import re
 import sys
 
 DIR = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +36,15 @@ def report(case, ok, what):
 
 MIB = 1048576
 ROW = 264
+
+
+def engine_per_number():
+    h = open(os.path.join(DIR, '..', '..', 'model', 'img_rows.h'), errors='replace').read()
+    return int(re.search(r'static_assert\(kPerNumber == (\d+)', h).group(1))
+
+
+PER_NUMBER = engine_per_number()
+ROWS = 39600
 
 
 def held(mib):  # the bytes of a cache asked for `mib` MiB: whole slots
@@ -129,7 +140,7 @@ def run_back():
     report('fault back', mod.fails == 0, 'the size back is the starting size%s' % (': ' + bad[0].strip() if bad else ''))
 
 
-def run_leak(case, want_fail=False, cgroup=4136, vmrss=3973, gpu=98770, worker_fall=0.0):
+def run_leak(case, want_fail=False, cgroup=4136, vmrss=3973, gpu=98770, worker_fall=0.0, named=None):
     """A rank's MemAvailable falls 14.24 -> 13.22 GiB with the engine's terms flat (cgroup 4,136 -> 4,142 MiB, VmRSS 3,973 ->
     3,983, GPU 98,770 -> 98,772), the store back: passes. An engine term past the tolerance, or a worker's fall, fails."""
     mod = load('image_store_test')
@@ -139,12 +150,12 @@ def run_leak(case, want_fail=False, cgroup=4136, vmrss=3973, gpu=98770, worker_f
     mem = iter([[14.24, 11.31], [13.22, 11.31 - worker_fall]])
     mod.mem_available = lambda nodes: next(mem)
     mod.need_s3 = lambda e: {'pool_free': 8245, 'image_numbers': 0}
-    mod.big = lambda e, T, s, n=36, **k: ((1, 2, 3), 39600)
+    mod.big = lambda e, T, s, n=36, **k: ((1, 2, 3), ROWS)
     mod.collect = lambda e, req: {'reason': 'length', 'ids': [1] * 8, 'prefill_us': 1e7, 'error': ''}
     mod.stats = lambda e: (0, 0, {'image_numbers': 0, 'pool_free': 8245})
     mod.time = type('T', (), {'sleep': staticmethod(lambda s: None), 'time': staticmethod(lambda: 0.0)})
     seen = iter([False, True])
-    e = type('E', (), {'done_seen': lambda self, rid: next(seen), 'numbers': lambda self: 195})()
+    e = type('E', (), {'done_seen': lambda self, rid: next(seen), 'numbers': lambda self: -(-ROWS // PER_NUMBER)})()
     args = type('A', (), dict(nodes='local,user@n2', rows_spans=36, spread=0.15, engine_tol_mib=256))()
     mod.fails = 0
     import io
@@ -153,16 +164,20 @@ def run_leak(case, want_fail=False, cgroup=4136, vmrss=3973, gpu=98770, worker_f
     with contextlib.redirect_stdout(buf):
         mod.t_leak(args, e, list(range(100)))
     bad = [l.strip() for l in buf.getvalue().splitlines() if 'FAIL' in l]
-    report(case, (mod.fails > 0) == want_fail, (bad[0] if bad else 'no failed check'))
+    ok = (mod.fails > 0) == want_fail and (named is None or (bool(bad) and all(named in l for l in bad)))
+    report(case, ok, (bad[0] if bad else 'no failed check') + ('' if named is None else ' [must name %r, and only it]' % named))
 
 
 run_fault('fault B', 'B')
 run_fault('fault C', 'C')
 run_back()
 run_leak('leak: MemAvailable of one rank -1.02 GiB, engine flat')
-run_leak('leak, engine cgroup grows 400 MiB', True, cgroup=4536)
-run_leak('leak, rank 0 VmRSS grows 400 MiB', True, vmrss=4373)
-run_leak('leak, engine GPU memory grows 400 MiB', True, gpu=99170)
-run_leak('leak, a worker falls 1 GiB', True, worker_fall=1.0)
+run_leak('leak, engine cgroup grows 400 MiB', True, cgroup=4536, named='cgroup')
+run_leak('leak, rank 0 VmRSS grows 400 MiB', True, vmrss=4373, named='VmRSS')
+run_leak('leak, engine GPU memory grows 400 MiB', True, gpu=99170, named='GPU memory')
+run_leak('leak, a worker falls 1 GiB', True, worker_fall=1.0, named='MemAvailable')
+store = load('image_store_test')
+report('numbers', store.PER_NUMBER == PER_NUMBER and store.numbers_for(ROWS) == -(-ROWS // PER_NUMBER),
+       'image_store_test.py\'s PER_NUMBER is the engine\'s (%d against %d): a request of %d rows holds %d numbers' % (store.PER_NUMBER, PER_NUMBER, ROWS, store.numbers_for(ROWS)))
 print('FAILED' if fails else 'all passed')
 sys.exit(1 if fails else 0)

@@ -5,9 +5,9 @@ body (comments and string literals blanked, braces matched) in server/serve.cpp,
       loop()'s publish is guarded by an empty prompt queue; idle_wait publishes (a long prompt waiting for a line)
   V4  watch_tick returns while a prompt is being read (pfq_.front()->begun) unless the watch is two periods late; pf_piece asks
       chunk_ride_due and sets kPfWatch; run_prefill calls mem_watch_run after m.prefill( and only under kPfWatch; cmd.h names kPfWatch = 4
-  V2  the two step callbacks (decode_one's, decode_batch's) hold no publish(, lend_pause_due(, ride_watch( or ride_split( and one now_s()
-      (the first token's dec1_ms); each of the four loops calls step() exactly once, on the line after its turn's last ride(wctl);
-      step_hook reads the clock once
+  V2  the two step callbacks (decode_one's, decode_batch's) hold no publish(, lend_pause_due(, ride_watch( or
+      ride_split( and read the clock only where the turn rule needs it; each of the four loops calls step()
+      once, as the last statement of its turn, and holds no ride.
   python3 hot_path_selftest.py [--rows V3,V4,V2] [SERVE [CMD_CPP [CMD_H]]]     (default: all rows, the files beside this one)
 Exit 0 all rows pass, 1 a row fails.
 """
@@ -134,6 +134,14 @@ if 'V4' in rows:
     report('V4', re.search(r'kPfWatch\s*=\s*4\b', cmdh) is not None, 'cmd.h names kPfWatch = 4 beside kPfSample and kPfCed')
 
 CALLBACKS = (('decode_one callback', serve, r'decode_loop\(m_, c, wd_, \[&\]'), ('decode_batch callback', serve, r'const OnBatch cb = \[&\]'))
+CLOCK = {
+    'decode_one callback': (("the first token's dec1_ms", r'f\.tu\.dec1_ms < 0\) f\.tu\.dec1_ms = 1e3 \* \(now_s\(\)', 1),
+                            ("a token's time (note_token)", r'note_token\(f, now_s\(\)\);', 1)),
+    'decode_batch callback': (("the first token's dec1_ms", r'f\.tu\.dec1_ms < 0\) f\.tu\.dec1_ms = 1e3 \* \(now_s\(\)', 1),
+                              ("the step's time, once a step (`if (t_step == 0)`)", r'if \(t_step == 0\) t_step = now_s\(\);', 1),
+                              ("a request's end (t_done)", r'done_sent = true, f\.t_done = now_s\(\);', 3)),
+}
+RIDES = ('ride', 'split_ride_run', 'state_ride', 'ride_split', 'ride_watch')
 if 'V2' in rows:
     for name, src, anchor in CALLBACKS:
         b = body(src, anchor)
@@ -141,7 +149,15 @@ if 'V2' in rows:
             continue
         hits = {w: count(r'\b%s\(' % w, b) for w in ('publish', 'lend_pause_due', 'ride_watch', 'ride_split')}
         report('V2', not any(hits.values()), '%s: %s' % (name, ', '.join('%s %d' % kv for kv in hits.items())))
-        report('V2', count(r'\bnow_s\(\)', b) == 1, '%s: %d now_s() (the first token\'s dec1_ms is the one)' % (name, count(r'\bnow_s\(\)', b)))
+        lines = [ln for ln in b.split('\n') if 'now_s()' in ln]
+        seen, tied, ok = [], 0, True
+        for what, pat, n in CLOCK[name]:
+            hit = [ln for ln in lines if re.search(pat, ln)]
+            ok = ok and len(hit) == n and all(ln.count('now_s()') == 1 for ln in hit)
+            tied += sum(ln.count('now_s()') for ln in hit)
+            seen.append('%s %d' % (what, len(hit)))
+        other = count(r'\bnow_s\(\)', b) - tied
+        report('V2', ok and other == 0, '%s: now_s() reads: %s; any other %d' % (name, ', '.join(seen), other))
     for name, anchor in (('spec_loop', r'DecodeEnd spec_loop\b'), ('decode_loop', r'DecodeEnd decode_loop\b'),
                          ('batch_loop', r'std::vector<BatchEnd> batch_loop\b'), ('spec_batch_loop', r'std::vector<DecodeEnd> spec_batch_loop\b')):
         b = body(cmdcpp, anchor)
@@ -149,9 +165,12 @@ if 'V2' in rows:
             continue
         n = count(r'\bstep\(\)', b)
         lines = b.split('\n')
-        last = max((i for i, ln in enumerate(lines) if 'ride(wctl);' in ln), default=-1)
-        nxt = lines[last + 1].strip() if 0 <= last < len(lines) - 1 else ''
-        report('V2', n == 1 and nxt == 'if (step) step();', '%s: %d step() call(s); the line after its last ride(wctl) is `%s`' % (name, n, nxt))
+        at = [i for i, ln in enumerate(lines) if ln.strip() == 'if (step) step();']
+        nxt = next((ln.strip() for ln in lines[at[-1] + 1:] if ln.strip()), '') if at else ''
+        rides = [w for w in RIDES if re.search(r'\b%s\(' % w, b)]
+        report('V2', n == 1 and len(at) == 1 and nxt == '}' and not rides,
+               '%s: %d step() call(s), `if (step) step();` %d time(s) and the last statement of its turn (the line after it: `%s`); rides in the loop: %s' % (
+                   name, n, len(at), nxt, rides or 'none'))
     sh = body(serve, r'(?:void|bool) step_hook\b')
     if have('V2', sh, 'step_hook'):
         report('V2', count(r'\bnow_s\(\)', sh) == 1, 'step_hook: %d now_s()' % count(r'\bnow_s\(\)', sh))

@@ -560,7 +560,7 @@ def t_cancel(a, e, T):
 def t_resume(a, e, T):
     need_s3(e)
     log_off = os.path.getsize(a.log) if a.log else 0
-    text, spans = layout(T, 3000, 1, 700, 2500)
+    text, spans = layout(T, 3000, 1, 700, 12000)
     alone = run_image(e, S0 + 30, text, spans, 5, max_new=a.new, keep=False)
     need(not alone['error'], 'the request alone ran (%d tokens)' % len(alone['ids']))
     req = image_submit(e, S0 + 31, text, spans, 5, max_new=a.new, keep=False)

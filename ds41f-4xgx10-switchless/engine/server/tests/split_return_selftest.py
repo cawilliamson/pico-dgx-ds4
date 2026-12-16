@@ -96,7 +96,12 @@ report('runs', m.runs_ended_for_split(cache) == 2 and m.runs_ended_for_split(off
 # 5.14: nothing between a prompt's chunks, at an admission, in finish() or in persist_slot: those functions reach no ride, split or join command
 def body_of(text, head):
     i = text.index(head)
-    depth, j = 0, text.index('{', i)
+    p, depth = text.index('(', i), 0
+    for q in range(p, len(text)):
+        depth += (text[q] == '(') - (text[q] == ')')
+        if depth == 0:
+            break
+    depth, j = 0, text.index('{', q)
     k = j
     while True:
         if text[k] == '{':
@@ -106,15 +111,20 @@ def body_of(text, head):
             if depth == 0:
                 return text[j:k + 1]
         k += 1
+IMAGER_TICK = 'void imager_tick(bool quiet = false)'
 for head in ('void il_pass()', 'void admit(Request&& rq', 'void finish(Flight& f', 'void persist_slot(int s', 'Begin pf_begin('):
     b = '\n'.join(ln.split('//')[0] for ln in body_of(src, head).splitlines())
-    hits = [w for w in ('kStRide', 'kStSplit', 'kStJoin', 'kStFlush', 'imager_tick', 'ride_split(') if w in b]
+    hits = [w for w in ('kStRide', 'kStSplit', 'kStJoin', 'kStFlush', 'imager_tick', 'ride_split(') if w in b and not (w == 'imager_tick' and head == 'void il_pass()')]
     report('ride', not hits, '%s reaches no ride, split, join or flush command (found %s)' % (head, hits or 'none'))
-i = src.index('void split_tick()')
-b = src[i:src.index('void imager_tick()', i)] if 'void imager_tick()' in src[i:] else ''
-# the loop's top asks idle_ok before any command: imager_tick returns at once unless nothing is in flight
-it = body_of(src, 'void imager_tick()')
-report('ride', 'idle_ok' in it and it.index('idle_ok') < it.index('kStRide'), 'imager_tick asks idle_ok before it sends a ride command')
+ilp = '\n'.join(ln.split('//')[0] for ln in body_of(src, 'void il_pass()').splitlines())
+calls = re.findall(r'imager_tick\([^)]*\)', ilp)
+at = ilp.find('imager_tick(')
+case = re.match(r'case il::Next::(\w+):', ilp[ilp.rfind('case il::Next::', 0, at):]) if at >= 0 else None
+report('ride', calls == ['imager_tick(true)'] and case is not None and case.group(1) == 'Idle',
+       'il_pass reaches imager_tick only as imager_tick(true) in its il::Next::Idle case (found %s in case %s)' % (calls or 'none', case.group(1) if case else 'none'))
+it = body_of(src, IMAGER_TICK)
+gate, quiet, loop, ride = it.find('splitpace::idle_ok('), it.find('splitpace::quiet_write('), it.find('while (idle()'), it.find('kStRide')
+report('ride', 0 <= gate < loop < ride and 0 <= quiet < loop, 'imager_tick asks idle_ok (a quiet pass: quiet_write) in the gate its ride loop asks before each command (`while (idle()`), before kStRide')
 # the device's image calls name no model stream: image_quarter and image_bookmark queue on sg
 dev = open(os.path.join(HERE, '..', '..', 'model', 'state.cu'), errors='replace').read()
 for head in ('uint64_t image_quarter(', 'uint64_t image_bookmark('):
@@ -145,7 +155,9 @@ report('wire', 'has no ring for the ride' in cmdsrc and 'has_host_ring()' in bod
 report('wire', 'all[0] = mine;  // no ring: one rank (a test)' not in cmdsrc, 'the silent one-rank branch is gone')
 # the dead code is gone: Model::state_image, state_settle, StoreCore::clean_idle_numbers
 allsrc = ''.join(open(os.path.join(HERE, '..', '..', 'model', f), errors='replace').read() for f in ('model.h', 'state.cu', 'store_core.h'))
-report('dead', 'state_image(' not in allsrc and 'state_settle(' not in allsrc and 'clean_idle_numbers' not in allsrc, 'no Model::state_image, state_settle or clean_idle_numbers')
+cmdtxt = open(os.path.join(HERE, '..', 'cmd.cpp'), errors='replace').read()
+report('dead', 'state_settle(' not in allsrc and 'clean_idle_numbers' not in allsrc, 'no Model::state_settle or clean_idle_numbers')
+report('dead', allsrc.count('void state_image(') == 1 and 'case kStImage: m.state_image(' in cmdtxt and 'kStImage,' in src, 'Model::state_image is defined once and used: cmd.cpp\'s kStImage calls it, serve.cpp sends kStImage')
 # every host all-gather call names itself (an id other than the default)
 import glob
 unnamed = []
@@ -225,10 +237,14 @@ report('exch', imager_mod.exchange_fillers(100, 0, 100, 45) == 1 and imager_mod.
 rb = body_of(src, 'void run()')
 report('stall', 'splitpace::rot_stalled(' in rb and 'pool_waits_ = pool_waits' in rb and rb.count('++pool_waits') + rb.count('++ext_waits, ++pool_waits') + rb.count('start_waits = true, ++pool_waits') >= 4,
        'run() counts the flights put back for the pool (window, no slot, extension, start) and sets pool_waits_ and stalled_ from rot_stalled')
-report('stall', 'stalled_' in body_of(src, 'void imager_tick()'), 'imager_tick\'s idle_ok names stalled_')
-report('stall', 'pool_waiter(' in body_of(src, 'bool imager_aged(') and 'pool_waiter(' in body_of(src, 'void ride_split('), 'imager_aged and ride_split call pool_waiter')
-rides = re.findall(r'auto ride = \[&\]\(uint32_t ctl\) \{(.*?)\n  \};', cmdsrc, re.S)
-report('watch', len(rides) == 4 and all(r.count('wd.started = now_s()') >= 2 and 'split_ride_run' in r and 'wd.started = 0' in r for r in rides), 'each of the four ride lambdas sets wd.started around the ride (%d lambdas)' % len(rides))
+report('stall', 'stalled_' in body_of(src, IMAGER_TICK), 'imager_tick\'s idle_ok names stalled_')
+report('stall', 'pool_waiter(' in body_of(src, 'bool imager_aged('), 'imager_aged calls pool_waiter')
+report('watch', 'ride_split(' not in src and 'ride_watch(' not in src, 'serve.cpp has no ride_split( or ride_watch(: %d and %d hits' % (src.count('ride_split('), src.count('ride_watch(')))
+pace = open(os.path.join(HERE, '..', 'split_pace.h'), errors='replace').read()
+rd = body_of(pace, 'inline bool ride_due(')
+report('watch', re.search(r'#else\s*(?:\(void\)[^\n]*\n\s*)?return false;\s*#endif', rd) is not None and '#ifdef PICO_RIDES' in rd, 'split_pace.h ride_due returns false unless built with -DPICO_RIDES')
+rw = it[ride:]
+report('watch', re.search(r'wd_\.started = now_s\(\);[^\n]*\n\s*apply_ops\(m_, c\);\s*wd_\.started = 0;', rw) is not None, 'the ride command is watched as a step is: wd_.started is set before apply_ops and cleared after it')
 qsrc = open(os.path.join(HERE, '..', '..', 'model', 'quarter.cu'), errors='replace').read()
 wb = body_of(qsrc, 'int warm(')
 launched = set(re.findall(r'(\w+)<<<', qsrc))
@@ -420,11 +436,12 @@ if _os.path.exists('/tmp/split_test.earlier4.py'):
 ilb = body_of(src, 'void il_pass()')
 report('pfwait', 'pf_start_waits(' in ilb and 'pf_waits_ =' in ilb and ilb.count('start_waited = true') >= 2, 'il_pass sets pf_waits_ from pf_start_waits and both Waits answers set start_waited')
 rb2 = body_of(src, 'void run()')
-report('pfwait', 'rot_stalled(' in rb2 and 'pf_reading()' in rb2[rb2.index('rot_stalled('):rb2.index('rot_stalled(') + 120] and '!pfq_.empty()' not in rb2[rb2.index('stalled_ = splitpace::rot_stalled('):rb2.index('stalled_ = splitpace::rot_stalled(') + 120],
-       'run()\'s rot_stalled names pf_reading() and not !pfq_.empty()')
-itb = body_of(src, 'void imager_tick()')
+rs = rb2[rb2.index('stalled_ = splitpace::rot_stalled('):rb2.index('stalled_ = splitpace::rot_stalled(') + 120]
+report('pfwait', 'rot_stalled(' in rb2 and 'pf_computing()' in rs and '!pfq_.empty()' not in rs and 'pf_reading()' not in rs,
+       'run()\'s rot_stalled names pf_computing() (a reader that waits for pixels or room is not one) and not !pfq_.empty()')
+itb = body_of(src, IMAGER_TICK)
 report('pfwait', 'pfq_busy(' in itb and 'all_wait(' in itb, 'imager_tick names pfq_busy( and all_wait(')
-report('pfwait', 'pf_waits_' in body_of(src, 'bool imager_aged(') and 'pf_waits_' in body_of(src, 'void ride_split('), 'imager_aged and ride_split pass pf_waits_ to pool_waiter')
+report('pfwait', 'pf_waits_' in body_of(src, 'bool imager_aged('), 'imager_aged passes pf_waits_ to pool_waiter (there is no ride_split: no ride between two steps)')
 report('pfwait', 'reader_wait(!rot_.empty()' in itb, 'reader_wait( is called with !rot_.empty() (the prompt is in flying_: the counter could never rise)')
 # the tests' own instrument: a gap counts only when it BEGAN inside the window
 dd = imager_mod.Decoders.__new__(imager_mod.Decoders)
@@ -501,7 +518,9 @@ cc = cbb[cbb.index('if (Io::cancelled(f.rq))'):cbb.index('const int32_t t = o.ro
 report('cancel', 'done(f.rq, fe::kCancelled' in cc and 'f.done_sent = true' in cc and 'ended[k] = 1' in cc and 'pause_wanted(true, true)' in cc,
        'the batch callback\'s cancel branch sends the DONE at once (kCancelled, done_sent, ended[k]) and asks the pause check as an end')
 pk = body_of(src, 'int pick_slot(')
-report('endedslot', 'slot_free_for_arrival(' in pk and src.count('run_ended_.insert(') == 2 and 'run_ended_.clear()' in src, 'pick_slot asks slot_free_for_arrival; both mid-run ends (stop/length and cancel) record their session; the run\'s end clears it')
+sent, rec = cbb.count('f.done_sent = true'), cbb.count('run_ended_.insert(')
+report('endedslot', 'slot_free_for_arrival(' in pk and sent == rec >= 3 and src.count('run_ended_.insert(') == rec and 'run_ended_.clear()' in src,
+       'pick_slot asks slot_free_for_arrival; each of the %d mid-run ends of the batch callback that sends its DONE at once (cancel, no token, stop/length) records its session (%d records); the run\'s end clears it' % (sent, rec))
 # the readers on the recorded journals
 _R = JOURNALS
 _exch = os.path.join(_R, 'exch-journal.txt')
@@ -572,8 +591,9 @@ report('ext8', 'reclaim::ext_standstill(' in rb8 and 'reclaim::ext_blocks(left)'
 rb8p = body_of(src, 'bool park_flight(')
 report('ext8', 'kStPark' in rb8p and 'kStSave' in rb8p and 'parked at %zu tokens, %zu of them its reply: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD' in rb8p and 'slot_[s] = 0' in rb8p,
        'park_flight saves the turn, issues kStPark, lets the slot go and says the `parked` line')
-report('ext8', 'goes on from the SSD at %zu tokens, %zu of them its reply (parked %.1f s)' in rb8 and 'sleep_for(std::chrono::milliseconds(20))' in rb8 and 'pool_waits > 0 && pfq_.empty()' in rb8,
-       'the `goes on from the SSD` line, and the 20 ms rest after any pool wait that took the pass')
+rest = 'if (fl.empty() && pool_waits > 0 && (pfq_.empty() || (pf_room_waits() && !pf_computing()))) std::this_thread::sleep_for(std::chrono::milliseconds(20));'
+report('ext8', 'goes on from the SSD at %zu tokens, %zu of them its reply (parked %.1f s)' in rb8 and rest in rb8,
+       'the `goes on from the SSD` line, and the 20 ms rest after any pool wait that took the pass, while no prompt is queued or the begun one waits for room and computes nothing')
 report('ext8', "def cmd_ext(" in open(FILE, errors='replace').read() and "'ext'" in open(FILE, errors='replace').read(), 'split_test.py has the row ext')
 if os.path.exists('/tmp/split_test.earlier12.py'):
     report('ext8', 'cmd_ext' not in open('/tmp/split_test.earlier12.py', errors='replace').read(), 'control: the file as it was has no row ext (RED)')
@@ -632,14 +652,20 @@ pl = imager_mod.POOL_LINE.findall('serve: req 4 pool: 688 chunk numbers; stored 
 report('extsize2', pl == [('4', '688', '0', '440', '8')], 'POOL_LINE reads `req 4 pool:` (688, stored 0, lines 440, free 8): %s' % pl)
 # the engine prints a request's `pool:` line as it ends, beside its DONE: the premise waits for the fourth line before it judges
 # (a recorded run judged req 3's line: req 4's stood in the journal 22:50:22.154, the instant its DONE came back)
-def ext_waits_for_four(src):
+WAIT_LINE = 'while not any(int(m[0]) == rid_last for m in POOL_LINE.findall(log.text(0)))'
+
+
+def ext_waits_for_last(src):
     c = src[src.index('def cmd_ext('):src.index('def cmd_imager(')]
-    w = c.find('len(POOL_LINE.findall(log.text(0))) < 4')
-    return w >= 0 and w < c.index('txt = log.text(0)')
-report('extwait', ext_waits_for_four(open(FILE, errors='replace').read()), 'cmd_ext waits for four `pool:` lines in the log before it reads the premise')
+    w, r = c.find(WAIT_LINE), c.find('txt = log.text(0)')
+    return 0 <= w < r and 'time.sleep(' in c[w:r] and 'pls = [m for m in POOL_LINE.findall(txt) if int(m[0]) == rid_last]' in c
+ext_text = open(FILE, errors='replace').read()
+report('extwait', ext_waits_for_last(ext_text), 'cmd_ext waits for the last request\'s own `pool:` line before it reads the premise, and judges that line')
+report('extwait', not ext_waits_for_last(ext_text.replace(WAIT_LINE, 'while False')), 'control: without the wait the check fails (the premise is read at once)')
+report('extwait', not ext_waits_for_last(ext_text.replace('if int(m[0]) == rid_last]', 'if True]')), 'control: judging the last line of any request fails')
 _run = os.path.join(os.path.dirname(os.path.abspath(FILE)), 'split_test.py.earlier')
 if os.path.exists(_run):
-    report('extwait', not ext_waits_for_four(open(_run, errors='replace').read()), 'control: the earlier version reads the premise at once (RED)')
+    report('extwait', not ext_waits_for_last(open(_run, errors='replace').read()), 'control: the earlier version reads the premise at once (RED)')
 # row ext's journal checks: the engine's lines of one standstill with a park, each count read in its place
 BUG_W = 'serve: BUG: every flight waits for an extension (4 flights)'
 ENDS_W = 'serve: req 8 ends at 8858 tokens (length): every request that holds memory waits to grow and nothing can be freed (4 requests, 688 numbers in the pool)'

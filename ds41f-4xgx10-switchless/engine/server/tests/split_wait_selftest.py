@@ -3,7 +3,9 @@
 give the pieces split once a second, on a clock that jumps on every pump.
   rise     0 x6, 64, 128 x4: with rise_from=0 the wait returns the 128 record, not the quiet before the split began
   never    the count never rises: NotReached when `seconds` have passed
-  python3 split_wait_selftest.py [FILE]     FILE is the split_test.py to check (default: the one beside this file)
+  kick     the kick comes once, 2 s after the start, and the split is then waited for
+  imaged   the count never rises but the conversation is imaged and not marked: NotReached that names it
+           (with an image job pending it waits for `seconds`)
 """
 import importlib.util
 import inspect
@@ -31,9 +33,11 @@ class Clock:
 
 
 class Fake:
-    """the Decoders' pump and poll_stats as the wait uses them: each pump moves the clock to its deadline, each poll answers the next record"""
-    def __init__(self, clock, counts):
+    """the Decoders' pump and poll_stats as the wait uses them: a pump moves the clock to its deadline,
+    a poll answers the next record (pieces split, clean numbers, image jobs pending, free numbers)."""
+    def __init__(self, clock, counts, clean=0, pending=0, free=8245):
         self.clock, self.counts, self.i = clock, list(counts), 0
+        self.clean, self.pending, self.free = clean, pending, free
 
     def pump(self, until, *a):
         self.clock.t = max(self.clock.t, until)
@@ -41,7 +45,7 @@ class Fake:
     def poll_stats(self):
         c = self.counts[min(self.i, len(self.counts) - 1)]
         self.i += 1
-        return {'split_pieces_total': c}
+        return {'split_pieces_total': c, 'clean_numbers': self.clean, 'image_pending': self.pending, 'pool_free': self.free}
 
 
 def load():
@@ -96,9 +100,49 @@ def case_kick(mod):
     report('kick', len(kicked) == 1 and kicked[0] >= 2.0 and s['split_pieces_total'] == 64, 'the kick came once, %.0f s after the start, and the split was then waited for' % (kicked[0] if kicked else -1))
 
 
+def case_imaged(mod):
+    clock = Clock()
+    mod.time = clock
+    d = Fake(clock, [0], clean=346, pending=0)
+    try:
+        wait(mod, d, 120)
+        report('imaged', False, 'returned for a count that never rose')
+    except mod.NotReached as x:
+        report('imaged', 5 <= clock.t <= 20 and 'imaged' in str(x) and '346 clean numbers' in str(x), 'NotReached at %.0f s (seconds 120) naming the imaged conversation: %s' % (clock.t, str(x)[:70]))
+    except Exception as x:
+        report('imaged', False, 'raised %s: %s' % (type(x).__name__, x))
+    clock = Clock()
+    mod.time = clock
+    d = Fake(clock, [0], clean=346, pending=2)
+    try:
+        wait(mod, d, 120)
+        report('imaged', False, 'returned for a count that never rose')
+    except mod.NotReached as x:
+        report('imaged', clock.t >= 119 and 'imaged' not in str(x), 'with 2 image jobs pending: NotReached only at %.0f s (seconds 120): %s' % (clock.t, str(x)[:50]))
+    except Exception as x:
+        report('imaged', False, 'raised %s: %s' % (type(x).__name__, x))
+    clock = Clock()
+    mod.time = clock
+    d = Fake(clock, [0], clean=1, pending=0)
+    real_poll = d.poll_stats
+
+    def moving():
+        d.clean += 1
+        return real_poll()
+    d.poll_stats = moving
+    try:
+        wait(mod, d, 60)
+        report('imaged', False, 'returned for a count that never rose')
+    except mod.NotReached as x:
+        report('imaged', clock.t >= 59 and 'imaged' not in str(x), 'clean numbers still rising: NotReached only at %.0f s (seconds 60)' % clock.t)
+    except Exception as x:
+        report('imaged', False, 'raised %s: %s' % (type(x).__name__, x))
+
+
 m = load()
 case_kick(load())
 case_rise(m)
 case_never(load())
+case_imaged(load())
 print('FAILED' if fails else 'all passed')
 sys.exit(1 if fails else 0)

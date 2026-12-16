@@ -13,6 +13,7 @@ with `deploy/` or `tools/bench/`. Each test's own header says more, including it
 | **Four Sparks, engine stopped** | all four Sparks, the engine stopped | Run through `engine/comm/run4.sh` (every rank runs the same command) or as the test's header says. |
 | **Engine socket** | the four Sparks with the engine running | `engine/server/tests/engine-test.sh BIN "ENGINE ARGS" NAME.py [args]` starts the installed units with a test binary and settings (its own `--disk-tag`, no kept sessions), stops the front-end (the engine serves one front-end connection at a time), runs the test against rank 0's socket and restores nothing; its header says how to serve again. Or by hand: `python3 engine/server/tests/NAME.py --socket <rank 0's socket> --tokens <tokens.npy>`. The tests' token file is `~/dsgb10/testdata/tokens.npy` by default, made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. |
 | **Front-end HTTP** | a running front-end | Against `dsfront serve` with the engine, or with `dsfront mock-engine` where the test says so. |
+| **Source scans** | Python, no GPU | `engine/server/tests/selftests.sh`: the eight scans and self-tests below, seconds; exit 0 all pass. |
 | **CPU unit tests** | Python, no GPU | `python3 -m unittest discover -s tools/vision -p 'test_*.py' -v` (some need Pillow, PyAV, numpy or torch on the CPU, as each header says). |
 | **Front-end unit tests** | Rust toolchain | `(cd frontend && cargo test --release)`. |
 
@@ -77,9 +78,16 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 
 The source-reading rows of `preload_test` and `wiring_test` are held by `preload_mutations.sh` and `serve_wiring_mutations.sh`: each puts a defect into a copy of the tree and requires the test to fail on it (run both after any change to those rows).
 
-Source scans and self-tests of the GPU tests' own judgement (Python, no GPU): `hot_path_selftest.py` (what stands on a request's
-path in `serve.cpp`, `cmd.cpp`, `cmd.h`), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,
-`s2t_selftest.py`, `split_return_selftest.py`, `split_wait_selftest.py`, `pmirror_ab_log_test.py`.
+Source scans and self-tests of the GPU tests' own judgement (Python, no GPU, seconds): `hot_path_selftest.py` (what stands on a request's
+path in `serve.cpp`, `cmd.cpp`, `cmd.h`: nothing but the turn rule's clock reads in a step's callbacks, one `step()` as the last statement
+of each loop's turn, no ride between two steps), `lease_pump_selftest.py`, `lease_stage_selftest.py`, `pull_conn_selftest.py`,
+`s2t_selftest.py` (the engram hand-over test's and the image store test's checks against simulated engines, the number of rows a store number
+holds read from `model/img_rows.h`), `split_return_selftest.py` (the split test's judgement of a return from the SSD, and the source rows of the
+writer's rules: quiet passes, no ride between a prompt's chunks, the stall, the parked requests), `split_wait_selftest.py`,
+`pmirror_ab_log_test.py`. Each reads engine sources or the GPU test beside it, so a change there can leave one stale while every build and
+host test stays green: `engine/server/tests/selftests.sh` runs all of them (a `*_selftest.py` added there is run without being listed) and
+exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`, `split_pace.h`, `model/img_rows.h`, `split_test.py` or
+`image_store_test.py`.
 
 ### Model, store and memory (`engine/model/tests`, `engine/build/model/`)
 
@@ -265,6 +273,7 @@ the four ranks' store traces of one run agree; `coverage`: the entry and answer 
 |---|---|
 | `vit_engine_test.py` | The encoder in the engine: rows read back from every rank, the scheduler's units beside decoding sessions, the work area. |
 | `image_store_test.py` | A request's image rows are store chunks: taken once, read by every later piece, given back at every end. |
+| `image_park_test.py` | An image conversation parked on the SSD in the middle of its reply comes back and ends with the reply it gives alone, log-probabilities included. |
 | `pull_store_test.py` | A pulling request's image rows in the store. |
 | `pull_serve_test.py` | Pulled images: bit equality beside decoders, a frozen encoder that must not stall the decoders, the 600-image reference, a decoder cancelled mid-read. |
 | `lease_serve_test.py` | Image memory lent per request on an engine with `--leases`. |
