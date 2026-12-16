@@ -1,6 +1,6 @@
 """Compare two golden runs' next-token distributions (logits_full) position by position.
 
-  cmp_runs.py <run_a> <run_b>   (a = reference)
+  cmp_runs.py <run_a> <run_b> [--top 5]   (a = reference)
 """
 import argparse
 import json
@@ -9,16 +9,23 @@ import numpy as np
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description="Compare two golden runs' next-token distributions position by position."
     )
-    p.add_argument("run_a", help="reference run directory (contains manifest.json, logits_full.npy)")
-    p.add_argument("run_b", help="run directory to compare against the reference")
-    p.add_argument(
-        "--top", type=int, default=5,
-        help="number of top tokens used for the |d logprob| spread (default: 5)",
+    parser.add_argument("run_a", help="reference run directory")
+    parser.add_argument("run_b", help="run directory to compare against the reference")
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        help="number of top tokens to report |d logprob| over (default: 5)",
     )
-    return p.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def lsm(x):
+    m = x.max(-1, keepdims=True)
+    return x - (m + np.log(np.exp(x - m).sum(-1, keepdims=True)))
 
 
 def load_run(run_dir):
@@ -27,18 +34,13 @@ def load_run(run_dir):
     return manifest, logits
 
 
-def log_softmax(x):
-    m = x.max(-1, keepdims=True)
-    return x - (m + np.log(np.exp(x - m).sum(-1, keepdims=True)))
-
-
-def compare_rows(la, lb, rows, first, top):
-    """Compare positions `rows` (absolute indices into the full run) and return stats."""
-    agree, d5, kl, clear, near = 0, [], [], [], 0
+def compare_range(label, lo, L, first, la, lb, top):
+    agree, d_top, kl, clear, near = 0, [], [], [], 0
+    rows = list(range(lo, L - 1))
     for p in rows:
         a, b = la[p - first], lb[p - first]
         oa, ob = np.argsort(-a)[:top], np.argsort(-b)[:2]
-        d5.extend(np.abs(b[oa] - a[oa]))
+        d_top.extend(np.abs(b[oa] - a[oa]))
         pa = np.exp(a)
         kl.append(float((pa * (a - b)).sum()))
         if oa[0] == ob[0]:
@@ -49,45 +51,31 @@ def compare_rows(la, lb, rows, first, top):
                 clear.append((p, int(oa[0]), int(ob[0]), round(float(ma_), 3), round(float(mb_), 3)))
             else:
                 near += 1
-    d5 = np.array(d5)
-    return {
-        "n_rows": len(rows),
-        "agree": agree,
-        "d5": d5,
-        "kl": kl,
-        "clear": clear,
-        "near": near,
-    }
-
-
-def print_stats(label, stats, top):
-    d5, kl = stats["d5"], stats["kl"]
-    n_rows = stats["n_rows"]
-    print(f"{label}: {n_rows} rows, argmax agree {stats['agree']}/{n_rows} (near-tie flips "
-          f"{stats['near']}, clear flips {len(stats['clear'])}); |d logprob| over a's top-{top}: "
-          f"mean {d5.mean():.4f} median {np.median(d5):.4f} p95 {np.percentile(d5, 95):.4f} "
-          f"max {d5.max():.4f}; KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}")
-    for c in stats["clear"]:
+    d_top = np.array(d_top)
+    print(f"{label}: {len(rows)} rows, argmax agree {agree}/{len(rows)} (near-tie flips {near}, "
+          f"clear flips {len(clear)}); |d logprob| over a's top-{top}: mean {d_top.mean():.4f} median "
+          f"{np.median(d_top):.4f} p95 {np.percentile(d_top, 95):.4f} max {d_top.max():.4f}; "
+          f"KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}")
+    for c in clear:
         print("  clear flip (pos, a_top, b_top, a_margin, b_margin):", c)
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    top = args.top
-
-    ma, A = load_run(args.run_a)
-    _, B = load_run(args.run_b)
-
+def compare_runs(a_dir, b_dir, top=5):
+    ma, A = load_run(a_dir)
+    _, B = load_run(b_dir)
     n = min(len(A), len(B))
     A, B = A[-n:], B[-n:]
     L, n_prompt = ma["L"], ma["n_prompt"]
     first = L - n
 
-    la, lb = log_softmax(A), log_softmax(B)
+    la, lb = lsm(A), lsm(B)
     for label, lo in (("all positions", first), ("completion positions", max(first, n_prompt - 1))):
-        rows = list(range(lo, L - 1))
-        stats = compare_rows(la, lb, rows, first, top)
-        print_stats(label, stats, top)
+        compare_range(label, lo, L, first, la, lb, top)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    compare_runs(args.run_a, args.run_b, top=args.top)
 
 
 if __name__ == "__main__":

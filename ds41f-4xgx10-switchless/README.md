@@ -20,7 +20,9 @@ reflects it. Since 2026-10-18 11:56 production serves
 update with the same architecture, config, tokenizer and tensors and new values in every shard, the Engram tables
 included. Its rank files and Engram shards are cut with the same tools, and dsfront renders its chat format through DeepSeek's
 deepseek-recipe on every route, with no option.
-The served name is unchanged.
+This repository now serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at `1589ebaa`, with the
+same architecture, config and tensor shapes as 1017 and new values in every shard; its served name is `deepseek-v4.1-flash-1214`, and the 1017 names still
+answer ([CHANGES](../CHANGES.md)).
 Since 2026-10-13 the figures to publish are measured on deepseek-ai's official checkpoint,
 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) at `fb2764a5`: "Where it stands"
 below, with the SGLang kit measured on the same checkpoint the same day, and the reference hashes
@@ -237,11 +239,11 @@ them). A job through ring.sh or run4.sh borrows the ring once the service has ha
 
 **7. Use it.** dsfront serves OpenAI's chat completions (`POST /v1/chat/completions`) and Responses
 (`POST /v1/responses`), Anthropic's Messages (`POST /v1/messages`, with `/v1/messages/count_tokens`), `GET /v1/models` and
-`GET /health`, under the name `--model-name` gives (`deepseek-v4.1-flash-1017` by default) and under that name with `-ablit`
+`GET /health`, under the name `--model-name` gives (`deepseek-v4.1-flash-1214` by default) and under that name with `-ablit`
 added, which runs the request on the abliterated weights path (`--no-ablit-alias` serves the plain name only). All three
 routes render the prompt and read the reply with DeepSeek's own
 [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, vendored with the fixes listed in
-`frontend/vendor/deepseek-recipe/PATCHES.md`; so a request means what it means on DeepSeek's API, and text a client sends
+`frontend/vendor/deepseek-recipe/PATCHES.md` and `frontend/vendor/deepseek-recipe-encoding/PATCHES.md`; so a request means what it means on DeepSeek's API, and text a client sends
 that spells a template token (`</think>`, `<｜User｜>`) stays text.
 Thinking is on when a request does not say (`--no-thinking` turns that default off). Every explicit off-switch wins:
 `"thinking": {"type": "disabled"}` or `false`, `chat_template_kwargs` `{"thinking": false}` or `{"enable_thinking": false}`,
@@ -253,7 +255,12 @@ no effort gets deepseek-recipe's default (`high`). Reasoning comes back in `reas
 Tool calls stream as they are written. A call the length limit cuts is sent as it was cut, its arguments incomplete, and the
 reply ends `length` / `max_tokens` / incomplete, as OpenAI's and Anthropic's APIs do. A call the model writes so that it
 cannot be read is an error on Messages and Responses (500 whole, an error event streamed), never input `{}`; chat completions
-send its arguments as written, which do not parse. A prompt longer than the window is a 400 that says, in Anthropic's words,
+send its arguments as written, which do not parse. The model may write several calls in one reply (DeepSeek-V4.1-Flash-1214 does, to
+save round trips): they come back as several calls, in the order written, on every route. A request that turns that off, OpenAI's
+`parallel_tool_calls: false` (chat and Responses) or Anthropic's `tool_choice.disable_parallel_tool_use: true` (DeepSeek's own API
+ignores both), gets the first call only: zero or one under OpenAI's and Anthropic's `auto`, exactly one under Anthropic's `any` and
+`tool`; the usage still counts every token the engine generated, and the Responses object says `parallel_tool_calls: false`. The default
+is parallel. A prompt longer than the window is a 400 that says, in Anthropic's words,
 "prompt is too long: N tokens > M maximum" (Claude Code compacts on it). A request the engine will not run gets its HTTP status
 streamed too (400, or 503 with `Retry-After` for one it may run later): a stream's headers wait up to a second for the engine's
 first answer, and a request that waits longer opens its stream then. Sampling defaults to temperature 1.0 and top-p 1.0
@@ -263,7 +270,7 @@ With no session id, a request that extends an earlier one's messages resumes fro
 `usage.prompt_tokens_details.cached_tokens` (`cache_read_input_tokens` on Messages) counts the prompt tokens reused. For pi (0.84.3 here), put
 [bench/piturn/models.json](bench/piturn/models.json)'s `dsgb10` provider in `~/.pi/agent/models.json`
 with the service's `baseUrl` and the served name as its model's `id`, then run
-`DSGB10_DEV_KEY=$(cat ~/api-key) pi --provider dsgb10 --model deepseek-v4.1-flash-1017`.
+`DSGB10_DEV_KEY=$(cat ~/api-key) pi --provider dsgb10 --model deepseek-v4.1-flash-1214`.
 
 **8. Check a build:**
 

@@ -8,7 +8,6 @@
 #   engine/server/run4.sh stop                               # stop every rank (rank 0 first)
 #   WRAP="nsys profile ..." engine/server/run4.sh ...        # rank 0 under a wrapper (a profiler);
 #                                                            # WRAP_RANK=r wraps rank r instead
-# W1, W2 and W3 in the environment override the workers' addresses from the fleet file.
 # Runs take the ring lock (the fleet's RING_LOCK on rank 0, /data/dsgb10/ring.lock here; who holds it:
 # ring.owner) and wait for it up to LOCK_WAIT seconds (default 7200): a second run would kill the first
 # one's ranks and overwrite its binaries. Set OWNER to say who is running. The service lends the ring to

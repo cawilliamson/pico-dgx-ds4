@@ -20,8 +20,7 @@ NAME=dsgb10_rank
 BIN=${BIN:-$(dirname "$0")/../build/server/$NAME}
 T=${TIMEOUT:-3600}
 . "$(dirname "$0")/ringlock.sh"  # the fleet file (fleet.sh) and the ring lock
-# ranks 1, 2, 3; W1, W2, W3 in the environment override the fleet file's addresses
-W1=${W1:-$FLEET_RANK1_SSH} W2=${W2:-$FLEET_RANK2_SSH} W3=${W3:-$FLEET_RANK3_SSH}
+W1=${W1:-$FLEET_RANK1_SSH} W2=${W2:-$FLEET_RANK2_SSH} W3=${W3:-$FLEET_RANK3_SSH}  # ranks 1, 2, 3
 # the binaries' and the logs' directories as written, for the workers' shells (a leading ~/ is theirs);
 # here, expanded
 BD=$FLEET_BIN_DIR LD=$FLEET_LOG_DIR

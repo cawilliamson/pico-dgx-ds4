@@ -1,13 +1,13 @@
-<h1 align="center">DeepSeek-V4.1-Flash on four DGX Sparks</h1>
+<h1 align="center">DeepSeek-V4.1-Flash-1214 on four DGX Sparks</h1>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 28.7M tokens, Prompt Processing up to 11,021 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
+    <img src="assets/header-light.svg" width="100%" alt="Headline measurements: context up to 4M tokens, a KV cache of 33.8M tokens, Prompt Processing up to 11,492 t/s, Token Generation for one to 32 users. The same figures are in the Measured results table.">
   </picture>
 </p>
 
-An inference server for [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) on four
+An inference server for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four
 NVIDIA GB10 machines (DGX Spark class), tensor parallel over all four and linked by their ConnectX-7 ports. It serves OpenAI's
 Chat Completions and Responses APIs and Anthropic's Messages API, with contexts up to 4M tokens, images and video, and a
 dashboard for watching and tuning the engine.
@@ -52,8 +52,8 @@ deploy all three. The engine builds on [pico-dgx-ds4](https://github.com/Picom-c
 
 ## Measured results
 
-Four Dell Pro Max GB10 systems on one switch, GPU clock limited to 2,200 MHz, the served settings, the dashboard open, each test
-from a clean boot of all four. Client: [`tools/bench/bench.py`](tools/bench/bench.py) with `BENCH_SEED`, so every run and build
+Four Dell Pro Max GB10 systems on one switch, GPU clock limited to 2,200 MHz, DeepSeek-V4.1-Flash-1214, the served settings with
+`--pool-free-gib 3`, each column after a clean boot of all four. Client: [`tools/bench/bench.py`](tools/bench/bench.py) with `BENCH_SEED`, so every run and build
 sends the same prompts, each with its own prefix, so no cache helps. Each test is warmed once by itself, then the median of 3
 measured runs is reported (one user: the median of 27 chat and 27 code requests). Replies are 1-2K tokens. With several users, TG
 counts the tokens generated while every user is generating. PP is a cold prompt processed alone. "Copies" is 3 code prompts
@@ -65,32 +65,33 @@ its steps. It is not recommended. One user is the same either way.
 
 | Test | Exact | Lossy |
 |---|---|---|
-| One user, TG (t/s) | chat 84.2, code 147.6 | the same |
-| 12 users, code, TG total | 382.3 | |
-| 16 users, TG total | chat 276.4, code 418.7, copies 460.2 | 319.4, 494.2, 552.9 |
-| 24 users, code, TG total | 494.7 | |
-| 32 users, TG total | chat 365.9, code 528.3, copies 573.6 | 419.3, 611.5, 668.0 |
-| One cold prompt, PP | 28K tokens in 2.8 s (10,203 t/s); 119K in 11.0 s (10,893); 228K in 20.7 s (11,021); 464K in 43.0 s (10,788); 778K in 74.5 s (10,447) | |
-| A cold prompt of about 170K tokens beside 4 decoders | first token 43.3 s; decoders' longest silence 0.62 s; short prompts' first token 0.58 s median | |
-| A cold prompt of about 785K tokens beside 4 decoders | first token 129.1 s | |
-| The 170K prompt beside 16 decoders (median of 3) | first token 85.4 s; decoders' longest silence 0.57 s; short prompts' first token 0.66 s median | |
-| Agent edit sessions | 121.2 t/s thinking high, 127.6 thinking off; 66 of 72 tasks passed in each | |
-| Exact replies | 17, 24 and 32 sessions alone, then together: every text equal, 0 differing positions | |
+| One user, TG (t/s) | chat 86.5, code 150.8 | the same |
+| 12 users, code, TG total | 391.6 | |
+| 16 users, TG total | chat 281.2, code 438.8, copies 477.8 | 322.5, 511.1, 562.5 |
+| 24 users, code, TG total | 508.7 | |
+| 32 users, TG total | chat 367.3, code 539.3, copies 592.8 | 421.7, 623.6, 675.5 |
+| One cold prompt, PP | 28K tokens in 2.6 s (10,953 t/s); 118K in 10.2 s (11,492); 236K in 20.5 s (11,479); 462K in 40.8 s (11,318); 776K in 70.9 s (10,940) | |
+| A cold prompt of about 170K tokens beside 4 decoders | first token 38.2 s; decoders' longest silence 0.52 s; short prompts' first token 0.5 s median | |
+| A cold prompt of about 785K tokens beside 4 decoders | first token 130.8 s | |
+| The 170K prompt beside 16 decoders (median of 3) | first token 45.4 s; decoders' longest silence 0.48 s; short prompts' first token 0.49 s median | |
+| Agent edit sessions | 128.0 t/s thinking high (66 of 72 tasks passed), 136.2 thinking off (66 of 72) | |
+| Exact replies † | 17, 24 and 32 sessions alone, then together: every text equal, 0 differing positions | |
 
-Long contexts, through the front-end, one conversation, a cold prompt of Python source, then 256 tokens of greedy output:
+† Measured on the previous checkpoint, DeepSeek-V4.1-Flash-1017, which has the same architecture and size.
 
-| Prompt | Window | PP, cold | TG after it |
+Long contexts, through the front-end, one conversation after a clean boot: a cold prompt of Python source, then the one-user chat
+and code prompts above sent as follow-ups (TG: the median of 9 replies of each kind):
+
+| Prompt | Window | PP, cold | TG after it, chat / code |
 |---|---|---|---|
-| 1M tokens | 1M | 98.1 s (10,196 t/s) | 114.6 t/s |
-| 2.05M tokens | 2M | 225.4 s (9,096 t/s) | 103.9 t/s |
-| 4.15M tokens | 4M | 553.0 s (7,504 t/s) | 97.4 t/s |
+| 1M tokens | 1M | 93.7 s (10,668 t/s) | 84.3 / 155.0 t/s |
+| 2.05M tokens | 2M | 217.0 s (9,447 t/s) | 84.7 / 152.2 t/s |
+| 4.15M tokens | 4M | 535.2 s (7,754 t/s) | 83.5 / 147.2 t/s |
 
-Capacity as served: 32 lines, each able to grow to the whole context; a store of 8,768 chunks of 2.78 MiB (23.81 GiB) on each
-Spark, holding 28.7M positions of KV cache.
+Capacity as served (`--pool-free-gib 3`): 32 lines, each able to grow to the whole context; a store of 10,304 chunks of 2.78 MiB
+(27.99 GiB) on each Spark, holding 33.8M positions of KV cache. With the default, `--pool-free-gib 6.3`, it holds 29.8M.
 
-The two runs' tables are [`tools/bench/readme-run-base/SUMMARY.md`](tools/bench/readme-run-base/SUMMARY.md) and
-[`tools/bench/readme-run/SUMMARY.md`](tools/bench/readme-run/SUMMARY.md) (the second holds the tests this release's
-changes reach: 16 users' copies, 24 and 32 users, the long prompts beside decoders, the agent edit sessions).
+The run's files and its whole table are in [`tools/bench/readme-run`](tools/bench/readme-run/SUMMARY.md).
 `tools/bench/summary.py RUN/exact RUN/lossy-moe-reroute` rebuilds a run's table from its outputs, and
 [`tools/bench/readme-bench.sh`](tools/bench/readme-bench.sh) takes the same measurements on your Sparks. The run-to-run spread of
 these benches is 4-5 % between two boots. Results of individual features are in [How it works](#how-it-works) and the pages
@@ -104,8 +105,8 @@ under [`docs/`](docs/README.md).
 - **One 200G switch** forwarding RoCE v2 with priority flow control, one cable to each Spark. Each Spark uses its port as two
   rails (`mlx5_0`, `mlx5_2`). [`NETWORK.md`](NETWORK.md) has the switch configuration, addressing, flow control and tests. The
   engine also runs on a cabled ring without a switch: leave `DSGB10_RING_DIRECT=2` out.
-- **The checkpoint**: [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) at
-  revision `1bae0e1088993b9b82de08f59de5be5a34e42170` (about 510 GB, rank 0 only). The setup cuts it into per-rank files.
+- **The checkpoint**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at
+  revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (about 510 GB, rank 0 only). The setup cuts it into per-rank files.
 - **Software**: DGX OS or Ubuntu 24.04 with NVIDIA driver 580 and CUDA 13.0, g++ 13.3 (C++20), CMake 3.28 or later, a Rust
   toolchain (the setup installs one if missing), Python 3.12, and Docker for the media worker. The measured Sparks ran DGX OS 7.6,
   kernel 7.0, driver 580.178.04. The full list is in [setup, section 1](docs/setup.md#1-what-you-need).
@@ -120,11 +121,11 @@ With the switch set up by [`NETWORK.md`](NETWORK.md), rank 0 reaching ranks 1-3 
 
    ```bash
    python3 -m venv ~/hf-cli && ~/hf-cli/bin/pip install -U huggingface_hub     # the hf command line, in a venv of its own
-   ~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
+   ~/hf-cli/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
    ```
 
    DGX OS 7 (Ubuntu 24.04) refuses `pip install` outside a venv. The download prints the folder it saved to, by default
-   `~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170`.
+   `~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522`.
 
 2. **Clone this repository on rank 0 and describe your four Sparks:**
 
@@ -151,8 +152,9 @@ missing it stops with a sentence naming the fix; a second run keeps the finished
 
 | Run | Measured on four Sparks |
 |---|---|
-| First install | about 25 minutes, most of it the weights step (about 18 minutes) |
+| First install | 22 minutes 32 seconds, 17 minutes 26 seconds of it the weights step |
 | Upgrade over an installed system (the weights kept) | 5 minutes 12 seconds, the build 1 minute 45 seconds |
+| Upgrade from a release on the previous checkpoint ([what to do first](docs/setup.md#5-the-files-each-spark-needs)) | the same as a first install: every Spark's files are cut again |
 
 On an installed system setup runs only with the engine and the front-end stopped (`systemctl --user stop pico-front pico-engine`):
 it replaces the binaries and restarts the services, so it refuses otherwise. It writes `~/dsgb10/pico.env` with the served settings
@@ -207,7 +209,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 |---|---|---|
 | `--max-ctx N` | 4194304 | The largest window. 1M, 2M and 4M open on demand. `1048576` for a 1M-only engine. |
 | `--slots N` | 32 | Lines (session slots). Up to 64; served and tested at 32. With `--big-slots 0` every line can grow to the whole context. |
-| `--pool-free-gib G` | 6.3 | Memory left to the host on every Spark, with every component outside the store at its cap. A larger G gives a smaller store. On Sparks that run only this engine, 3 measured about 6.7 GiB available at idle (6.3: about 10.0) and a store of 32.9M positions (28.7M). |
+| `--pool-free-gib G` | 6.3 | Memory left to the host on every Spark, with every component outside the store at its cap. A larger G gives a smaller store: 3 gives 33.8M positions and leaves about 5.5 GiB available at idle; 6.3 gives 29.8M and leaves about 8.8 GiB. |
 | `--front-mib N` | 840 | The front-end's memory cap. Give the engine and `dsfront serve` the same value; an engine start with `--pool-free-gib` refuses 0. |
 | `--disk-gib G` | 512 | The SSD tier's size at most. Each Spark offers its free space less 32 GiB. 0: no tier. |
 | `--keep-gib G` | 64 | Sessions a planned stop keeps (`KEEP_GIB` in `pico.env`). 0 keeps none. |
@@ -218,7 +220,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Leave out on a cabled ring. |
 | `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Never unlocked. |
 | `--thinking` / `--no-thinking` (front-end) | on | Thinking for a request that does not say. The default effort is `high`. |
-| `--max-tokens N` (front-end) | 1048576 | Output cap for a request that sets none. |
+| `--max-tokens N` (front-end) | 1048576 | The output limit of a request that names none, and the most any request gets. |
 | `--temperature T`, `--top-p P` (front-end) | 1.0, 1.0 | Sampling defaults, subject to DeepSeek's rules ([API](#api)). |
 
 ### The served defaults
@@ -265,14 +267,14 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
 |---|---|
 | `--listen ADDR:PORT` | Where it listens (127.0.0.1:18890 by default; repeat for more). `0.0.0.0` is refused. The units listen on loopback and `LAN_ADDR`, port `PORT` (8000). |
 | `--api-key-file PATH` | `/v1` and the dashboard require this key. Without it requests are not authenticated. |
-| `--tokenizer PATH` | The checkpoint's `tokenizer.json`. Required: there is no usable default. |
+| `--tokenizer PATH` | The checkpoint's `tokenizer.json` (`~/dsgb10/model/tokenizer.json`, where the setup links it). |
 | `--engine-socket PATH` | Rank 0's socket. |
 | `--table-file PATH` | The session table, kept across restarts. `--table-save-s` (30) and `--table-days` (7) need it. |
 | `--media-addr ADDR:PORT,...` | The media workers, rank 0's first. Without it image requests are refused. |
 | `--node-stats ADDR:PORT,...` | Each rank's node sampler (port 9760), for the dashboard's node health table. |
 | `--fan-tool PATH` | The fan and clock tool behind the dashboard's COOLING AND CLOCK box. |
-| `--hold-s N` | How long a request waits while the engine restarts, then a 503 with `Retry-After` (900). |
-| `--model-name NAME` | The served name (`deepseek-v4.1-flash-1017`); `NAME-ablit` is served beside it unless `--no-ablit-alias`. |
+| `--hold-s N` | How long a request waits while the engine restarts (900 s), then a 503 with `Retry-After: 60`. |
+| `--model-name NAME` | The served name (`deepseek-v4.1-flash-1214`); `NAME-ablit` is served beside it unless `--no-ablit-alias`. |
 | `--loop-repair off`, `--no-loop-guard` | Turn off Loop Repair, or the loop guard itself. |
 | `--no-prefix` | Send every prompt whole (turns off [token ids kept once](#token-ids-kept-once)). |
 
@@ -282,20 +284,23 @@ The front-end serves three APIs on one port and key, as `Authorization: Bearer K
 
 | Route | API |
 |---|---|
-| `/v1/chat/completions` | OpenAI Chat Completions, rendered with the checkpoint's chat encoding (a port of DeepSeek's `encoding.py`). |
+| `/v1/chat/completions` | OpenAI Chat Completions, streamed or whole: reasoning, tool calls, images, log-probabilities. |
 | `/v1/responses` | OpenAI Responses, streamed or whole: reasoning items, function calls, images. Stateless: each request carries the whole conversation; `previous_response_id` is ignored. |
 | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages, streamed or whole: thinking blocks, tool use and results, Claude Code's deferred tools and tool references, images. |
 | `/v1/models` | The served name and its `-ablit` variant. |
 | `/health` | `{"status": "ok"}` without the key; the full status with it. |
 | `/dashboard` | The dashboard ([Dashboard](#dashboard)). |
 
-`/v1/messages` and `/v1/responses` are converted and rendered by DeepSeek's
-[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), which also writes their streamed events. Everything else
-(sessions, prefix reuse, stop strings, the loop guard, images) is shared with the chat route. Its rendering equals the chat
-route's byte for byte on 30 request shapes, including real agent requests of 245,000 to 281,000 characters with 93 tools; the
-test `messages_render_as_chat_does` holds this for `/v1/messages`.
+All three are converted and rendered by DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, which also
+reads the model's reply back into each API's events; it is vendored with small fixes, each listed in its `PATCHES.md`. Sessions, prefix
+reuse, stop strings, the loop guard and images are shared, so a conversation costs the same whichever API it comes by.
 
-**Model names.** Any `model` value runs the served model; a name ending in `-ablit` runs the abliterated variant.
+**Tool calls.** DeepSeek-V4.1-Flash-1214 may write several calls in one reply, to save round trips. They come back as several calls, in the
+order written, on every route. A request that turns this off (`parallel_tool_calls: false` on OpenAI's APIs,
+`tool_choice.disable_parallel_tool_use: true` on Anthropic's) gets the first call only.
+
+**Model names.** `deepseek-v4.1-flash-1214-ablit`, the served name with `-ablit` added, runs the abliterated variant; any other `model`
+value runs the served model. The names of the checkpoint served before, `deepseek-v4.1-flash-1017` and its `-ablit`, still answer the same way.
 
 **Sampling.** A request that names no value gets the front-end's defaults. DeepSeek's rules for this model apply on all three
 routes: with thinking on, temperature is 1.0 and top_p at least 0.95, whatever the request names; with thinking off, top_p is
@@ -402,8 +407,8 @@ takes the key, compared in constant time as `/v1` is. A front-end started withou
 
 - The decode (TG) and prefill (PP) rates, with charts of both and a CACHE chart: the share of prompt tokens found in memory, read
   from the SSDs, and of Engram rows found, each a running rate over the last 15 minutes, with the store's fill as a level.
-- Ten engine tiles: FIRST TOKEN, GENERATED, CONTEXT CACHE, MAX CONTEXT, CONVERSATIONS, SHARED PREFIXES, ENGRAM CACHE, LENT OUT,
-  SSD CACHE and CACHE HITS.
+- Ten engine tiles: FIRST TOKEN, TOKENS IN, TOKENS OUT, CACHE HITS, CONTEXT CACHE, CONVERSATIONS, LONGEST PAUSE, MAX CONTEXT,
+  SSD CACHE and ENGRAM CACHE. Each hover says since when it counts.
 - LINES, one row per line with its phase, rate and progress, and WAITING with the reason when a request waits for memory.
 - NODE HEALTH, one row per Spark: memory (weights, work, store), temperatures, GPU, SSD wear, both rails, fans.
 - ENGINE SETTINGS, applied at once and kept until the engine restarts: the interleaved-prefill controls, SSD CACHE SIZE, FORGET
@@ -450,8 +455,8 @@ a pool of equal chunks of 2.78 MiB, made once at start and the same size on ever
   and the cap of every component outside the store (its heap, the front-end, the media worker, request frames, token ids, the
   kernel's growth), and makes the store from the rest. The Spark with the least decides, rounded down to whole groups. With every
   component at its cap a Spark keeps G free; usually it keeps more. The start prints the table and refuses, with the reason, when
-  the store cannot hold one conversation of the full window together with the Engram cache, the largest image request and the
-  largest window. `--pool-tokens N` sizes the store by positions instead.
+  the store cannot hold one conversation of the full window together with the Engram cache and the largest window. Nothing is
+  counted or kept for images: an image request takes its memory as it comes and is refused (503) when the store cannot give it. `--pool-tokens N` sizes the store by positions instead.
 - **Why it does not fragment.** Every allocation is one equal chunk, so any free chunk serves any request. A conversation's list
   maps positions to chunks anywhere in the pool, so it never needs contiguous space. Chunks are created and mapped before serving
   and never on the serving path, so captured CUDA graphs keep their addresses. Waste is at most one partly filled chunk per list.
@@ -559,7 +564,7 @@ engine: encoder beside the decoders (8 of 48 SMs, lowest priority) --> rows, a q
   the store, oldest request first. The request is admitted only on memory already held, so PP never waits for memory. The lease
   is given back when the request ends, however it ends. Each Spark's `pico-memlimit` helper raises its media worker's memory limit
   after the room is lent and lowers it before the room goes back. The encoder's work area (472 MiB a Spark) is taken at the first
-  image request and given back 30 s after the last.
+  image request and given back when the last one ends.
 - **Asked as it is reached.** The engine asks for each image as PP nears it and never stalls on one. An image not received
   within `--pull-timeout-s` (120) ends its request with an error.
 - **Image conversations.** Images are keyed by content hash and position, so a later turn with the same images processes only its
@@ -601,7 +606,9 @@ cold 200K-token prompt. Instead, a long prompt is processed in pieces between th
 - With nobody decoding, a prompt of at most `--interleave-whole-rows` (32,768) rows is processed whole; longer ones run back to
   back. Beside decoders, a lone prompt whose whole pass would exceed the gap is split into at least two pieces (a remainder of
   about 27K rows beside four sessions: their longest wait 0.66 s instead of 2.43 s, its own first token 4.3 s instead of 2.6 s).
-  Prompts that arrive together are processed whole, in order, so their users decode together in wide steps.
+  Prompts that arrive together share one budget between the decoders' steps: one that fits what is left is processed whole, one that
+  does not as far as a piece fits, the fewest rows first. So the decoders' longest wait stays within the gap in a burst too, and a newcomer's
+  reply is not paused for the others' prompts.
 - All settings change live from the dashboard. `--no-interleave` turns it off.
 
 Beside 16 decoders, a prompt of about 170K tokens got its first token 8.8 % sooner with the piece size following the measured step
@@ -613,7 +620,8 @@ decoders has the tokens and log-probabilities of its run alone. Reference and me
 
 **16,384 rows a pass.** The standing prefill buffers hold 8,192 rows. With `--prefill-rows-max 16384` the engine keeps a second,
 complete set for 16,384 rows (23 groups, about 4,065 MiB a Spark) in memory the store lends, taken at start. It is the last
-borrower to give way: it goes back only for a request that would otherwise wait for memory, and is not asked for again for 60 s,
+borrower to give way: it goes back only for a request that would otherwise wait for memory (an image request's lease or work
+areas included: no room is kept aside for images), and is not asked for again for 60 s,
 doubling up to 15 minutes if it keeps being sent back. A failed allocation on any Spark is undone on every Spark, and the engine
 does not ask again for 300 s. Outputs are bit-equal at either pass size: with the set off, on, and on with the served settings, two
 cold 150,000-token prompts of 200 tokens each equal the 8,192-row record (`bit_probe.py`). Measured against the same build without
@@ -714,14 +722,13 @@ groups (178 MiB) left the pool"; 134 MiB resident, 100 % in huge pages). Referen
 
 The weights are the checkpoint's, converted without re-quantisation, one copy of each where possible:
 
-- Gathered weights (`wq_a`, `wkv`, `wo_b`, the Engram `wkv`, the router gate) load straight into their slot of the gathered
-  buffer, and each rank checks each slot's checksum. Together with the router projection, this gives the store 0.75 GiB a rank.
+- Gathered weights (the attention's `wq_a`, `wq_b`, `wkv`, `wo_a` and `wo_b`, the Engram `wkv`, the router gate) load straight into
+  their slot of the gathered buffer (`DSGB10_ALIAS_CHECK=1` checks each slot's checksum after the load). This gives the store 0.75 GiB a rank.
 - The embedding is cut by vocabulary over the four ranks: 0.98 GiB a rank. The rank files are format version 3; the engine refuses
   another version.
-- The plain rotary table is computed in the kernels: 0.25 GiB a rank not taken.
 - The vision weights load without the loader's staging.
 
-In total about 2 GiB a Spark goes to the store instead of duplicate weights. Outputs are bit-equal and the store's digests agree
+In total about 1.7 GiB a Spark goes to the store instead of duplicate weights. Outputs are bit-equal and the store's digests agree
 on the four ranks.
 
 The prefill MoE up kernel uses a producer/consumer design (one warp moves data, four compute), the decode attention prefetches the
@@ -791,9 +798,8 @@ are in `tools/vision/`. `engine/server/tests/bit_probe.py` compares two builds o
   this and the other third-party material.
 - **DeepSeek**: DeepSeek-V4.1-Flash and its DSpark drafter; reference code and chat encoding under MIT (see [`NOTICE`](NOTICE)).
 - **[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) by DeepSeek** (MIT): the request conversion, prompt rendering
-  and reply events of `/v1/messages` and `/v1/responses`; a Rust dependency of the front-end, fetched from crates.io at build time
-  (`frontend/Cargo.toml`).
-- **[DeepSeek-V4.1-Flash-1017-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-abliterated)** by mrfakename
+  and reply events of all three APIs; vendored with its encoding crate in `frontend/vendor/`.
+- **[DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated)** by mrfakename
   (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into `tools/ablit/ablit.bin`.
 - **[dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)** by christopherowen: the fan driver and
   daemon that apply the dashboard's fan profiles on each Spark (outside this repository); `dgx-fan-fleet` is from

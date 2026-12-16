@@ -11,8 +11,8 @@ import sys
 
 import numpy as np
 
+
 def load_tokenizer():
-    """Optional tokenizer from /models, or None if it can't be loaded."""
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained("/models")

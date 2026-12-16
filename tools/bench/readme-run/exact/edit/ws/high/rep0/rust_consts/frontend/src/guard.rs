@@ -60,7 +60,6 @@ pub struct LoopGuard {
 }
 
 pub const LINE_WINDOW_TOKENS: usize = 512;
-
 pub const DEFAULT_NGRAM: usize = 32;
 pub const DEFAULT_NGRAM_MAX: usize = 256;
 pub const DEFAULT_REPEATS: usize = 4;

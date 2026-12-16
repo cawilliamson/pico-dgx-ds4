@@ -22,10 +22,7 @@ def load(name, code):
 conf, sh = load('confidence', 'f')
 acc, _ = load('accepted', 'i')
 S = sh[0]
-
-
 def survival(s):
-    """Cumulative survival S_j = prod_{i<=j} sigmoid(conf_i) for step s."""
     p, row = 1.0, []
     for j in range(5):
         p *= 1 / (1 + math.exp(-conf[s * 5 + j]))

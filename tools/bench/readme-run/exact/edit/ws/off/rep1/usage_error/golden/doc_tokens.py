@@ -6,11 +6,13 @@ checks on text the model has surely seen (stdlib source, licence texts).
 import json
 import sys
 
-from transformers import AutoTokenizer
+USAGE = "usage: doc_tokens.py SRC OUT N"
 
 if len(sys.argv) < 4:
-    print(f"usage: {sys.argv[0]} SRC OUT N", file=sys.stderr)
+    print(USAGE)
     sys.exit(2)
+
+from transformers import AutoTokenizer
 
 src, out, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 tok = AutoTokenizer.from_pretrained("/models")

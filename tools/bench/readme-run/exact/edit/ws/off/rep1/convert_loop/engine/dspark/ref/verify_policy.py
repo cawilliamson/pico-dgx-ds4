@@ -22,8 +22,6 @@ def load(name, code):
 conf, sh = load('confidence', 'f')
 acc, _ = load('accepted', 'i')
 S = sh[0]
-
-
 def survival(s):
     p, row = 1.0, []
     for j in range(5):

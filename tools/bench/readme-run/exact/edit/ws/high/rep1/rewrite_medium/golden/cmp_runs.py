@@ -1,6 +1,6 @@
 """Compare two golden runs' next-token distributions (logits_full) position by position.
 
-  cmp_runs.py <run_a> <run_b> [--top N]   (a = reference)
+  cmp_runs.py <run_a> <run_b>   (a = reference)
 """
 import argparse
 import json
@@ -9,27 +9,25 @@ import numpy as np
 
 
 def lsm(x):
-    """Log-softmax over the last axis."""
     m = x.max(-1, keepdims=True)
     return x - (m + np.log(np.exp(x - m).sum(-1, keepdims=True)))
 
 
 def load_run(run_dir):
-    """Load a run's manifest and its logits_full as float64."""
-    with open(f"{run_dir}/manifest.json") as f:
-        manifest = json.load(f)
+    manifest = json.load(open(f"{run_dir}/manifest.json"))
     logits = np.load(f"{run_dir}/logits_full.npy").astype(np.float64)
     return manifest, logits
 
 
-def align(A, B):
-    """Trim both runs to their common (most recent) length; return (A, B, n)."""
+def compare(a_dir, b_dir, top=5):
+    ma, A = load_run(a_dir)
+    _, B = load_run(b_dir)
     n = min(len(A), len(B))
-    return A[-n:], B[-n:], n
+    A, B = A[-n:], B[-n:]
+    L, n_prompt = ma["L"], ma["n_prompt"]
+    first = L - n
 
-
-def compare_positions(la, lb, first, L, n_prompt, top=5):
-    """Compare aligned log-prob rows and print per-range stats plus clear flips."""
+    la, lb = lsm(A), lsm(B)
     for label, lo in (("all positions", first), ("completion positions", max(first, n_prompt - 1))):
         agree, d5, kl, clear, near = 0, [], [], [], 0
         rows = list(range(lo, L - 1))
@@ -56,23 +54,13 @@ def compare_positions(la, lb, first, L, n_prompt, top=5):
             print("  clear flip (pos, a_top, b_top, a_margin, b_margin):", c)
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Compare two golden runs' next-token distributions.")
-    ap.add_argument("run_a", help="reference run directory")
-    ap.add_argument("run_b", help="run directory to compare against the reference")
-    ap.add_argument("--top", type=int, default=5,
-                    help="compare the reference's top-N logprobs (default: 5)")
-    args = ap.parse_args(argv)
-    if args.top < 1:
-        ap.error("--top must be >= 1")
-
-    ma, A = load_run(args.run_a)
-    _, B = load_run(args.run_b)
-    A, B, n = align(A, B)
-    L, n_prompt = ma["L"], ma["n_prompt"]
-    first = L - n
-
-    compare_positions(lsm(A), lsm(B), first, L, n_prompt, args.top)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_a", help="reference run directory")
+    parser.add_argument("run_b", help="run directory to compare")
+    parser.add_argument("--top", type=int, default=5, help="number of top tokens to compare (default: 5)")
+    args = parser.parse_args()
+    compare(args.run_a, args.run_b, top=args.top)
 
 
 if __name__ == "__main__":

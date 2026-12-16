@@ -7,24 +7,23 @@
 import argparse
 import json
 
-LO, HI = 566, 12903
-
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("src", help="input tokens json")
-    p.add_argument("out", help="output tokens json")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("src", help="input .tokens.json")
+    p.add_argument("out", help="output .tokens.json")
     p.add_argument("n", nargs="?", type=int, default=None, help="keep only the first N tokens")
-    a = p.parse_args()
+    args = p.parse_args()
 
-    with open(a.src) as f:
+    with open(args.src) as f:
         t = json.load(f)["tokens"]
-    cut = t[:LO] + t[HI:]
-    if a.n is not None:
-        cut = cut[: a.n]
-    with open(a.out, "w") as f:
-        json.dump({"tokens": cut, "n_prompt": len(cut), "text": f"long.tokens.json with tokens {LO}..{HI - 1} removed, "
-                   f"first {len(cut)}", "shift": HI - LO}, f)
+    cut = t[:566] + t[12903:]
+    if args.n is not None:
+        cut = cut[: args.n]
+    with open(args.out, "w") as f:
+        json.dump({"tokens": cut, "n_prompt": len(cut),
+                   "text": f"long.tokens.json with tokens 566..12902 removed, first {len(cut)}",
+                   "shift": 12903 - 566}, f)
     print(len(t), "->", len(cut))
 
 

@@ -19,8 +19,22 @@ def load_run(run_dir):
     return manifest, logits
 
 
-def compare_rows(la, lb, first, L, n_prompt, top):
-    for label, lo in (("all positions", first), ("completion positions", max(first, n_prompt - 1))):
+def compare_runs(a_dir, b_dir, top=5):
+    ma, A = load_run(a_dir)
+    _, B = load_run(b_dir)
+
+    n = min(len(A), len(B))
+    A, B = A[-n:], B[-n:]
+    L, n_prompt = ma["L"], ma["n_prompt"]
+    first = L - n
+
+    la, lb = lsm(A), lsm(B)
+
+    labels_and_starts = (
+        ("all positions", first),
+        ("completion positions", max(first, n_prompt - 1)),
+    )
+    for label, lo in labels_and_starts:
         agree, d5, kl, clear, near = 0, [], [], [], 0
         rows = list(range(lo, L - 1))
         for p in rows:
@@ -34,37 +48,34 @@ def compare_rows(la, lb, first, L, n_prompt, top):
             else:
                 ma_, mb_ = a[oa[0]] - a[ob[0]], b[ob[0]] - b[oa[0]]
                 if ma_ > 1.0 and mb_ > 1.0:
-                    clear.append((p, int(oa[0]), int(ob[0]), round(float(ma_), 3), round(float(mb_), 3)))
+                    clear.append(
+                        (p, int(oa[0]), int(ob[0]), round(float(ma_), 3), round(float(mb_), 3))
+                    )
                 else:
                     near += 1
         d5 = np.array(d5)
-        print(f"{label}: {len(rows)} rows, argmax agree {agree}/{len(rows)} (near-tie flips {near}, "
-              f"clear flips {len(clear)}); |d logprob| over a's top-{top}: mean {d5.mean():.4f} median "
-              f"{np.median(d5):.4f} p95 {np.percentile(d5, 95):.4f} max {d5.max():.4f}; "
-              f"KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}")
+        print(
+            f"{label}: {len(rows)} rows, argmax agree {agree}/{len(rows)} "
+            f"(near-tie flips {near}, clear flips {len(clear)}); "
+            f"|d logprob| over a's top-{top}: mean {d5.mean():.4f} median "
+            f"{np.median(d5):.4f} p95 {np.percentile(d5, 95):.4f} max {d5.max():.4f}; "
+            f"KL(a||b) mean {np.mean(kl):.5f} max {np.max(kl):.4f}"
+        )
         for c in clear:
             print("  clear flip (pos, a_top, b_top, a_margin, b_margin):", c)
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description="Compare two golden runs' next-token distributions (logits_full) position by position."
+    parser = argparse.ArgumentParser(
+        description="Compare two golden runs' next-token distributions position by position."
     )
-    ap.add_argument("run_a", help="reference run directory")
-    ap.add_argument("run_b", help="run directory to compare against the reference")
-    ap.add_argument("--top", type=int, default=5, help="number of top tokens to compare (default: 5)")
-    args = ap.parse_args()
-
-    ma, A = load_run(args.run_a)
-    _, B = load_run(args.run_b)
-
-    n = min(len(A), len(B))
-    A, B = A[-n:], B[-n:]
-    L, n_prompt = ma["L"], ma["n_prompt"]
-    first = L - n
-
-    la, lb = lsm(A), lsm(B)
-    compare_rows(la, lb, first, L, n_prompt, args.top)
+    parser.add_argument("run_a", help="reference run directory")
+    parser.add_argument("run_b", help="run directory to compare")
+    parser.add_argument(
+        "--top", type=int, default=5, help="number of top tokens for |d logprob| (default: 5)"
+    )
+    args = parser.parse_args()
+    compare_runs(args.run_a, args.run_b, top=args.top)
 
 
 if __name__ == "__main__":

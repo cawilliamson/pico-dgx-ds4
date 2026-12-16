@@ -13,7 +13,6 @@ import numpy as np
 
 
 def load_tokenizer():
-    """Load the tokenizer used to map SGLang's top-5 token bytes back to ids, or None if unavailable."""
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained("/models")
