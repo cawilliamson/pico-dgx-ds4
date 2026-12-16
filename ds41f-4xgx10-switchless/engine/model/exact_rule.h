@@ -181,8 +181,9 @@ inline int wide_disagree(const WideAgree* all, int n, char* msg, size_t len) {
                              "(every rank), never only in rank 0's environment", kAgreeEnv[i], r,
                              all[0].env[i] && all[r].env[i] ? "another value" : all[0].env[i] ? "unset on that rank" : "unset on rank 0"), 1;
     if (all[r].cf_file != all[0].cf_file)
-      return std::snprintf(msg, len, "DSGB10_CF_MLP's file is not the same on rank 0 and rank %d (%s): copy the same file to every Spark", r,
-                           all[0].cf_file && all[r].cf_file ? "other contents" : "set on one only"), 1;
+      return std::snprintf(msg, len, "DSGB10_CF_MLP's file is not the same on rank 0 and rank %d (%s; content hash %08x on rank 0, %08x on "
+                           "rank %d): a different or damaged file; copy the same file to every Spark", r,
+                           all[0].cf_file && all[r].cf_file ? "other contents" : "set on one only", all[0].cf_file, all[r].cf_file, r), 1;
 #endif
   }
 #else

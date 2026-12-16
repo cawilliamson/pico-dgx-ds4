@@ -7109,7 +7109,7 @@ class Server {
 }  // namespace
 
 int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o) {
-  if (std::max(o.prefill_rows, o.prefill_rows_max) / o.snap_every > kMaxSnaps) die("serve: more than %d snapshots per prefill chunk", kMaxSnaps);
+  if (std::max(o.prefill_rows, o.prefill_rows_max) / o.snap_every > kMaxSnaps) refuse_start("serve: more than %d snapshots per prefill chunk (--snap-every)", kMaxSnaps);
   signal(SIGPIPE, SIG_IGN);
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);

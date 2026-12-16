@@ -491,6 +491,8 @@ struct Args {
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
 };
 
+// A bad argument or setting refuses the start (refuse_start: exit
+// 78, which the unit does not restart), never die().
 Args parse(int argc, char** argv) {
   Args a;
   // a serve start takes the served settings (served.h) for every flag it does not name
@@ -503,7 +505,7 @@ Args parse(int argc, char** argv) {
   for (int i = 0; i < n_av; ++i) {
     const std::string s = av[i];
     auto val = [&]() -> std::string {
-      if (i + 1 >= n_av) die("missing value for %s", s.c_str());
+      if (i + 1 >= n_av) refuse_start("missing value for %s", s.c_str());
       return av[++i];
     };
     if (s == "--rank") a.rank = std::atoi(val().c_str());
@@ -543,7 +545,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--lend-null-mib") a.lend_null_mib = std::atoi(val().c_str());
     else if (s == "--engram-vram") {
       a.engram_vram = val();
-      if (a.engram_vram != "off" && a.engram_vram != "on" && a.engram_vram != "require") die("--engram-vram: off, on or require");
+      if (a.engram_vram != "off" && a.engram_vram != "on" && a.engram_vram != "require") refuse_start("--engram-vram: off, on or require");
     }
     else if (s == "--engram-vram-card") a.engram_vram_card = val();
     else if (s == "--engram-vram-sysfs") a.engram_vram_sysfs = val();
@@ -599,7 +601,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--pool-tokens") a.pool_tokens = std::atoll(val().c_str());
     else if (s == "--pool-pick") a.pool_pick = val();
     else if (s == "--slot-gib" || s == "--session-gib" || s == "--session-margin-gib" || s == "--no-vmm")
-      die("%s is gone: the chunk pool's size is --pool-free-gib G and/or --pool-tokens N (--pool-pick smaller|larger; "
+      refuse_start("%s is gone: the chunk pool's size is --pool-free-gib G and/or --pool-tokens N (--pool-pick smaller|larger; "
           "docs/engine.md, \"The chunk pool\")", s.c_str());
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
@@ -608,7 +610,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--keep-days") a.keep_days = std::atof(val().c_str());
     else if (s == "--extend") {
       const std::string v = val();
-      if (v != "on" && v != "off") die("--extend is on or off");
+      if (v != "on" && v != "off") refuse_start("--extend is on or off");
       a.extend = v == "on";
     }
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
@@ -628,7 +630,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--ssd-flush-s") a.ssd_flush_s = std::atoi(val().c_str());
     else if (s == "--kv-split") {
       const std::string v = val();
-      if (v != "off" && v != "tiered" && v != "max" && v != "cache") die("--kv-split is off, tiered or max, not %s", v.c_str());
+      if (v != "off" && v != "tiered" && v != "max" && v != "cache") refuse_start("--kv-split is off, tiered or max, not %s", v.c_str());
       a.kv_split_mode = v == "off" ? 0 : v == "tiered" ? 1 : 2;  // cache is max
       a.kv_split = a.kv_split_mode != 0;
     }
@@ -638,7 +640,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--kv-split-pass-ms") a.kv_split_pass_ms = std::max(1, std::atoi(val().c_str()));
     else if (s == "--pscan") {
       const std::string v = val();
-      if (v != "off" && v != "ext" && v != "all") die("--pscan is off, ext or all, not %s", v.c_str());
+      if (v != "off" && v != "ext" && v != "all") refuse_start("--pscan is off, ext or all, not %s", v.c_str());
       a.pscan = v == "off" ? model::PScan::Off : v == "ext" ? model::PScan::Ext : model::PScan::All;
     }
     else if (s == "--kv-split-budget") a.kv_split_budget = std::max(2, std::atoi(val().c_str()));  // at least an end bookmark (2 units, split_pace.h kEndUnits): with 1 it never fits and the imager rides empty
@@ -678,7 +680,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--setenv") {
       const std::string v = val();
       const size_t eq = v.find('=');
-      if (eq == std::string::npos || eq == 0) die("--setenv takes NAME=VALUE");
+      if (eq == std::string::npos || eq == 0) refuse_start("--setenv takes NAME=VALUE");
       setenv(v.substr(0, eq).c_str(), v.substr(eq + 1).c_str(), 1);
     }
     else if (s == "--spec-drafts") a.spec_drafts = std::atoi(val().c_str());
@@ -686,46 +688,46 @@ Args parse(int argc, char** argv) {
     else if (s == "--spec-cost") {
       const std::string v = val();
       if (std::sscanf(v.c_str(), "%f,%f,%f", &a.spec_cost[0], &a.spec_cost[1], &a.spec_cost[2]) != 3)
-        die("--spec-cost takes C1,dC,Cdraft (ms)");
+        refuse_start("--spec-cost takes C1,dC,Cdraft (ms)");
     }
     else if (s == "--spec-gate") {
       const std::string v = val();
       if (v == "thresh") a.spec_gate = model::ops::kGateThresh;
       else if (v == "ratio") a.spec_gate = model::ops::kGateRatio;
       else if (v == "marginal") a.spec_gate = model::ops::kGateMarginal;
-      else die("--spec-gate takes thresh, ratio or marginal");
+      else refuse_start("--spec-gate takes thresh, ratio or marginal");
     }
     else if (s == "--spec-row-ms") {
       const std::string v = val();
       float* r = a.spec_row_ms;
       if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) != 6)
-        die("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
+        refuse_start("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
     }
-    else die("unknown argument %s", s.c_str());
+    else refuse_start("unknown argument %s", s.c_str());
   }
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.prefill_rows_max < 0 || (a.prefill_rows_max > 0 && a.prefill_rows_max < a.prefill_rows))
-    die("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
+    refuse_start("--prefill-rows-max takes 0 or a number of rows of at least --prefill-rows (%d)", a.prefill_rows);
   if (a.prefill_rows_max == a.prefill_rows || a.mode != "serve" || a.exact) a.prefill_rows_max = 0;  // no second set: the engine as it is
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
-    die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
-  if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
-  if (a.slice < 0) die("--slice must be >= 0");
-  if (a.wait_bound_ms != 0 && a.wait_bound_ms < 100) die("--wait-bound-ms must be 0 (no turns) or >= 100");
-  if (a.grow_ahead < 64) die("--grow-ahead must be >= 64");
-  if (a.il.share < 10 || a.il.share > 90) die("--interleave-share must be 10..90 (%% of the time decoders get)");
-  if (a.il.gap_ms < 100) die("--interleave-gap-ms must be >= 100");
-  if (a.il.burst_max_ms < 50) die("--interleave-burst-max-ms must be >= 50");
-  if (a.il.rows < 0 || a.il.whole_rows < 0 || a.il.push_rows < 0) die("--interleave-rows, -whole-rows and -push-rows must be >= 0");
+    refuse_start("--disk-tag: at most 32 of a-z, 0-9, _ and -");
+  if (a.keep_gib < 0 || !(a.keep_days > 0)) refuse_start("--keep-gib must be >= 0 and --keep-days > 0");
+  if (a.slice < 0) refuse_start("--slice must be >= 0");
+  if (a.wait_bound_ms != 0 && a.wait_bound_ms < 100) refuse_start("--wait-bound-ms must be 0 (no turns) or >= 100");
+  if (a.grow_ahead < 64) refuse_start("--grow-ahead must be >= 64");
+  if (a.il.share < 10 || a.il.share > 90) refuse_start("--interleave-share must be 10..90 (%% of the time decoders get)");
+  if (a.il.gap_ms < 100) refuse_start("--interleave-gap-ms must be >= 100");
+  if (a.il.burst_max_ms < 50) refuse_start("--interleave-burst-max-ms must be >= 50");
+  if (a.il.rows < 0 || a.il.whole_rows < 0 || a.il.push_rows < 0) refuse_start("--interleave-rows, -whole-rows and -push-rows must be >= 0");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
   if (a.rank < 0) a.rank = comm::rank_from_hostname(a.fleet);
   die_set_rank(a.rank);
   lastwords::install(a.rank);  // the signal, rank, time and call stack of a crash (common/last_words.h)
   if (a.rank < 0)
-    die("cannot tell this box's rank: its hostname is no RANK<r>_HOSTNAME in the fleet file %s; pass --rank",
+    refuse_start("cannot tell this box's rank: its hostname is no RANK<r>_HOSTNAME in the fleet file %s; pass --rank",
         fl.file.c_str());
-  if (a.rank > 3) die("--rank %d: the ring's ranks are 0-3", a.rank);
+  if (a.rank > 3) refuse_start("--rank %d: the ring's ranks are 0-3", a.rank);
   const comm::RankAddr& me = fl.rank[a.rank];
   a.node_stats_addr = me.next_ip[0], a.node_stats_rails[0] = fl.next_dev[0], a.node_stats_rails[1] = fl.next_dev[1];
   const std::string r = std::to_string(a.rank);
@@ -733,7 +735,7 @@ Args parse(int argc, char** argv) {
   // arguments then name each rank's own files)
   auto path = [&](std::string& v, const std::string& value, const char* key, const char* flag) {
     v = comm::fleet_path(v.empty() ? value : v, a.rank);
-    if (v.empty()) die("no %s, and the fleet file %s has no RANK%d_%s", flag, fl.file.c_str(), a.rank, key);
+    if (v.empty()) refuse_start("no %s, and the fleet file %s has no RANK%d_%s", flag, fl.file.c_str(), a.rank, key);
   };
   path(a.weights, me.weights, "WEIGHTS", "--weights");
   if (!a.draft_weights.empty()) a.draft_weights = comm::fleet_path(a.draft_weights, a.rank);
@@ -749,40 +751,40 @@ Args parse(int argc, char** argv) {
   a.engram_read_batch = me.engram_read_batch;
   // steps of one session hold at most kMaxSessRows rows (config.h); a step of up to kMaxRows takes several sessions
   if (a.chunk < 1 || a.chunk > model::kMaxSessRows || a.k < 1 || a.k > model::kMaxSessRows)
-    die("--chunk and --k must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
+    refuse_start("--chunk and --k must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
   if (a.small_rows < 0 || a.small_rows > model::kMaxSessRows)
-    die("--small-rows must be 0..%d (a small turn runs as one step of one session)", model::kMaxSessRows);
+    refuse_start("--small-rows must be 0..%d (a small turn runs as one step of one session)", model::kMaxSessRows);
   if (a.batch_rows < 1 || a.batch_rows > (getenv("DSGB10_TF_SESSROWS") ? model::kMaxRows : model::kMaxSessRows))
-    die("--batch-rows must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
+    refuse_start("--batch-rows must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
   if (a.mode == "serve") a.spec = !a.no_spec;  // the drafts change the speed, never the tokens
   if (a.mode == "serve") a.draft_fp8 = !a.draft_bf16;  // nor does the drafter's FP8 head
-  if (a.draft_fp8 && a.draft_bf16) die("--draft-fp8 or --draft-bf16");
-  if (a.draft_head4 && a.draft_bf16) die("--draft-head4 or --draft-bf16");
+  if (a.draft_fp8 && a.draft_bf16) refuse_start("--draft-fp8 or --draft-bf16");
+  if (a.draft_head4 && a.draft_bf16) refuse_start("--draft-head4 or --draft-bf16");
   if (a.slots < 1 || a.slots > model::kMaxSlots || a.slot < 0 || a.slot >= a.slots)
-    die("--slots %d --slot %d: 1 to %d slots, a slot below their number", a.slots, a.slot, model::kMaxSlots);
+    refuse_start("--slots %d --slot %d: 1 to %d slots, a slot below their number", a.slots, a.slot, model::kMaxSlots);
   if (a.mode == "serve" && a.pool_free_gib < 0 && a.pool_tokens < 0)
-    die("serve: the chunk pool's size: --pool-free-gib G (leave G GiB free on every Spark) and/or --pool-tokens N "
+    refuse_start("serve: the chunk pool's size: --pool-free-gib G (leave G GiB free on every Spark) and/or --pool-tokens N "
         "(a pool of N positions of conversation)");
   if (a.pool_slack_gib < 0 || a.front_mib < 0 || a.encoder_mib < 0 || a.media_mib < 0 || a.lease_max_mib < 0 || a.front_now_mib < 0 || a.encoder_now_mib < 0 || a.ids_host_mib < 0 ||
       a.frame_stage_mib < 1)
-    die("--pool-slack-gib, --front-mib, --encoder-mib, --media-mib, --lease-max-mib, --front-now-mib, --encoder-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
+    refuse_start("--pool-slack-gib, --front-mib, --encoder-mib, --media-mib, --lease-max-mib, --front-now-mib, --encoder-now-mib and --ids-host-mib must be >= 0, --frame-stage-mib >= 1");
   if (a.max_image_rows < 1 || a.max_image_rows > (int64_t)fe::kMaxTotalImageRows)
-    die("--max-image-rows must be 1 to %u (600 images of 1,024 rows)", fe::kMaxTotalImageRows);
-  if (!(a.pull_timeout_s >= 1 && a.pull_timeout_s <= 86400)) die("--pull-timeout-s must be 1 to 86400 seconds");
+    refuse_start("--max-image-rows must be 1 to %u (600 images of 1,024 rows)", fe::kMaxTotalImageRows);
+  if (!(a.pull_timeout_s >= 1 && a.pull_timeout_s <= 86400)) refuse_start("--pull-timeout-s must be 1 to 86400 seconds");
   // the memory left to the host (--pool-free-gib) is sized beside the front-end's cap: without one the store cannot be sized (a start
   // by --pool-tokens alone leaves nothing aside and needs none)
   if (a.mode == "serve" && a.pool_free_gib >= 0)
-    if (const char* why = model::rules::front_cap_refusal(a.front_mib)) die("serve: %s", why);
-  if (a.pool_pick != "smaller" && a.pool_pick != "larger") die("--pool-pick smaller or larger");
+    if (const char* why = model::rules::front_cap_refusal(a.front_mib)) refuse_start("serve: %s", why);
+  if (a.pool_pick != "smaller" && a.pool_pick != "larger") refuse_start("--pool-pick smaller or larger");
   if (a.mode == "spectf") a.spec = true;
   if ((!a.tree_probe.empty() || a.tree_sib) && (a.mode != "spectf" || a.tree_probe.empty() || a.tree_sib < 0))
-    die("--tree-probe FILE [--tree-sib N]: --mode spectf only");
+    refuse_start("--tree-probe FILE [--tree-sib N]: --mode spectf only");
   if (!a.seq_list.empty() && !(a.mode == "spectf" || (a.mode == "generate" && a.loop && a.big)))
-    die("--seq-list FILE: --mode spectf, or generate --loop --big");
+    refuse_start("--seq-list FILE: --mode spectf, or generate --loop --big");
   if ((!a.route_file.empty() || !a.props.empty() || a.route_every || a.chain_every) &&
       (a.mode != "spectf" || a.route_file.empty() || a.route_every < 0 || a.route_every > model::kMaxSessRows ||
        a.chain_every < 0))
-    die("--route-file FILE [--route-every 1..%d] [--chain-every N] [--props FILE]: --mode spectf only",
+    refuse_start("--route-file FILE [--route-every 1..%d] [--chain-every N] [--props FILE]: --mode spectf only",
         model::kMaxSessRows);
   // the served environment (served.h): a variable the start's environment or a --setenv has set keeps its value
   std::string served_env;
@@ -795,17 +797,17 @@ Args parse(int argc, char** argv) {
                 served_env.c_str());
   g_log_detail = a.mode != "serve" || (getenv("DSGB10_LOG_DETAIL") && atoi(getenv("DSGB10_LOG_DETAIL")) > 0);
   if (a.spec_drafts < 0) a.spec_drafts = dspark::draft_rows();  // after every --setenv
-  if (a.spec_drafts > model::ops::kDrafts) die("--spec-drafts must be 0..%d", model::ops::kDrafts);
+  if (a.spec_drafts > model::ops::kDrafts) refuse_start("--spec-drafts must be 0..%d", model::ops::kDrafts);
   if (a.spec && (a.mode == "decode" || a.mode == "generate") && !a.big)
-    die("--spec: the prompt goes through the prefill path (--big), which fills the draft module's windows");
+    refuse_start("--spec: the prompt goes through the prefill path (--big), which fills the draft module's windows");
   for (int k : a.ks) {
-    if (k < 1 || k > model::kMaxRows) die("--ks: %d is not 1..%d", k, model::kMaxRows);
+    if (k < 1 || k > model::kMaxRows) refuse_start("--ks: %d is not 1..%d", k, model::kMaxRows);
     if (k <= model::kMaxSessRows) continue;
     // past one session's rows: runs of several sessions only (bench), each a slot of its own
     bool ok = false;
     for (int G : a.bench_groups) ok |= G > 1 && G <= model::kMaxSessRows && G < k && k % G == 0 && k / G <= a.slots;
     if (a.mode != "bench" || a.bench_stride <= 0 || !ok)
-      die("--ks %d: more than %d rows take runs of several sessions: --mode bench --bench-stride S --bench-groups G "
+      refuse_start("--ks %d: more than %d rows take runs of several sessions: --mode bench --bench-stride S --bench-groups G "
           "with G <= %d dividing %d, and --slots at least %d / G", k, model::kMaxSessRows, model::kMaxSessRows, k, k);
   }
   return a;
@@ -883,9 +885,9 @@ int main(int argc, char** argv) {
   const Args a = parse(argc, argv);
   {  // the exact shared steps' settings (model/exact_rule.h): a value outside its range stops the start
     char msg[160];
-    if (model::exact::env_error(msg, sizeof msg)) die("%s", msg);
-    if (model::copy::run_env_error(msg, sizeof msg)) die("%s", msg);  // the long copy steps' settings (model/copy.h)
-    if (model::rowattn::env_error(msg, sizeof msg)) die("%s", msg);  // the prompt attention by rows (model/row_attn_rule.h)
+    if (model::exact::env_error(msg, sizeof msg)) refuse_start("%s", msg);
+    if (model::copy::run_env_error(msg, sizeof msg)) refuse_start("%s", msg);
+    if (model::rowattn::env_error(msg, sizeof msg)) refuse_start("%s", msg);
   }
   // the encoder beside decode: every kernel is loaded when the context starts, never at its first launch. A lazy load waits for the
   // running kernels, among them the encoder's gathers that spin for the other ranks, and holds the driver's lock their next launches
@@ -1027,8 +1029,8 @@ int main(int argc, char** argv) {
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallCopyAgree);
     for (int r = 0; r < comm::kRanks; ++r)
       if (std::memcmp(&all[r], &mine, sizeof mine) != 0)
-        die("rank %d: copy drafting settings differ between the ranks (mode bits %u %u %u %u, shortest match %u %u %u %u, table file hash "
-            "%016llx %016llx %016llx %016llx): set DSGB10_COPY, DSGB10_COPY_ADAPT, DSGB10_COPY_MIN and DSGB10_COPY_TABLE alike "
+        refuse_start("rank %d: copy drafting settings differ between the ranks (mode bits %u %u %u %u, shortest match %u %u %u %u, table file hash "
+            "%016llx %016llx %016llx %016llx: a different or damaged file where they differ): set DSGB10_COPY, DSGB10_COPY_ADAPT, DSGB10_COPY_MIN and DSGB10_COPY_TABLE alike "
             "on every Spark (and DSGB10_COPY_ROWS %u %u %u %u, DSGB10_COPY_ENTER %u %u %u %u)", a.rank, all[0].mode, all[1].mode, all[2].mode, all[3].mode, all[0].min_match, all[1].min_match, all[2].min_match,
             all[3].min_match, (unsigned long long)all[0].table_hash, (unsigned long long)all[1].table_hash, (unsigned long long)all[2].table_hash,
             (unsigned long long)all[3].table_hash, all[0].rows, all[1].rows, all[2].rows, all[3].rows, all[0].enter, all[1].enter,
@@ -1042,7 +1044,7 @@ int main(int argc, char** argv) {
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallGSampleAgree);
     for (int r = 0; r < comm::kRanks; ++r)
       if (std::memcmp(&all[r], &mine, sizeof mine) != 0)
-        die("rank %d: the Gumbel sampler settings differ between the ranks (mode %d %d %d %d, coupled %d %d %d %d, Td[0] %g %g %g %g, gate A,B "
+        refuse_start("rank %d: the Gumbel sampler settings differ between the ranks (mode %d %d %d %d, coupled %d %d %d %d, Td[0] %g %g %g %g, gate A,B "
             "%g,%g %g,%g %g,%g %g,%g): set DSGB10_GSAMPLE, DSGB10_GCOUPLE and DSGB10_GCOUPLE_CF alike on every Spark", a.rank, all[0].mode,
             all[1].mode, all[2].mode, all[3].mode, all[0].coupled, all[1].coupled, all[2].coupled, all[3].coupled, all[0].td[0], all[1].td[0],
             all[2].td[0], all[3].td[0], all[0].cf_a, all[0].cf_b, all[1].cf_a, all[1].cf_b, all[2].cf_a, all[2].cf_b, all[3].cf_a, all[3].cf_b);
@@ -1055,7 +1057,7 @@ int main(int argc, char** argv) {
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallRowAttnAgree);
     for (int r = 0; r < comm::kRanks; ++r)
       if (std::memcmp(&all[r], &mine, sizeof mine) != 0)
-        die("rank %d: the prompt attention's settings differ between the ranks (by rows %d %d %d %d, from %d %d %d %d rows): set DSGB10_PF_DP and "
+        refuse_start("rank %d: the prompt attention's settings differ between the ranks (by rows %d %d %d %d, from %d %d %d %d rows): set DSGB10_PF_DP and "
             "DSGB10_PF_DP_ROWS alike on every Spark", a.rank, all[0].on, all[1].on, all[2].on, all[3].on, all[0].min_rows, all[1].min_rows,
             all[2].min_rows, all[3].min_rows);
   }
@@ -1069,7 +1071,7 @@ int main(int argc, char** argv) {
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallMixSplitAgree);
     for (int r = 0; r < comm::kRanks; ++r)
       if (all[r] != mine)
-        die("rank %d: DSGB10_MIX_SPLIT differs between the ranks (%d %d %d %d): set it alike on every Spark (or on none)", a.rank, all[0],
+        refuse_start("rank %d: DSGB10_MIX_SPLIT differs between the ranks (%d %d %d %d): set it alike on every Spark (or on none)", a.rank, all[0],
             all[1], all[2], all[3]);
     if (a.rank == 0)  // the start line names it either way
       std::printf("model: in steps of 1..16 rows the FFN's mixes %s (DSGB10_MIX_SPLIT=%d)\n",
@@ -1086,7 +1088,7 @@ int main(int argc, char** argv) {
     model::exact::WideAgree all[comm::kRanks];
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallWideAgree);
     char msg[320];
-    if (model::exact::wide_disagree(all, comm::kRanks, msg, sizeof msg)) die("rank %d: %s", a.rank, msg);
+    if (model::exact::wide_disagree(all, comm::kRanks, msg, sizeof msg)) refuse_start("rank %d: %s", a.rank, msg);
     model::ops::sample_check_resident();
   }
   // 3b. --vision-weights: this rank's quarter of the image encoder (dsw_convert --vision), into device memory before the
@@ -1101,8 +1103,8 @@ int main(int argc, char** argv) {
     ring.allgather_host(&mine, all, sizeof mine, comm::kCallMain0 + 0);
     for (int r = 0; r < comm::kRanks; ++r)
       if (all[r] != mine)
-        die("rank %d: the vision weight files are not one set: digests of ranks 0-3 %016llx %016llx %016llx %016llx "
-            "(cut them together, from one checkpoint, with dsw_convert --vision)", a.rank, (unsigned long long)all[0],
+        refuse_start("rank %d: the vision weight files are not one set: a different or damaged file; digests of ranks 0-3 %016llx %016llx "
+                     "%016llx %016llx (cut them together, from one checkpoint, with dsw_convert --vision)", a.rank, (unsigned long long)all[0],
             (unsigned long long)all[1], (unsigned long long)all[2], (unsigned long long)all[3]);
     const dsw::LoadStats vs = vision->load(a.threads);
     std::printf("rank %d: vision weights %s: %d tensors, %.2f MiB in %.2f s (%.2f GB/s), %.2f MiB on the device with the "
@@ -1180,7 +1182,7 @@ int main(int argc, char** argv) {
         display.destroy();
         std::printf("rank %d: engram row cache: display reservation not used (%s); all %.0f MiB in ordinary memory\n",
                     a.rank, why.c_str(), want_bytes / 1048576.0);
-        if (a.engram_vram == "require") die("--engram-vram require: the display reservation is not available on every rank");
+        if (a.engram_vram == "require") refuse_start("--engram-vram require: the display reservation is not available on every rank");
       } else {
         display.limit(least);
         sc.display_region = display.data();
@@ -2572,7 +2574,7 @@ int main(int argc, char** argv) {
     std::printf("generation equals the golden (SGLang) tokens for %d of %zu; first difference at position %d\n", same,
                 out.size(), first_miss);
   } else if (a.mode != "prefill") {
-    die("unknown mode %s", a.mode.c_str());
+    refuse_start("unknown mode %s", a.mode.c_str());
   }
   bcast(ring, Cmd{});  // stop
   if (n_pref) std::printf("prefill: %d chunks, %.2f ms each\n", n_pref, 1e3 * t_pref / n_pref);

@@ -32,6 +32,8 @@ inline void die_prefix(char* out, size_t n) {
   std::snprintf(out, n, "rank %d %02d:%02d:%02d.%03d: ", g_die_rank, t.tm_hour, t.tm_min, t.tm_sec, (int)(ts.tv_nsec / 1000000));
 }
 
+// printf's format checking on every call (compile time only: -Wformat names a mismatch at its call site)
+[[noreturn]] inline void die(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 [[noreturn]] inline void die(const char* fmt, ...) {
   if (g_die_handler) {
     va_list ap;
@@ -59,6 +61,7 @@ inline void die_prefix(char* out, size_t n) {
 // A start the engine refuses (its memory cannot hold what the options ask for): the message to stderr as die() writes it, then
 // a normal exit with kStartRefusedExit. Not abort: a refusal is the engine doing its job, not a fault, and must not leave a core
 // or read as a crash ("dumped core" in systemd's line). A handler (tests) is called as die() calls it.
+[[noreturn]] inline void refuse_start(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 [[noreturn]] inline void refuse_start(const char* fmt, ...) {
   if (g_die_handler) {
     va_list ap;

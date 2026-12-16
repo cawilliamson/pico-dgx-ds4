@@ -221,7 +221,8 @@ int main() {
     check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_BUDGET") && std::strstr(msg, "rank 1"),
           "H9 env red: a setting set on one rank and unset on rank 0 is named");
     a[1].env[0] = a[0].env[0], a[2].cf_file = fnv32("weightz", 7) | 1u;
-    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_CF_MLP") && std::strstr(msg, "rank 2"),
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_CF_MLP") && std::strstr(msg, "rank 2") &&
+              std::strstr(msg, "a different or damaged file") && std::strstr(msg, "hash"),
           "H9 env red: a rank whose confidence network file differs is named");
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
     static_assert(kAgreeEnvN == 17, "the agreement's names: each one needs its case below");
