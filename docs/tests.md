@@ -98,7 +98,7 @@ path in `serve.cpp`, `cmd.cpp`, `cmd.h`), `lease_pump_selftest.py`, `lease_stage
 | `spec_batch_test` | The batch speculative step's layout and verdicts against a host reference. |
 | `store_core_test` | The store's bookkeeping over a fake device, and the replay of traces recorded on the Sparks with the invariants after every record. |
 | `store_trace_test` | The store trace's format: written, read back, compared, refused. |
-| `tenant_test` | The tenants' table and the three steps of a tenant's change: the invariant, every tenant's room, a body failing on one rank, the order tenants give way in. |
+| `tenant_test` | The tenants' table and the three steps of a tenant's change: the invariant, every tenant's room, what each take leaves (nothing kept aside for images, no image term in any room or start size), an image request refused when no memory can be had, a body failing on one rank, the order tenants give way in. |
 | `tokwin_test` | Engram hashes from the trimmed token window against the full history, and memory over 32 units of 2M-token prompts. |
 | `vmm_test` | The VMM chunk pool against a fake backend. |
 

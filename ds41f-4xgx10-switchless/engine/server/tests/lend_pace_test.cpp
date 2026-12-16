@@ -146,6 +146,40 @@ int main() {
               lendpace::busy_delay(5) == 16 && lendpace::busy_delay(6) == 32 && lendpace::busy_delay(7) == 60 && lendpace::busy_delay(40) == 60,
           "red: busy answers back off 1, 2, 4, 8, 16, 32, 60, 60 ... seconds (the old rule asked every second)");
   }
+  {
+    int asks = 0;
+    double next = 0;
+    for (int sec = 0; sec < 60; ++sec)
+      if (sec >= next) ++asks, next = lendpace::room_retry_at(sec, false);
+    check(asks == 1, "red: a minute of an image grow with no room and nothing to give way: asked once (the old rule asked every second, 60 pauses)");
+    check(lendpace::room_retry_at(10, true) == 11, "a tier gave way (its change under way): asked again in a second");
+    check(lendpace::room_waits(10, lendpace::room_retry_at(10, false)) && !lendpace::room_waits(10, 11),
+          "red: the long wait is told from the second's (the server's room events ask again at once only after it)");
+  }
+  std::printf("     image_retry_at(10, false, false): %.0f\n", lendpace::image_retry_at(10, false, false));
+  check(lendpace::image_retry_at(10, false, false) == 11, "red: a grow short of numbers asks its reclaim again a second later, not at every pass: 11 [10]");
+  check(lendpace::image_retry_at(10, true, true) == 11, "a group-room grow whose tier gave: a second later");
+  std::printf("     image_fails_over(3): %d\n", (int)lendpace::image_fails_over(3));
+  check(lendpace::image_fails_over(3), "red: an image tenant's change that fails three times in a row is refused: true [false]");
+  check(!lendpace::image_fails_over(2), "twice: false");
+  std::printf("     image_fails_after(2, false, true): %d; (2, true, false): %d; image_fail_retry_at(10, true, true): %.0f\n",
+              lendpace::image_fails_after(2, false, true), lendpace::image_fails_after(2, true, false), lendpace::image_fail_retry_at(10, true, true));
+  check(lendpace::image_fails_after(2, false, true) == 2, "red: a same-size answer is not a failure: 2 [3]");
+  check(lendpace::image_fails_after(2, true, false) == 2, "red: a failed shrink is not a failure of a grow: 2 [3]");
+  check(lendpace::image_fail_retry_at(10, true, true) == 13, "red: a failed grow is tried again 3 s later, as a window is: 13 [11]");
+  check(lendpace::image_fails_after(2, true, true) == 3, "a failed grow: 3");
+  check(lendpace::image_fail_retry_at(10, false, true) == 11, "a same-size answer: asked again a second later, 11");
+  std::printf("     image_may_ask(10.5, 0, 13): %d\n", (int)lendpace::image_may_ask(10.5, 0, 13));
+  check(!lendpace::image_may_ask(10.5, 0, 13), "red: a room event (next set back to 0) does not bring a failed grow's 3 s retry forward: false [true]");
+  check(lendpace::image_may_ask(13, 0, 13) && lendpace::image_may_ask(11, 11, 0), "the fence's time come, or no fence: asked");
+  check(!lendpace::image_may_ask(10.5, 11, 0), "no fence, the next time not come: not asked");
+  {
+    int f = lendpace::image_fails_after(lendpace::image_fails_after(0, true, true), true, true);
+    check(lendpace::image_fails_kept(f, true) == 2, "the asks still wait: both failures count");
+    f = lendpace::image_fails_after(lendpace::image_fails_kept(f, false), true, true);
+    std::printf("     the next request's first failure counts as %d\n", f);
+    check(f == 1 && !lendpace::image_fails_over(f), "red: the next request is not refused at its first failure: 1 [3, refused]");
+  }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;
 }

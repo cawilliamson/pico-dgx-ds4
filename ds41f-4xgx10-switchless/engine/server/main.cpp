@@ -55,11 +55,11 @@
 //                idle conversations' ids go to <disk-dir>/ids), kernel drift --pool-slack-gib (0.75)), so that G GiB stay
 //                free; --front-now-mib and --encoder-now-mib are what the two processes hold at the read (default 0: the
 //                whole cap comes off the store). The store is a whole number of groups of 64 numbers; the start is refused
-//                when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest image request (its
-//                --max-image-rows, default 614,400: 600 images of 1,024 rows, DeepSeek's limits; a request over it is refused and
-//                the front-end is told the value), the largest window and, with --vision-weights, the image set's maxima K (the
-//                encoder's work areas and one largest image lease, --lease-max-mib 1434: kept from every other tenant of the pool
-//                and lent to image requests as they come), or when one of the engine's own lines holds more than
+// when it cannot hold a conversation of --max-ctx, the Engram cache's groups, the largest window
+//                and the encoder's work areas the start takes (without --leases). An image request (at most
+// --max-image-rows, default 614,400) takes its memory as it comes and is refused (503) when the
+//                store cannot give it and nothing in flight will; or the start is refused when one of the
+//                engine's own lines holds more than
 //                its cap at the read; a pulling request (protocol version 8) whose asked image has not come for --pull-timeout-s
 //                (default 120) ends in an error, its room given back (the engine never waits for pixels: the read is pending meanwhile);
 //                LRU,
@@ -434,7 +434,7 @@ struct Args {
   // decode, measured on a deployment, sets this (and MEDIA_MEMORY in deploy/pico-media.service)
   int media_mib = 2048;
   // serve, with --vision-weights: the largest image lease (dsfront's bytes, rank 0's frames and the media workers' calls of one request):
-  // with the work areas it is the image set's maxima K, kept from every other tenant and counted in the start's floor. 1,434: the
+  // a request that needs more is answered 413. 1,434: the
   // largest request DeepSeek's limits allow (a progressive 8K JPEG's pixel call; ESTIMATED), said to the front-end in kCaps
   int lease_max_mib = 1434;
   bool leases = false;  // --leases (serve, with --vision-weights): image memory lent per request (protocol 9); a front-end below 9 gets its images refused
@@ -442,7 +442,7 @@ struct Args {
   int media_idle_mib = memlimit::kMediaIdleMibDefault;  // --media-idle-mib: the worker's idle line (its limit with nothing lent); 128: its start line and the helper's floor
   int encoder_now_mib = 0;      // serve, rank 0: what it holds at the start; 0: unread
   int frame_stage_mib = 400;    // serve, rank 0: a frame larger than this is not read (DONE too-large); the request frames line is twice this (payload and the request's rows)
-  int64_t max_image_rows = fe::kMaxTotalImageRows;  // serve: the image rows one request may take (the start check holds one such request; said to the front-end in kCaps)
+  int64_t max_image_rows = fe::kMaxTotalImageRows;
   double pull_timeout_s = 120;  // serve: a pulling request whose asked image has not come for this long ends in an error (a hung front-end holds no room)
   int ids_host_mib = 1024;      // serve, rank 0: the server's token ids in memory; past it idle conversations' ids go to files under the disk directory
   int64_t pool_tokens = -1;      // serve: the chunk pool holds this many positions of conversation (< 0: not given)
@@ -1360,8 +1360,9 @@ int main(int argc, char** argv) {
       }
     }
     // the table and the start check: with --pool-free-gib the store must hold one conversation of --max-ctx, the Engram cache's groups
-    // (as many as the lender can give: a larger cache is cut, never a refusal), one largest image request's rows and the largest window
-    // a request may open; and none of the engine's own lines may hold more than its cap
+    // (a larger cache is cut, never a refusal), the largest window
+    // and the start's work areas; none of the engine's
+    // own lines may hold more than its cap
     rules::Ledger ledgers[rules::kRanks];
     rules::StoreRead rd;
     uint64_t projected[rules::kRanks];
@@ -1371,32 +1372,26 @@ int main(int argc, char** argv) {
       projected[r] = rules::projected_available(all[r].avail, (pool - have) * img, ledgers[r]);
     }
     const uint64_t whole = ((uint64_t)a.max_ctx * 5 + 16383) / 16384 + 2;  // one conversation of --max-ctx (5 numbers per 16,384 positions) and the guard
-    const uint64_t image_nums = model::imgrows::numbers_for((size_t)a.max_image_rows);  // one largest image request (--max-image-rows): a rank's quarters of its rows (img_rows.h)
-    // the image encoder's work areas leave the pool after this check (the hand-over below, before the Engram cache's): counted here, so an
-    // engine with vision weights never starts with no encoder or with a store under its floor once they are out. work_mib is every work
-    // area the start takes (a second one for two images at once is added here and at the hand-over)
+    // the image encoder's work areas: without --leases they leave
+    // the pool at the start, so the floor counts them;
+    // with --leases they are taken at the first image request and nothing is counted for them here
     const uint64_t work_mib = vision ? model::Model::vision_area_mib() : 0;
     const uint64_t work_g = rules::work_groups(work_mib << 20, img);
-    // the image set's maxima K: the work areas and one largest lease; every other tenant leaves it, and
-    // the floor counts it as required groups
-    const uint64_t lease_bytes = vision ? (uint64_t)a.lease_max_mib << 20 : 0;
-    const uint64_t lease_g = rules::work_groups(lease_bytes, img);
-    const uint64_t k_g = rules::image_keep_groups(work_mib << 20, lease_bytes, img);
-    // what every tenant of the pool leaves for the requests beside one conversation: with vision weights, one largest image request's rows
-    const uint64_t keep_img = rules::lend_keep(0, image_nums, vision != nullptr);
-    m.set_lend_keep(keep_img, (int)k_g);
+    const uint64_t start_work_g = vision && !a.leases ? work_g : 0;
+    // the windows the options allow that are not open, the largest of the ranks' (a collective)
+    const uint64_t later = (uint64_t)m.tenant_later_groups();
     uint64_t engram_groups = 0;
-    if (carved) {  // the groups the cache can take beside the conversation, the image term and the image set's maxima (it is cut to them)
+    if (carved) {
+                   // and the work areas the start takes before it
       const uint64_t gb = (uint64_t)model::lend::kGroupNums * img;
-      const uint64_t room = (uint64_t)model::lend::max_total_groups(pool, whole + keep_img);
+      const uint64_t lend_g = (uint64_t)model::lend::max_total_groups(pool, m.lend_room_numbers());
+      const uint64_t room = lend_g > later ? lend_g - later : 0;
       engram_groups = rules::engram_start_groups(
-          (uint64_t)model::lend::sizes((uint64_t)a.engram_cache_mib, store->cache_display_bytes(), engram::kRowBytes, gb).groups, room, k_g);
+          (uint64_t)model::lend::sizes((uint64_t)a.engram_cache_mib, store->cache_display_bytes(), engram::kRowBytes, gb).groups, room, start_work_g);
     }
     const uint64_t window_groups = a.max_ctx > 65536 * 16 ? (uint64_t)m.window_groups_estimate(64) : 0;  // the largest window a request may open
-    // and the store must hold the required groups (the image set's maxima, the windows) as the pool lends them: whole groups beside the
-    // numbers every tenant leaves (rules::tenant_floor_numbers)
-    const uint64_t need_min = std::max(rules::need_min_numbers(whole, engram_groups, image_nums, window_groups, k_g),
-                                       rules::tenant_floor_numbers(m.lend_room_numbers(), k_g + window_groups));
+    // and the store must hold them as the pool lends them (rules::start_need)
+    const uint64_t need_min = rules::start_need(whole, m.lend_room_numbers(), engram_groups, window_groups, start_work_g);
     const size_t keep_bytes = a.pool_free_gib >= 0 ? (size_t)(a.pool_free_gib * gib) : 0;
     const rules::StoreCheck chk = rules::store_check(ledgers, pool, need_min);
     if (a.rank == 0) {
@@ -1413,8 +1408,7 @@ int main(int argc, char** argv) {
             rules::kLines[chk.line].name, ledgers[chk.rank].now[chk.line] / gib, ledgers[chk.rank].cap[chk.line] / gib);
       rules::FloorTerms ft;
       ft.store = chk.store, ft.need = chk.need, ft.max_ctx = a.max_ctx, ft.conversation = whole, ft.engram_groups = engram_groups,
-      ft.image_numbers = image_nums, ft.window_groups = window_groups, ft.work_groups = work_g, ft.lease_groups = lease_g,
-      ft.room_whole = m.lend_room_numbers();
+      ft.window_groups = window_groups, ft.work_groups = start_work_g, ft.room_whole = m.lend_room_numbers();
       refuse_start("%s", rules::floor_refusal(ft).c_str());
     }
     srv::mem_watch_init(&ring, keep_bytes);
@@ -1423,7 +1417,7 @@ int main(int argc, char** argv) {
     // request and before kept conversations are read back, and kept while the engine runs; before the Engram cache's hand-over, which
     // takes every group the pool can lend beyond the requests' room (the floor counts the work areas: work_g). A take that fails on any
     // rank fails on all: the engine serves text and answers a pixel request with an error until the next start
-    if (vision && a.leases) {  // --leases: taken at the first image request's admission; kept by K until then
+    if (vision && a.leases) {
       m.vision_areas_on_demand();
       std::printf("rank %d: vision work area: %llu MiB, taken at the first image request (--leases)\n", a.rank, (unsigned long long)work_mib);
     } else if (vision) {

@@ -270,6 +270,18 @@ int main() {
     t.unavailable(235.0, 229.5);
     check(!t.has(9, 2), "it is refused once the helper has been down 5 s");
   }
+  {
+    lease::Table t(kMax);
+    t.stage(9, 1, {4 * MiB, 10 * MiB, 0}, true, 100.0);
+    t.stage(9, 2, {4 * MiB, 10 * MiB, 0}, true, 101.0);
+    t.take_effects();
+    check(t.refuse_oldest() && !t.has(9, 1) && t.has(9, 2), "the oldest waiting ask is refused; the younger still waits");
+    int http = 0;
+    for (const lease::Effect& e : t.take_effects())
+      if (e.kind == lease::Effect::kFrame && e.terminal) http = lease::http_of(e.st);
+    check(http == 503, "its frame is kStagedRefused, unavailable: the front-end answers 503");
+    check(t.refuse(9, 2) && !t.has(9, 2) && !t.refuse(9, 2) && !t.refuse_oldest(), "a named lease is refused once; nothing left to refuse");
+  }
   {  // the reader's E is set before the granted frame is sent: a front-end that sends its SUBMIT as soon as it reads the grant finds it
      // readable (the effects are applied in their order: kSetE before kFrame)
     lease::Table t(kMax);
@@ -283,6 +295,27 @@ int main() {
       ++i;
     }
     check(set_at >= 0 && frame_at >= 0 && set_at < frame_at, "a grant sets the reader's E before its granted frame is sent");
+  }
+  {
+    lease::Table t(kMax, 120.0);
+    t.stage(3, 1, {3 * MiB, 0, 0}, false, 0);
+    t.grant(8 * MiB);
+    check(t.granted_unsubmitted(10) == 3 * MiB, "a lease granted, no SUBMIT yet, asked 10 s ago: its 3 MiB count");
+    t.reconcile(3, {1}, 119);
+    std::printf("     listed at 119, granted_unsubmitted(121): %llu MiB\n", (unsigned long long)(t.granted_unsubmitted(121) >> 20));
+    check(t.granted_unsubmitted(121) == 0, "red: a lease the front-end only lists is no reason to wait 120 s after its last ask: 0 [3 MiB]");
+    t.stage(3, 1, {2 * MiB, 0, 0}, false, 125);
+    std::printf("     asked again at 125, granted_unsubmitted(130): %llu MiB\n", (unsigned long long)(t.granted_unsubmitted(130) >> 20));
+    check(t.granted_unsubmitted(130) == 2 * MiB, "a new ask renews it: 2 MiB");
+    t.stage(3, 1, {1 * MiB, 0, 0}, false, 899);
+    std::printf("     asked again at 899, granted_unsubmitted(901): %llu MiB\n", (unsigned long long)(t.granted_unsubmitted(901) >> 20));
+    check(t.granted_unsubmitted(901) == 0, "red: nor 900 s after its first, whatever it asks: 0 [1 MiB]");
+    lease::Table u(kMax, 120.0);
+    u.stage(3, 1, {3 * MiB, 0, 0}, false, 1);
+    u.tick(100);
+    u.grant(8 * MiB);
+    std::printf("     waited until 100, granted_unsubmitted(150): %llu MiB\n", (unsigned long long)(u.granted_unsubmitted(150) >> 20));
+    check(u.granted_unsubmitted(150) == 3 * MiB, "an ask that waits does not age: 3 MiB at 150 (0 without tick's line)");
   }
   std::printf("lease_table_test: %d checks, %d failed\n", checks, fails);
   std::printf("lease_table_test: %s\n", fails ? "FAIL" : "PASS");

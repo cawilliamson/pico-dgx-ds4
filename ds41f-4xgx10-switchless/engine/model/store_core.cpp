@@ -3104,9 +3104,11 @@ int StoreCore::vacate(uint32_t from) {
   Store& s = store_of();
   last_move = MoveInfo();
   last_vacate = VacateWhy();
+  last_vacate.seq = ++vacates;
   // A busy answer says why: `kind` and what names it, kept for the server's line.
   const auto fail = [&](int kind, uint32_t number = 0, int handle = 0, int line = -1, uint32_t nrefs = 0, uint32_t nnames = 0) {
     last_vacate = VacateWhy();
+    last_vacate.seq = vacates;
     last_vacate.kind = kind, last_vacate.from = from, last_vacate.number = number, last_vacate.handle = handle, last_vacate.line = line;
     last_vacate.refs = nrefs, last_vacate.names = nnames;
     return sc.ret(1);

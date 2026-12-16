@@ -53,6 +53,7 @@
 #include "server/bounds.h"
 #include "server/cancel.h"
 #include "server/img_hold.h"
+#include "server/img_room.h"
 #include "server/reclaim.h"
 #include "server/rows_loan.h"
 #include "server/split_pace.h"
@@ -1077,7 +1078,7 @@ class Server {
         wait_.pop_front();
         admit(std::move(rq), true);
       } else if (!wait_.empty() && !vit_gated(wait_.front()) && flying_.empty() && pfq_.empty() && rot_.empty() && ready_.empty() && wait_.front().h.req_id != rescued_req_ &&
-                 window_ready(wait_.front()) && !imager_work()) {
+                 window_ready(wait_.front()) && !imager_work() && now_s() >= img_admit_at_) {
         rescued_req_ = wait_.front().h.req_id;  // once: a request that goes back to the queue (its window) is not tried again at once
         Request rq = std::move(wait_.front());  // nothing runs: what keeps it from a slot never goes by waiting (admit: rescue)
         wait_.pop_front();
@@ -2139,8 +2140,30 @@ class Server {
         wait_say(rq, fe::kWaitSlot, "no line can be had for " + std::to_string(need) + " positions: their numbers do not fit the pool now");
         return wait_.push_back(std::move(rq));
       }
-      // nothing runs and nothing waits ahead: what the pool does not hold now it never will. It is made to fit, or answered.
-      if (!rescue(rq, need, base, blocked)) return;
+      // Idle: waiting cannot free more memory.
+      const int64_t rows = img_extra(sid);
+      const uint64_t base_was = rq.h.base_session_id;
+      const bool fits = rescue(rq, need, base, blocked, rows <= 0);
+      imgroom::Act a = imgroom::Act::Go;
+      if (!fits && rows > 0) {
+        cs = find_at(sid, factor_for((int64_t)rq.prompt.size()));
+        a = count_short(need, sid, base, rq_pref, cs ? cs->slot : -1);
+      }
+      const imgroom::Idle answer = imgroom::idle_answer(fits, rows, a);
+      rq.h.base_session_id = imgroom::base_after(answer, base_was, rq.h.base_session_id);
+      switch (answer) {
+        case imgroom::Idle::Start: break;
+        case imgroom::Idle::TooLong: return;
+        case imgroom::Idle::Refuse: {
+          const refusal::Why why = refusal::refused(fe::kUnavailable, "the store has no memory for this request's images now");
+          done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+          return Io::forget(rq);
+        }
+        case imgroom::Idle::Again:
+          rescued_req_ = 0, img_admit_at_ = now_s() + 1.0;
+          wait_say(rq, fe::kWaitPool, "its images' rows need numbers the store is freeing");
+          return wait_.push_front(std::move(rq));
+      }
     }
     wait_end(rq, "it goes on");
     start(std::move(rq));
@@ -2151,7 +2174,7 @@ class Server {
   // divergent turn restarts further back or cold, slower and never wrong); then a fork is admitted without its base (read
   // cold); what still does not fit is answered at once with the numbers. false: answered.
   template <class Blocked>
-  bool rescue(Request& rq, int need, uint64_t& base, Blocked&& blocked) {
+  bool rescue(Request& rq, int need, uint64_t& base, Blocked&& blocked, bool answer = true) {
     const uint64_t sid = rq.h.session_id;
     const unsigned long long req = (unsigned long long)rq.h.req_id;
     if (Session* own = find_at(sid, factor_for((int64_t)rq.prompt.size()))) {
@@ -2183,11 +2206,12 @@ class Server {
         std::printf("serve: req %llu: %d window bookmarks of its conversation dropped to fit the pool (%d numbers)\n", req, dropped,
                     m_.slot_chunks_total());
     }
-    if (blocked() && base) {
-      rq.h.base_session_id = 0, base = 0;
-      std::printf("serve: req %llu: its base does not fit the pool beside it: the request is read cold\n", req);
-    }
-    if (!blocked()) return true;
+    const bool cold = blocked() && base;
+    if (cold) rq.h.base_session_id = 0, base = 0;
+    const bool fits_now = !blocked();
+    if (cold && (fits_now || answer)) std::printf("serve: req %llu: its base does not fit the pool beside it: the request is read cold\n", req);
+    if (fits_now) return true;
+    if (!answer) return false;
     char msg[200];
     std::snprintf(msg, sizeof msg, "the pool of %d numbers cannot hold this request: %d positions need %d numbers", m_.slot_chunks_total(), need,
                   m_.slot_chunks_for(0, need));
@@ -2589,7 +2613,8 @@ class Server {
         }
       }
       int k = il::first_that_begins(fits);
-      if (k >= 0 && il_.burst_gap && !rot_.empty()) {  // the gap's budget: of those that can begin, the fewest rows (il::burst_pick)
+      if (k < 0 && queued_short(*pfq_.front())) return;
+      if (k >= 0 && il_.burst_gap && !rot_.empty()) {
         std::vector<il::BurstCand> v;
         std::vector<int> at;
         for (size_t i = 0; i < fits.size(); ++i)
@@ -3122,7 +3147,7 @@ class Server {
       const int64_t ask = pull::grow_ask(add, f.img_resv);  // beyond what its slot has reserved for its rows
       if (ask > 0) {
         img_ask_.note(sid, f.rq.h.req_id, ask);
-        if (!room_for(r.s, f.upto, none, sid, base, pref)) {
+        if (!room_for(r.s, f.upto, none, sid, base, pref, false)) {
           img_ask_.taken(sid);
           continue;
         }
@@ -3653,7 +3678,11 @@ class Server {
     // the session that holds slot s (unless it is the fork's own base) leaves the line first, in a command of its own:
     // its numbers then belong to a conversation no line holds, which room_for may evict for this request
     if (slot_[s] && slot_[s] != sid && !src_live) persist_slot(s, true, holds(sid, base));
-    if (!room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room", s, need, keep, sid, base, pref);
+    if (img_extra(sid) > 0) {
+      if (Begin b; !rows_room(f, resume, "no room", s, need, keep, sid, base, pref, &b)) return b;
+    } else if (!room_for(s, need, keep, sid, base, pref)) {
+      return begin_waits(f, "no room", s, need, keep, sid, base, pref);
+    }
     wait_logged_ = 0;
     int p = src ? std::min(lcp_img(*src, prompt, f.rq.spans), n - 1) : 0;
     const int parted = p;  // where the prompt leaves src's history, however much of src's state is there to restart from
@@ -3685,13 +3714,13 @@ class Server {
         const int cap = std::max(m_.prefill_rows_cap(0), m_.prefill_rows_cap(1));
         f.img_allow = pull::read_allowance(pull::take_rows(f.rq.spans, q), (size_t)cap, span_max, r.ahead);
         img_ask_.note(sid, h.req_id, f.img_allow);
-        if (!room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room for its image rows' allowance", s, need, keep, sid, base, pref);
+        if (Begin b; !rows_room(f, resume, "no room for its image rows' allowance", s, need, keep, sid, base, pref, &b)) return b;
       } else if (!img_go || f.img_grow) {
         img_ask_.taken(sid);
       } else if (const int64_t want = (int64_t)model::imgrows::numbers_for(pull::take_rows(f.rq.spans, q)); img_extra(sid) != want) {
         const bool more = img_extra(sid) < want;
         note_image_ask(f.rq, q);
-        if (more && !room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room for its image rows", s, need, keep, sid, base, pref);
+        if (Begin b; more && !rows_room(f, resume, "no room for its image rows", s, need, keep, sid, base, pref, &b)) return b;
       }
     }
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
@@ -3859,6 +3888,7 @@ class Server {
     }
     r.S = S, r.s = s, r.n = n, r.q = q, r.ced = ced, r.pos = q;
     r.rows_set = n - q > o_.prefill_rows ? pick_rows_set() : 0;  // a prompt that fits the standing buffers never holds the lent set
+    loan_used_ = loan_used_ || r.rows_set == 1;
     r.cap = m_.prefill_rows_cap(r.rows_set);
     return Begin::Began;
   }
@@ -3911,6 +3941,7 @@ class Server {
   rowsloan::AskPeak ask_peak_;   // the largest ask of give_back in the last ten minutes (what a take must leave)
   int64_t loan_high_ = 0;        // the store's high mark, numbers (max(256 MiB, 1/16 of the store)), in every mode
   bool loan_was_held_ = false;
+  bool loan_used_ = false;
   bool loan_why_said_ = false, loan_busy_said_ = false;
   int loan_readers() const {
     int n = 0;
@@ -3947,6 +3978,7 @@ class Server {
     if (!loan_enabled() || t < loan_check_) return;
     loan_check_ = t + 1.0;
     m_.tenant_mark_idle(model::lend::kTenantPrefill, !loan_in_use());
+    if (rowsloan::came_free(loan_held(), loan_used_, loan_in_use())) loan_used_ = false, room_changed();
     const bool held = loan_held();
     if (held && !loan_was_held_) loan_cool_.taken(t);
     if (!held) loan_forced_ = false;
@@ -4474,10 +4506,11 @@ class Server {
   // flight leave their slots (their state saved to the store, their chunks back to the pool) until the pool can
   // commit it, counting what the store will give back at the reservation (giveable, with every slot's session left
   // alone: what Model::slot_reserve does). false when only running requests hold the rest (the caller waits)
-  bool room_for(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr = {}) {
+  // `tiers`: false for an image request's rows; its tiers run from imgroom::short_step.
+  bool room_for(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr = {}, bool tiers = true) {
     char why[48];
     std::snprintf(why, sizeof why, "a request of %d positions", need);
-    return give_back(room_n(s, need, keep, sid, base, pr), keep, sid, base, s, 0, why);
+    return give_back(room_n(s, need, keep, sid, base, pr), keep, sid, base, s, 0, why, true, true, tiers);
   }
   // Whether every request in flight holds what it was reserved beyond what is free and what eviction gives: the numbers
   // a consumer asks for (`n`, and best effort `margin` more) must come from free and unreserved numbers and from the
@@ -4488,8 +4521,9 @@ class Server {
   // would cost a restart point (a bookmark: each detach takes an end bookmark of its own); `n` alone decides the answer.
   // `may_close`: a window no request needs is closed only for a consumer that would otherwise wait or fail (a request, its
   // growth, a copy, a window); a bookmark or a read-back that finds no room only starts a later turn further back.
+  // `tiers`: false for an image take: free numbers, idle lines and the cache at rest only.
   bool give_back(int64_t n, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, int skip_slot, int64_t margin,
-                 const char* why, bool may_close = true, bool paused_too = true) {
+                 const char* why, bool may_close = true, bool paused_too = true, bool tiers = true) {
     auto short_by = [&](int64_t w) {
       const int64_t u = m_.slot_spare();
       return u < w && u + giveable(keep, sid, base, true) < w;
@@ -4519,24 +4553,170 @@ class Server {
     // the cache and the idle lines gave what they had. For a consumer that would otherwise wait or fail (never for a bookmark's room or a
     // read-back): a window no request needs is closed, then the Engram cache gives a group, and last the prefill's second set goes back
     // (rowsloan::give_order). A group or the set arrives at its change's poll: the answer is still no, and the consumer asks again
-    if (!may_close) return false;
-    for (const rowsloan::Tier tier : rowsloan::give_order()) {
-      if (tier == rowsloan::Tier::Window) {
-        if (close_unused_window() && !short_by(n)) return true;
-      } else if (tier == rowsloan::Tier::Engram) {
-        if (engram_give_way()) return false;
-      } else if (loan_give_way(now_s(), why)) {
-        return false;
-      }
+    if (!may_close || !tiers) return false;
+    return rowsloan::tiers_give(true, [&] { return close_unused_window(); }, [&] { return engram_give_way(); },
+                                [&] { return loan_give_way(now_s(), why); }, [&] { return short_by(n); }) == 1;
+  }
+  // The numbers a request in slot s still lacks after the usual reclaim.
+  int64_t room_lack(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr) const {
+    return room_n(s, need, keep, sid, base, pr) - m_.slot_spare() - giveable(keep, sid, base, true);
+  }
+  // The requests that hold memory, as img_room.h sees them.
+  std::vector<imgroom::Flight> flight_views(bool areas) const {
+    std::vector<imgroom::Flight> v;
+    const auto line = [&](uint64_t sid) { return std::find(slot_.begin(), slot_.end(), sid) != slot_.end(); };
+    const auto lease = [&](const Request& rq) { return o_.leases && table_.has(conn_key(rq.conn), rq.h.req_id); };
+    for (const Flight& f : rot_) v.push_back(imgroom::view(f.rq.h.session_id, f.parked, f.rq.wait.kind, true, line(f.rq.h.session_id), lease(f.rq)));
+    for (const auto& q : pfq_)
+      if (q->begun) v.push_back(imgroom::view(q->f.rq.h.session_id, q->f.parked, q->f.rq.wait.kind, true, false, lease(q->f.rq)));
+    const bool any = std::any_of(v.begin(), v.end(), imgroom::moves);
+    const auto queued = [&](const Request& rq, bool waits) { if (lease(rq)) v.push_back(imgroom::queued_view(rq.h.session_id, waits, any)); };
+    for (size_t i = 0; i < pfq_.size(); ++i)
+      if (!pfq_[i]->begun) queued(pfq_[i]->f.rq, i >= 8 || pfq_[i]->f.rq.wait.waits());
+    for (const Request& rq : ready_) queued(rq, false);
+    for (const Request& rq : wait_) queued(rq, rq.wait.waits());
+    for (const Request& rq : held_) queued(rq, true);
+    if (!areas)
+      for (const Request& rq : lease_wait_)
+        if (table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, true) != lease::Admit::Wait) queued(rq, false);
+    return v;
+  }
+
+  // What img_room.h is told about an image take that is short of `lack`.
+  imgroom::State short_state(imgroom::Take take, bool groups, int64_t lack, uint64_t sid) {
+    imgroom::State st;
+    st.take = take, st.groups = groups, st.lack = lack;
+    st.reclaim_s = reclaim_since_ > 0 ? now_s() - reclaim_since_ : 0;
+    const bool eg = m_.engram_lend_enabled() && o_.engram_min_mib >= 0;
+    const int tg = imgroom::tier_groups(eg ? (int)m_.engram_lend_info().groups : 0, eg ? m_.engram_groups_for_mib(o_.engram_min_mib) : 0,
+                                        eg && imgroom::give_blocked(engram_goal_mib_, (int64_t)m_.engram_lend_info().mib,
+                                                                    engram_backoff_.blocked((uint64_t)engram_goal_mib_, now_s(), engram_gen_)),
+                                        loan_held() ? loan_groups_ : 0, loan_backoff_.blocked(0, now_s(), loan_gen_));
+    st.tiers = groups ? tg : (int64_t)tg * model::lend::kGroupNums;
+    st.sum = take == imgroom::Take::Lease && !media_one_ && table_.book().want_first_bytes() < table_.book().want_bytes();
+    st.change = m_.tenant_active(), st.owed = m_.window_owed(), st.imager = imager_work();
+    st.running = imgroom::others_running(flight_views(take == imgroom::Take::Areas), sid, groups);
+    st.unsubmitted = table_.granted_unsubmitted(now_s());
+    return st;
+  }
+  // Lets the tiers give way for an image take; true when one began giving or the row set is held.
+  bool image_tiers(const char* who) {
+    return rowsloan::tiers_give(false, [] { return false; }, [&] { return engram_give_way(); }, [&] { return loan_give_way(now_s(), who); },
+                                [] { return true; }) != 0 || (loan_held() && loan_in_use());
+  }
+  // A request's image rows: reclaim without tiers, then imgroom::short_step.
+  imgroom::Act rows_short(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr) {
+    return imgroom::short_step(
+        [&] { return room_for(s, need, keep, sid, base, pr, false) || (close_unused_window() && room_for(s, need, keep, sid, base, pr, false)); },
+        [&] { return short_state(imgroom::Take::Rows, false, room_lack(s, need, keep, sid, base, pr), sid); },
+        [&] { return image_tiers("an image request's rows"); });
+  }
+  // A grow of image staging or the work areas short of numbers or group room: imgroom::short_step decides.
+  void image_short(bool media, bool groups, double t) {
+    const int id = media ? model::lend::kTenantMedia : model::lend::kTenantWork;
+    double& next = media ? media_next_ : work_next_;
+    double& reclaim = media ? media_reclaim_at_ : work_reclaim_at_;
+    const char* who = media ? "an image request's lease" : "the image encoder's work areas";
+    const int have = m_.tenant_group_count(id);
+    const int grow = media ? model::lend::media_step_groups((uint64_t)media_goal_mib_ << 20, have, m_.group_bytes(), INT_MAX)
+                           : m_.tenant_step_groups(id, work_goal_mib_);
+    const int64_t n = (int64_t)grow * model::lend::kGroupNums;
+    const imgroom::Act a = imgroom::short_step(
+        [&] { return !groups && (give_back(n, {}, 0, 0, -1, 0, who, true, true, false) || close_unused_window()); },
+        [&] { return short_state(media ? imgroom::Take::Lease : imgroom::Take::Areas, groups,
+                                 groups ? have + grow - m_.tenant_last_room(id) : n - m_.slot_spare() - giveable({}, 0, 0, true), 0); },
+        [&] { return image_tiers(who); });
+    if (a == imgroom::Act::Go) room_at_[id & 15] = 0, reclaim = 0;
+    else if (a == imgroom::Act::FirstAlone) media_one_ = true, next = 0, reclaim = 0;
+    else if (a == imgroom::Act::Refuse) next = image_refusal(media) ? 0 : lendpace::room_retry_at(t, false), reclaim = 0;
+    else (groups ? next : reclaim) = lendpace::image_retry_at(t, groups, a == imgroom::Act::Tiers);
+  }
+  // Keeps an image request from a line: reclaim, then short_step on the count's own lack.
+  imgroom::Act count_short(int need, uint64_t sid, uint64_t base, PromptRef pr, int own) {
+    int s = own >= 0 && fits(own, need) ? own : -1;
+    for (int t = 0; s < 0 && t < (int)slot_.size(); ++t)
+      if (fits(t, need)) s = t;
+    if (s < 0) return imgroom::Act::Refuse;
+    return imgroom::short_step(
+        [&] { return close_unused_window(); },
+        [&] {
+          MemCache mc;
+          int64_t have = 0, want = 0;
+          mem_sums(s, need, {}, sid, base, &mc, &have, &want, pr);
+          return short_state(imgroom::Take::Rows, false, want - have, sid);
+        },
+        [&] { return image_tiers("an image request's rows"); });
+  }
+  // An image request's room at its begin, line and rows in one count; false: *out is the begin's answer.
+  bool rows_room(Flight& f, bool resume, const char* what, int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base,
+                 PromptRef pr, Begin* out) {
+    const imgroom::Act a = rows_short(s, need, keep, sid, base, pr);
+    if (a == imgroom::Act::Go) return true;
+    if (a == imgroom::Act::Refuse && !resume) {
+      f.err = "the store has no memory for this request's images now (every conversation it could free is freed, and nothing in flight will free more)";
+      std::printf("serve: req %llu: %s; refused\n", (unsigned long long)f.rq.h.req_id, f.err.c_str());
+      *out = ended_at_start(f, fe::kUnavailable);
+    } else {
+      *out = begin_waits(f, what, s, need, keep, sid, base, pr);
     }
     return false;
   }
-  // A grow of image staging or of the encoder's work areas lacks room, and a request waits on it: the same tiers give way, in the same order.
-  // (The Engram cache's own grow sends nothing away: it waits for room.)
-  void grow_give_way(double t) {
-    for (const rowsloan::Tier tier : rowsloan::give_order()) {
-      if (tier == rowsloan::Tier::Window ? close_unused_window() : tier == rowsloan::Tier::Engram ? engram_give_way() : loan_give_way(t, "a tenant's grow")) return;
+  // An image tenant's grow answered busy: its cut cannot be cleared now; the idle line it named lets go.
+  void image_stuck(bool media) {
+    double& next = media ? media_next_ : work_next_;
+    imgroom::State st = short_state(media ? imgroom::Take::Lease : imgroom::Take::Areas, false, 1, 0);
+    st.tiers = 0;
+    const imgroom::Act a = imgroom::decide(st);
+    if (a == imgroom::Act::FirstAlone) media_one_ = true, next = 0;
+    else if (a == imgroom::Act::Refuse) next = detach_busy_line() || image_refusal(media) ? 0 : lendpace::room_retry_at(now_s(), false);
+  }
+  bool detach_busy_line() {
+    std::vector<bool> idle(slot_.size());
+    for (int t = 0; t < (int)slot_.size(); ++t) idle[(size_t)t] = slot_[t] && idle_slot(t, {}, 0, 0);
+    bool any = false;
+    for (const int t : imgroom::lines_to_detach(idle, m_.busy_line())) persist_slot(t, true), any = true;
+    return any;
+  }
+  // A queued request that the count keeps from ever beginning is refused (DONE kUnavailable, 503).
+  bool queued_short(Long& L) {
+    Flight& f = L.f;
+    const uint64_t sid = f.rq.h.session_id, base = bkf(f);
+    const int need = need_long(L);
+    const PromptRef pr = ask_of(f.rq);
+    if (!imgroom::judge_queued(L.resume, img_extra(sid), pick_slot({}, need, sid, base, pr) >= 0)) return false;
+    const Session* cs = find_at(sid, f.fac);
+    if (count_short(need, sid, base, pr, cs ? cs->slot : -1) != imgroom::Act::Refuse) return false;
+    f.err = "the store has no memory for this request's images now (every conversation it could free is freed, and nothing in flight will free more)";
+    std::printf("serve: req %llu: %s; refused\n", (unsigned long long)f.rq.h.req_id, f.err.c_str());
+    end_queued(L, fe::kUnavailable);
+    drop_long(&L);
+    return true;
+  }
+  // When the store cannot give image memory and nothing will, ends the waiting asks with 503; true if any.
+  bool image_refusal(bool media) {
+    std::printf("serve: the store has no memory for %s now: the usual reclaim gave what it had, no tier can cover the lack and nothing in "
+                "flight will free it; refused (503)\n", media ? "an image request's lease" : "the image encoder's work areas");
+    if (media) {
+      const bool ended = table_.refuse_oldest();
+      apply_lease_effects();
+      return ended;
     }
+    for (auto it = lease_wait_.begin(); it != lease_wait_.end(); ++it) {
+      if (table_.peek(conn_key(it->conn), it->h.req_id, it->pulling, pull::kWindowBytes, true) == lease::Admit::Wait) continue;
+      Request rq = std::move(*it);
+      lease_wait_.erase(it);
+      const refusal::Why why = refusal::refused(fe::kUnavailable, "the store has no memory for the image encoder's work areas now");
+      done(rq, why.reason, 0, 0, now_s(), 0, why.text);
+      Io::forget(rq);
+      return true;
+    }
+    return false;
+  }
+  // A change in the store's group room happened: image grows that wait for it are asked again now.
+  void room_changed() {
+    const double t = now_s();
+    if (lendpace::room_waits(t, media_next_)) media_next_ = 0;
+    if (lendpace::room_waits(t, work_next_)) work_next_ = 0;
   }
   // The numbers the conversations at rest (on no line) hold with no copy on the SSD yet: what a copy in this pause makes takeable
   int64_t uncopied(const std::set<uint64_t>& keep, uint64_t sid, uint64_t base) const {
@@ -5800,7 +5980,8 @@ class Server {
   // tenant 15) whose size is not its goal, not backed off and, for a grow, with room (lendpace::next_change). A grow with no room is passed
   // over: the next tenant's change is looked at (the loan's give-back may be what makes the room), and no run is paused for it.
   int lend_begin_id(double t) {
-    grow_short_ = grow_short_req_ = false;
+    grow_short_ = false;
+    short_media_ = short_work_ = false;
     if (!m_.engram_lend_enabled() && !m_.tenant_other_enabled()) return -1;
     const int64_t cur = m_.engram_lend_enabled() ? (int64_t)m_.engram_lend_info().mib : engram_goal_mib_;
     lendpace::Want w[5];
@@ -5822,19 +6003,20 @@ class Server {
     // (never backed off for minutes: requests wait on it)
     const int64_t media_cur = tenant_size_mib(model::lend::kTenantMedia);
     w[3].id = model::lend::kTenantMedia;
-    w[3].wanted = o_.leases && media_goal_mib_ != media_cur && t >= media_next_;
+    w[3].wanted = o_.leases && media_goal_mib_ != media_cur && lendpace::image_may_ask(t, media_next_, media_fence_);
     w[3].grow = w[3].wanted && media_goal_mib_ > media_cur;
-    // the work areas (tenant 3) with --leases: taken at first use, given back after the linger (lease_tick); never backed off
     const int64_t work_cur = tenant_size_mib(model::lend::kTenantWork);
     w[4].id = model::lend::kTenantWork;
-    w[4].wanted = o_.leases && work_goal_mib_ >= 0 && work_goal_mib_ != work_cur && t >= work_next_;
+    w[4].wanted = o_.leases && work_goal_mib_ >= 0 && work_goal_mib_ != work_cur && lendpace::image_may_ask(t, work_next_, work_fence_);
     w[4].grow = w[4].wanted && work_goal_mib_ > work_cur;
     const int64_t goals[5] = {engram_goal_mib_, loan_mib_, tenant_goal_mib_, media_goal_mib_, work_goal_mib_};
     for (int i = 0; i < 5; ++i)
       if (w[i].wanted && w[i].grow) {
-        w[i].has_room = change_has_room(w[i].id, goals[i], t);
+        w[i].has_room = change_has_room(w[i].id, goals[i], t) ||
+                        ((w[i].id == model::lend::kTenantMedia || w[i].id == model::lend::kTenantWork) && room_nums_[w[i].id & 15]);
         grow_short_ = grow_short_ || !w[i].has_room;
-        grow_short_req_ = grow_short_req_ || (!w[i].has_room && (w[i].id == model::lend::kTenantMedia || w[i].id == model::lend::kTenantWork));
+        if (!w[i].has_room && w[i].id == model::lend::kTenantMedia) short_media_ = true;
+        if (!w[i].has_room && w[i].id == model::lend::kTenantWork) short_work_ = true;
       }
     if (grow_short_ && !grow_said_) {
       grow_said_ = true, grow_wait_t0_ = t;
@@ -5852,11 +6034,13 @@ class Server {
     if (t < room_at_[id & 15]) return room_ok_[id & 15];
     bool ok = true;
     const int g = m_.tenant_step_groups(id, mib);
+    room_nums_[id & 15] = true;
     if (g > 0) {
       const model::Model::TakeRoom tr = m_.take_room(g);
       const int64_t have = pool_have_for(-1, {}, 0, 0, m_.slot_spare());
       ok = !tr.fixed && have >= tr.removed;
       room_have_ = have, room_need_ = tr.removed;
+      room_nums_[id & 15] = have >= tr.removed;
     }
     room_at_[id & 15] = t + 0.25, room_ok_[id & 15] = ok;
     return ok;
@@ -5878,7 +6062,12 @@ class Server {
   double room_at_[16] = {};        // change_has_room's answer by tenant, and until when it is kept
   bool room_ok_[16] = {};
   bool grow_short_ = false;        // the last lend_begin_id passed over a wanted grow for want of room (a waiter for the imager: splitpace::pool_waiter)
-  bool grow_short_req_ = false;    // ... and it was a grow a request waits on (image staging, the work areas)
+  bool short_media_ = false, short_work_ = false;
+  double media_reclaim_at_ = 0, work_reclaim_at_ = 0;
+  bool room_nums_[16] = {};
+  double reclaim_since_ = 0;
+  int media_fails_ = 0, work_fails_ = 0;
+  double img_admit_at_ = 0;
   bool grow_said_ = false;         // the line "waits for room" was printed and its end not yet
   int64_t room_have_ = 0, room_need_ = 0;
   double grow_wait_t0_ = 0;
@@ -6335,7 +6524,7 @@ class Server {
     const double t = now < 0 ? now_s() : now;
     st.config_waiting = io_.config_pending();
     st.change_active = m_.tenant_active();
-    if (!st.change_active) lease_goals(t);  // a linger that ended during the run is a change wanted now
+    if (!st.change_active) lease_goals(t);
     st.begin_wanted = !st.change_active && lend_begin_id(t) >= 0;
     st.lease_due = lease_due_now();  // an image request waiting for its lease's grant or its admission: the loop's lease_tick does both
     // the settle lend_tick would run: the same gate and interval (a pause that no tick answers would repeat)
@@ -6405,6 +6594,8 @@ class Server {
     *why = (uint64_t)w | (uint64_t)(id & 255) << 8;
   }
   void lend_tick() {
+    const bool at_work = m_.tenant_active() || m_.window_owed() > 0 || (o_.leases && table_.open() > 0 && imager_work());
+    reclaim_since_ = at_work ? (reclaim_since_ > 0 ? reclaim_since_ : now_s()) : 0;
     if (join_active()) return;  // a join in flight is a store change in the tenants' one queue: they wait at most its length
     if (!m_.engram_lend_enabled() && !m_.tenant_other_enabled()) return;
     const double t = now_s();
@@ -6420,7 +6611,8 @@ class Server {
     } else {
       id = lend_begin_id(t);
       if (id < 0) {
-        if (grow_short_req_) grow_give_way(t);  // a grow a request waits on lacks room: a window, the Engram cache, then the loan's second set give way (the change is begun next)
+        if (short_media_ && t >= media_reclaim_at_) image_short(true, false, t);
+        if (short_work_ && t >= work_reclaim_at_) image_short(false, false, t);
         return;
       }
       c.rows = model::Model::kLendBegin;
@@ -6428,9 +6620,9 @@ class Server {
                          : id == model::lend::kTenantMedia ? media_goal_mib_ : id == model::lend::kTenantWork ? work_goal_mib_ : tenant_goal_mib_);
       // a grow takes its numbers from the pool's room: idle lines let their conversations go first (never a window or the Engram cache's own).
       // Image staging's grow does not: its room is counted first and a grow it does not cover waits
-      if (const int g = id == model::lend::kTenantMedia || id == model::lend::kTenantPrefill ? 0 : m_.tenant_step_groups(id, c.pos0);  // the row set's take detaches no line: its policy counted the room (loan_ready)
+      if (const int g = id == model::lend::kTenantPrefill ? 0 : m_.tenant_step_groups(id, c.pos0);
           g > 0 && !give_back((int64_t)g * model::lend::kGroupNums, {}, 0, 0, -1, 0, model::lend::tenant_name(id), false)) {
-        room_at_[id & 15] = t + 1.0, room_ok_[id & 15] = false;
+        room_at_[id & 15] = t + 1.0, room_ok_[id & 15] = false, room_nums_[id & 15] = false;
         return;
       }
     }
@@ -6439,6 +6631,7 @@ class Server {
     const bool areas = id == model::lend::kTenantWork;
     int64_t loan_goal_mib = loan_goal_ == 1 ? loan_mib_ : 0;
     int64_t& goal = engram ? engram_goal_mib_ : loan ? loan_goal_mib : media ? media_goal_mib_ : areas ? work_goal_mib_ : tenant_goal_mib_;
+    const bool image_grow = (media || areas) && goal > tenant_size_mib(id);
     double& next = engram ? engram_next_ : loan ? loan_next_ : media ? media_next_ : areas ? work_next_ : tenant_next_;
     model::lend::Backoff media_backoff;  // image staging and the work areas are never backed off (requests wait on them): asked again in a second
     model::lend::Backoff& backoff = engram ? engram_backoff_ : loan ? loan_backoff_ : (media || areas) ? media_backoff : tenant_backoff_;
@@ -6460,11 +6653,14 @@ class Server {
     if (st == M::kLendDone || st == M::kLendFailed) {
       publish_forced_ = true;  // STATS shows the change at once
       publish();
+      room_changed();
     }
     if (st == M::kLendPending) {
       engram_poll_at_ = now_s() + 0.05;
     } else if (st == M::kLendDone) {
       win_retry_at_ = 0;  // groups came back to the pool: a consumer that waited for them asks again at once
+      if (media) media_fails_ = 0, media_fence_ = 0;
+      if (areas) work_fails_ = 0, work_fence_ = 0;
     } else if (st == M::kLendBusy) {
       ++lend_busy_total_;  // STATS: a tenant change answered busy
       ++busy_count_;
@@ -6472,11 +6668,18 @@ class Server {
       std::printf("serve: the %s's change answered busy though room was counted (a quarter number sits in the cut, or the room went); asked again in %.0f s (%s)\n",
                   model::lend::tenant_name(id), delay, m_.busy_why().c_str());
       next = now_s() + delay;
-    } else if (media && st == M::kLendNoRoom && !media_one_) {  // the sum of the asks has no room: the first ask alone is asked for now
-      media_one_ = true;
-      next = 0;
+      if (media || areas) image_stuck(media);
     } else if ((media || areas) && (st == M::kLendSame || st == M::kLendNoRoom || st == M::kLendFailed)) {
-      next = now_s() + 1.0;  // the leases' asks (or the requests waiting for the areas) wait; the change is asked again in a second
+      if (st == M::kLendNoRoom) image_short(media, true, t);
+      else {
+        const bool failed = st == M::kLendFailed;
+        int& f = media ? media_fails_ : work_fails_;
+        f = lendpace::image_fails_after(f, failed, image_grow);
+        next = lendpace::image_fail_retry_at(now_s(), failed, image_grow);
+        double& fence = media ? media_fence_ : work_fence_;
+        fence = failed && image_grow ? next : 0;
+        if (lendpace::image_fails_over(f)) f = 0, fence = 0, next = image_refusal(media) ? 0 : lendpace::room_retry_at(now_s(), false);
+      }
     } else if (st == M::kLendSame || st == M::kLendNoRoom || st == M::kLendFailed) {
       backoff.fail((uint64_t)goal, now_s(), gen);
       if (st == M::kLendFailed) win_retry_at_ = 0;  // its groups are back in the pool, or owed
@@ -6554,6 +6757,7 @@ class Server {
     run_window(m_, c);
     wd_.started = 0;
     digest("window settle");
+    room_changed();
   }
   // Whether a request that waits is worth trying again now: a window it needs was refused for a moment ago
   bool window_ready(const Request& rq) const {
@@ -6908,7 +7112,9 @@ class Server {
           if (std::vector<char> b = frames::staged_frame(c->version, e.st); !b.empty()) io_.send(c, std::move(b));
           if (e.terminal && lease::refusal(e.why))
             std::printf("serve: req %llu: its image memory lease is refused (%s)\n", (unsigned long long)e.req,
-                        e.why == lease::Why::Unavailable ? "the media workers' memory limits cannot be set: 503" : "over the largest lease: 413");
+                        e.why == lease::Why::Unavailable ? "the media workers' memory limits cannot be set: 503"
+                        : e.why == lease::Why::NoMemory  ? "the store has no memory for it now: 503"
+                                                         : "over the largest lease: 413");
           break;
         case lease::Effect::kWaitNote:
           if (std::vector<char> b = frames::wait_frame(c->version, e.req, fe::kWaitLease, 0, "its image memory is being lent"); !b.empty())
@@ -6934,33 +7140,27 @@ class Server {
     apply_lease_effects();
   }
 
-  // The leases' goals by the clock: tenant 2's size (what the book wants, never under what it grants; unused groups linger, and a shrink
-  // waits for the borrowers' limits) and the work areas' (taken when a request may encode or waits for them, kept while one may and for
-  // the linger after, then given back). Set from the loop's lease_tick and from a decoding run's pause check (lend_pause_due), so a
-  // linger that ends during a run of long replies begins its change then, not when the run next ends.
+  // The leases' goals: tenant 2's size and the work areas'; set from lease_tick and the pause check.
   void lease_goals(double t) {
+    (void)t;
     if (!o_.leases) return;
+    const int64_t media_was = media_goal_mib_, work_was = work_goal_mib_;
     const uint64_t gb = m_.group_bytes();
     const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
     if (table_.book().waiting() == 0) media_one_ = false;  // no ask waits: the sum is the goal again
-    // the asks and, while a younger lease's ask waits beside an oldest one that is not final, what that one may still grow by (the room
-    // the grant keeps for it, lease.h kept_room): with it held the younger is granted after this change, not after the oldest request's
-    // SUBMIT. When the store has no room for it the goal falls to the first ask alone (media_one_) and the kept room makes the younger wait
+    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty());
+    // what the leases ask, as staged; with no room for the sum the goal falls to the first ask alone
     const uint64_t asks = media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes() + table_.book().reserve_want();
     const uint64_t want_g = model::lend::media_plan(memlimit::tenant_want(asks, table_.book().fe_largest(), g_limiter != nullptr), 0, 0, 1 << 30, gb).groups * gb;
-    if (want_g >= have) media_low_since_ = 0;
-    else if (media_low_since_ == 0) media_low_since_ = t;
-    const bool linger = want_g < have && t - media_low_since_ < kLeaseLingerMs / 1e3;
-    const memlimit::MediaSteer steer = memlimit::media_steer(have, linger ? have : want_g, g_limiter != nullptr, limit_hold_);
+    const memlimit::MediaSteer steer = memlimit::media_steer(have, lease::media_hold(want_g, have), g_limiter != nullptr, limit_hold_);
     media_goal_mib_ = steer.goal_mib, media_limit_mib_ = steer.limit_mib;
-    if (table_.any_may_encode()) areas_low_since_ = 0;
-    else if (areas_low_since_ == 0) areas_low_since_ = t;
     const int64_t area_mib = (int64_t)model::Model::vision_area_mib(), area_cur = tenant_size_mib(model::lend::kTenantWork);
-    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty(), m_.vision_state() == 1, areas_low_since_, t, kLeaseLingerMs / 1e3)) {
+    switch (lease::areas_goal(table_.any_may_encode(), !lease_wait_.empty(), m_.vision_state() == 1)) {
       case lease::Areas::Take: work_goal_mib_ = area_mib; break;
       case lease::Areas::GiveBack: work_goal_mib_ = 0; break;
       case lease::Areas::Keep: work_goal_mib_ = area_cur; break;
     }
+    if (media_goal_mib_ < media_was || work_goal_mib_ < work_was) room_changed();
   }
   // Whether the loop's lease_tick would grant a waiting ask now, or admit a request waiting in lease_wait_ (its lease and the work areas
   // held, a charge bug to end it with, or cancelled): a decoding run pauses for it as for an arrival (lend_pause_due);
@@ -7017,9 +7217,8 @@ class Server {
     // what tenant 2 holds and what the book wants, in whole groups (the limits below; its goal: lease_goals)
     const uint64_t gb = m_.group_bytes();
     const uint64_t have = (uint64_t)m_.tenant_group_count(model::lend::kTenantMedia) * gb;
-    // the borrowers' limits (memlimit_client.h): every rank's raised to what tenant 2 holds and lowered before it shrinks (the target is
-    // the smaller of held and tenant 2's goal, which keeps its linger), once a second while anything is lent; a grant
-    // waits for every rank's limit to cover it, and a shrink goes no lower than what any rank's limit still holds
+    // the borrowers' limits (memlimit_client.h): raised to what tenant 2 holds, lowered before it shrinks,
+    // once a second; a grant waits for every rank's limit to cover it.
     if (memlimit::down_reread_due(limiter_down_, table_.book().waiting() > 0, t, down_reread_at_))  // read the helpers again: refuse no ask for one that recovered
       limits_at_ = t, down_reread_at_ = t;
     if (g_limiter && (table_.open() > 0 || have > 0) && t >= limits_at_) {
@@ -7077,7 +7276,6 @@ class Server {
   }
   double limits_at_ = 0;                          // the next kCmdLimits (at most one a second)
   uint64_t limit_cover_ = ~0ull, limit_hold_ = 0;  // the tenant-2 bytes every rank's limit covers / the most any still holds
-  static constexpr uint32_t kLeaseLingerMs = 30000;  // unused lent groups stay this long for the next image request (Caps.linger_ms)
   lease::Table table_{o_.lease_max_bytes};    // every lease, one state machine (lease_table.h)
   std::map<uint64_t, ConnP> lease_conns_;      // the connections that staged: a key's ConnP for the table's effects; gone when dead
   std::deque<Request> lease_wait_;  // pixel requests whose lease is not held yet (admit)
@@ -7088,9 +7286,10 @@ class Server {
   double down_since_ = 0;           // when it went down (the 503 counts from it as well as from the ask's wait): down_clock_.since
   memlimit::DownClock down_clock_;  // the helpers' down time across the gathers of the limits
   double down_reread_at_ = 0;       // the last forced gather of the limits while it is down
-  double media_low_since_ = 0, media_next_ = 0;
+  double media_next_ = 0;
+  double media_fence_ = 0, work_fence_ = 0;  // a failed grow's retry time
   int64_t work_goal_mib_ = -1;      // tenant 3's size the server steers to with --leases (-1: not steered)
-  double areas_low_since_ = 0, work_next_ = 0;
+  double work_next_ = 0;
   int64_t tenant_goal_mib_ = -1, tenant_set_groups_ = -1;  // a test build's dummy tenant 15: the size the server steers to (-1: none), and CONFIG's groups
   uint64_t tenant_gen_ = 1;
   double tenant_next_ = 0;
@@ -7142,7 +7341,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   frames::LeaseCaps lc;  // protocol 9's Caps fields (all 0 with leases off: a front-end of 9 then stages nothing)
   if (o.leases) {
     lc.lease_max_bytes = o.lease_max_bytes, lc.lease_unit_bytes = m.pool_stats().number_bytes, lc.pull_window_bytes = pull::kWindowBytes;
-    lc.text_frame_max_bytes = lease::text_frame_max((uint64_t)o.max_ctx), lc.linger_ms = 30000;
+    lc.text_frame_max_bytes = lease::text_frame_max((uint64_t)o.max_ctx), lc.linger_ms = 0;
   }
   Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.frame_stage_bytes, o.max_image_rows, lc);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",

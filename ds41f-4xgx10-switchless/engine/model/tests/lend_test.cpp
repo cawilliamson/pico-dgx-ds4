@@ -4,14 +4,17 @@
 // rank failing leaves four ranks equal), the proof's tolerance has a floor, a setting past what the store can lend is cut
 // and a failed size is not retried at once. Built with -DPICO_OLD_RULES the cases marked "red" fail (the last of them
 // kills the process, as a failed grow does without the rule). Host only: no engine, no GPU.
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <vector>
 
 #include "model/chunks.h"
 #include "model/lend.h"
+#include "model/lend_fault.h"
 #include "model/vmm.h"
 
 namespace lend = model::lend;
@@ -319,8 +322,25 @@ int main() {
     check(lend::proof_outside(a, c, 2ull << 20) == lend::kProofOk, "outside: the memory still the system's within tol");
     c.avail = 9ull << 30;
     check(lend::proof_outside(a, c, 2ull << 20) == lend::kProofAvail, "outside: the memory not the system's after the groups left: the proof fails");
+    check(lend::media_step_groups(18 * gb, 2, gb, INT_MAX) == 16 && lend::media_step_groups(18 * gb, 2, gb, 8) == 8,
+          "M1 and S4, image staging's step is counted: media_step_groups(18 gb, 2, gb, INT_MAX) == 16; cap 8: 8 [0]");
   }
 
+  {
+    const lend::LendFault f = lend::parse_lend_fault("rank:0,step:B,tenant:2,count:3");
+    check(f.ok && f.rank == 0 && !std::strcmp(f.step, "B") && f.tenant == 2 && f.count == 3 && f.skip == 0, "the fields: rank 0, step B, tenant 2, count 3");
+    std::printf("     count:3 fires at occurrences 0..3: %d %d %d %d\n", (int)lend::lend_fault_fires(f, 0), (int)lend::lend_fault_fires(f, 1),
+                (int)lend::lend_fault_fires(f, 2), (int)lend::lend_fault_fires(f, 3));
+    check(lend::lend_fault_fires(f, 0) && lend::lend_fault_fires(f, 1) && lend::lend_fault_fires(f, 2) && !lend::lend_fault_fires(f, 3),
+          "red: count:3 fails the first three occurrences in a row, not the fourth [only the first]");
+    const lend::LendFault one = lend::parse_lend_fault("rank:1,step:C");
+    check(one.ok && one.count == 1 && one.tenant == 1 && lend::lend_fault_fires(one, 0) && !lend::lend_fault_fires(one, 1),
+          "no count: once, as before (tenant 1 by default)");
+    const lend::LendFault sk = lend::parse_lend_fault("rank:0,step:B,skip:1,count:2");
+    check(!lend::lend_fault_fires(sk, 0) && lend::lend_fault_fires(sk, 1) && lend::lend_fault_fires(sk, 2) && !lend::lend_fault_fires(sk, 3),
+          "red: skip:1,count:2 fails the 2nd and 3rd occurrences [the 2nd only]");
+    check(!lend::parse_lend_fault(nullptr).ok && !lend::parse_lend_fault("step:B").ok, "unset or without a rank: no fault");
+  }
   std::printf("%s lend_test: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

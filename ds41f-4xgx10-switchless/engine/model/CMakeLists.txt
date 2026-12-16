@@ -109,6 +109,10 @@ target_compile_definitions(four_rank_test PRIVATE STORE_CORE_TEST_RULES)
 add_executable(img_rows_test tests/img_rows_test.cpp chunks.cpp)
 target_include_directories(img_rows_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# The image commands' end events (image_ends.h): steady load, nothing done, a slow rank; host only, no GPU.
+add_executable(image_ends_test tests/image_ends_test.cpp)
+target_include_directories(image_ends_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # The lent groups' ledger, the hand-over proof, the cache's sizes and resize plan (lend.h) over the real allocator and the VMM
 # pool on a fake driver; host only, no GPU. Built with -DPICO_OLD_RULES its red cases fail
 add_executable(lend_test tests/lend_test.cpp chunks.cpp vmm.cpp)
@@ -134,8 +138,8 @@ target_link_libraries(vmm_giveback dsmodel)
 
 # Profiling builds (-DDSGB10_NVTX=ON): NVTX ranges per turn, chunk, layer and part for nsys (model/nvtx.h),
 # and DSGB10_ROUTE_DUMP (model/prefill.cu). The ranges cost nothing without a profiler attached.
-# Fault injection for the tenants' hand-over tests (model/tenant.cu): DSGB10_LEND_FAIL=rank:R,step:B|C|back[,tenant:N], and
-# tenant 15, a dummy device block driven by CONFIG's test_tenant_groups
+# Fault injection for the tenants' hand-over tests (model/tenant.cu, model/lend_fault.h): DSGB10_LEND_FAIL,
+# and tenant 15, a dummy device block driven by CONFIG's test_tenant_groups
 option(DSGB10_TEST_FAULTS "DSGB10_LEND_FAIL fault injection and the dummy tenant in the pool's hand-over" OFF)
 if(DSGB10_TEST_FAULTS)
   target_compile_definitions(dsmodel PUBLIC DSGB10_TEST_FAULTS)

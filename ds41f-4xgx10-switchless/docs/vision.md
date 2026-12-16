@@ -122,12 +122,17 @@ not all at the request's begin, and the numbers wholly behind the read go back a
   row with its line at its begin, and waits unbegun until that fits. The start floor holds one largest such request alone
   (one `--max-ctx` line plus numbers_for(`--max-image-rows`)). Under steady load that wait has no bound, as for a long text
   prompt's line.
-- **The start check** counts what images need before a request comes: one conversation of `--max-ctx`, one largest image
-  request's rows (`--max-image-rows`, a rank's quarters), the encoder's work areas (whole groups of 64 numbers, from
-  `Model::vision_area_mib()`), the Engram cache's groups and the largest window. A pool short of it is refused at start with
-  each term named, never started with no encoder. The work areas are handed over before the Engram cache, and every tenant
-  of the pool leaves one largest image request's rows beside one conversation, so neither the cache nor a later tenant can
-  take what the floor promised. A test start that sends no image passes a small `--max-image-rows`.
+- **Nothing is sized or kept for images.** The start check has no image term: it refuses a store that cannot hold one
+  conversation of `--max-ctx`, the Engram cache's groups and the largest window (and the encoder's work areas the start takes
+  without `--leases`). Every tenant of the store (the prefill's second row set, a window, the Engram cache, image staging, the
+  work areas) leaves one conversation and nothing more, the Engram cache starts at its setting, and a lease is lent what it
+  asks, never room for growth that may not come. An image request takes its memory as any request does: its rows from free
+  numbers, then from what the store frees for text (conversations at rest, copied to the SSD first when they have no copy
+  there, idle lines); its lease and work areas from the store's free groups. When those are short rank 0 decides
+  (`engine/server/img_room.h`): while the store's reclaim is still at work (a split quarter being cleared, a tier's change
+  under way) it waits; when the Engram cache above its floor and the row set can cover the lack they give way (the row set is
+  never sent back for a request it would not make fit); when another request runs, or another image request holds a granted
+  lease, it waits for them, as a text request does; else it is refused, 503 (its lease's ask refused, or DONE `unavailable`).
 - **The known limit**: the store is full and requests that decode wait for room to grow while a reader waits for its next
   image's pixels. The room they need is the reader's line reservation for the prompt positions it has not read yet. A text
   prompt of the same length holds the same reservation, but only for its compute time.

@@ -23,7 +23,7 @@ the front-end never cuts it off.
 | 0x86 | `WAIT` | rank 0 to front-end | `{u64 req_id; u32 kind; u32 seconds; u32 text_len; u32 0}`, then the text: a request waits for memory, or no longer does ([below](#a-request-that-waits)) |
 | 0x07 | `PIXELS` | front-end to rank 0 | `{u64 req_id; u32 image; u32 0}`, then the image's `588 x n_h x n_w` bytes: the answer to a `PULL` (version 8, [below](#a-request-whose-images-are-pulled)) |
 | 0x87 | `PULL` | rank 0 to front-end | `{u64 req_id; u32 image; u32 0}`: send this image of a pulling request (version 8) |
-| 0x88 | `CAPS` | rank 0 to front-end | `{u32 max_images; u32 0; u64 max_image_rows}`: what the engine takes, once, right after its second `HELLO` (version 8); version 9 appends `{u64 lease_max_bytes; u64 lease_unit_bytes; u64 pull_window_bytes; u64 text_frame_max_bytes; u32 linger_ms; u32 flags}` (flags bit 0: `HELD` follows; bit 1: `DROPPED` follows, set when the `HELLO` asked for it) |
+| 0x88 | `CAPS` | rank 0 to front-end | `{u32 max_images; u32 0; u64 max_image_rows}`: what the engine takes, once, right after its second `HELLO` (version 8); version 9 appends `{u64 lease_max_bytes; u64 lease_unit_bytes; u64 pull_window_bytes; u64 text_frame_max_bytes; u32 linger_ms (0: nothing lingers); u32 flags}` (flags bit 0: `HELD` follows; bit 1: `DROPPED` follows, set when the `HELLO` asked for it) |
 | 0x08 | `STAGE` | front-end to rank 0 | `{u64 req_id; u64 f; u64 e; u64 w; u32 flags; u32 0}`: an image request's memory lease, its whole size (version 9, [below](#a-request-under-a-memory-lease)) |
 | 0x89 | `STAGED` | rank 0 to front-end | `{u64 req_id; u64 f; u64 e; u64 w; u32 state; u32 flags}`: a lease granted, closed or refused (version 9) |
 | 0x09 | `RECONCILE` | front-end to rank 0 | `{u32 n; u32 0}`, `u64 req_id[n]`: the leases the front-end holds open on this connection, every 5 s (version 9) |
@@ -215,7 +215,8 @@ same type, message and code.
 This belongs to protocol version 8 (`kVersionPull`); a connection of version 8 gets everything one of version 7 gets. Its purpose is
 DeepSeek's limits (api-docs.deepseek.com/guides/vision): up to 600 images a request, which no single frame should carry. Right after the
 engine's second `HELLO` comes `CAPS`: `max_images` (600) and `max_image_rows`, the image rows one request may take (the engine's
-`--max-image-rows`, 614,400 by default: 600 images of 1,024 rows; its start check sizes the store for one such request). A version-7
+`--max-image-rows`, 614,400 by default: 600 images of 1,024 rows; nothing is sized or kept for it: a request the store cannot give its
+memory, with nothing in flight to free it, is refused). A version-7
 front-end is never sent `CAPS` (a `HELLO` with more bytes would be refused by it), and a version-7 engine closes the version-8 `HELLO`,
 so the front-end falls back and sends whole frames under the old limits.
 
@@ -262,7 +263,8 @@ from any connection, version 9 included: no lease accounts for them. Rows sent a
   Its `req_id` is the request's: the lease is opened before the request's `SUBMIT`, which carries the same id.
 - Every `STAGE` that grows a lease is answered: `STAGED` granted (state 1) with the sizes held, once the store has lent them (the request
   waits, and its client sees no error; a `WAIT` of kind 5 says why), or refused (state 4). A `STAGE` that does not grow, and a shrink, are
-  answered granted at once. Grants go oldest lease first, and room is kept for the oldest lease that has no `SUBMIT` yet and may still grow.
+  answered granted at once. Grants go oldest lease first; no room is kept for a lease's growth that has not been asked. A growing ask
+  the store cannot lend, with no other request running and no other granted lease to wait for, is refused (state 4, unavailable: 503).
 - The final size (`flags` 1, `STAGE_FINAL`) goes right before the `SUBMIT`; the front-end waits for its answer and sends the `SUBMIT` only
   once it is granted. After the `SUBMIT` a lease never grows. A pulling `SUBMIT` whose lease the engine does not hold (after the earlier
   `STAGE`s of its connection) ends at once with `DONE{reason = ERROR}`.

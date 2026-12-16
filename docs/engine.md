@@ -213,9 +213,10 @@ nothing is in flight. Nothing is done for the store during a decoding run. The m
 ## Long prompts
 
 A long prompt is processed 16,384 rows at a pass with `--prefill-rows-max 16384` (as served), on a second set of row buffers that
-the store lends: taken at the start and kept. It goes back only when a request would otherwise wait for memory after the cache
-and the idle lines gave what they had, and is asked for again after a cool-off (60 s, doubling to 15 min) once the store has its
-numbers and room beside them and no request is in flight. Without it a pass processes 8,192
+the store lends: taken at the start and kept. Its take leaves one conversation of the longest window and nothing for images. It
+goes back only when a request would otherwise wait for memory after the cache and the idle lines gave what they had, or when an
+image request's lease or work areas find the store's groups held, and is asked for again after a cool-off (60 s, doubling to 15
+min) once the store has its numbers and room beside them and no request is in flight. Without it a pass processes 8,192
 rows (`--prefill-rows`). The rules and the measurements: README, [Long prompts](../README.md#long-prompts).
 A prompt with more rows to compute than `--interleave-whole-rows` is processed in pieces between the decoding sessions' steps
 ([interleave.md](interleave.md)).

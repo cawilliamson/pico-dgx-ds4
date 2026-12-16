@@ -1,7 +1,7 @@
 // The image encoder's work area: tenant 3 of the pool (lend.h's table, tenant.h's driver). The area is device memory, Required, two
 // groups, taken once by the start's hand-over (main.cpp), before any request and before kept conversations are read back, and held
 // while the engine runs: no idle timer, no give-back, never named by next_victim (with --leases: taken at the first image request and
-// given back after the linger, serve.cpp lease_tick; the old block is freed on the engine thread). Its body is a thread of its own that allocates the
+// given back when none may encode, serve.cpp lease_tick). Its body is a thread of its own that allocates the
 // block, zeroes every byte and synchronises before it reports Done, so the hand-over's last reading (MemAvailable on every rank) is
 // taken after the memory is really used. A rank that cannot make it fails the change on every rank (the driver's agreement): the
 // groups are back in the pool and the engine serves text, answering a pixel request with an error (vision_state 2). A pool whose room

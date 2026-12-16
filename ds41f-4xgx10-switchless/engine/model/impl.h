@@ -300,12 +300,9 @@ struct Model::Impl {
   // the chunk handles the pool holds for `nums` numbers (and the arrays' bytes for them)
   size_t pool_chunks_for(size_t nums, size_t* bytes = nullptr) const;
   // numbers one conversation of the longest open window needs: what the pool keeps whatever it lends
-  // what tenant `id` leaves (-1: the image tenants' view, no keep of the image set): one conversation, the image rows and, for a
-  // non-image tenant, the image set's keep left (lend::image_keep_numbers of lend_keep_groups)
+  // and what tenant `id` leaves beside it: nothing for images
   size_t lend_whole(int id = -1) const;
   size_t lend_room_whole(int id = -1) const;  // numbers one conversation of the longest window the options allow needs, open or not
-  size_t lend_keep_extra = 0;      // and what the tenants leave beside it (Model::set_lend_keep: one largest image request's rows)
-  int lend_keep_groups = 0;        // the image set's maxima K, groups: the work areas + one largest lease (Model::set_lend_keep)
   int lend_settle();  // what is owed, asked for again (every rank)
   // The tenants of the pool (lend.h's table, tenant.cu): the windows' groups are booked under id 0 from window_open / window_close,
   // the Engram cache's under id 1, a test build's dummy device block under id 15. One driver runs every tenant's change.
@@ -339,6 +336,7 @@ struct Model::Impl {
     const char* reason = "";  // why the last change failed
   } el;
   int tenant_lend(int id, int phase, int64_t mib, bool capped = true);  // capped: one command moves at most tenant::kStepGroups
+  uint64_t vacates_at_take = 0;
   int tenant_lend_run(int id, int phase, int64_t mib, bool capped);    // the command itself; tenant_lend follows it with the zone
   // This rank's plan of the groups the next command grows tenant `id` by (a shrink or no change: 0), at most tenant::kStepGroups for a capped
   // tenant. Reads only this rank's own state: no collective.

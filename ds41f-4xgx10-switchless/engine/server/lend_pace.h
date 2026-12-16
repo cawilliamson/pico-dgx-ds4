@@ -97,6 +97,34 @@ inline double busy_delay(int count) {
 #endif
 }
 
+// A grow of an image request that got no room for groups is asked again in a second when a tenant gave way,
+// else when the room changes (the server sets the time back to 0 there), or after kRoomWaitS at the latest.
+constexpr double kRoomWaitS = 60;
+inline double room_retry_at(double now, bool gave_way) {
+#ifdef PICO_OLD_RULES
+  (void)gave_way;
+  return now + 1.0;
+#else
+  return now + (gave_way ? 1.0 : kRoomWaitS);
+#endif
+}
+// An image take's next try: a group-room grow waits for a room event; a grow short of numbers asks its
+// reclaim again a second later.
+inline double image_retry_at(double now, bool groups, bool gave) { return groups ? room_retry_at(now, gave) : now + 1.0; }
+// An image tenant's change that failed or answered same this many times in a row is refused.
+constexpr int kImageFailsMax = 3;
+inline bool image_fails_over(int fails) { return fails >= kImageFailsMax; }
+inline int image_fails_kept(int fails, bool asks_wait) { return asks_wait ? fails : 0; }
+// A failed grow is tried again 3 s later and refused at its third
+// failure in a row, as a window is. "Same size" counts nothing.
+constexpr double kImageFailRetryS = 3.0;
+inline int image_fails_after(int fails, bool failed, bool grow) { return failed && grow ? fails + 1 : fails; }
+inline double image_fail_retry_at(double now, bool failed, bool grow) { return now + (failed && grow ? kImageFailRetryS : 1.0); }
+// Whether a grow's next ask waits for an event, not its second.
+inline bool room_waits(double now, double at) { return at - now > 1.5; }
+// Whether an image tenant may ask for a change now: its next time has come and a failed grow's fence is over.
+inline bool image_may_ask(double now, double next, double fence) { return now >= next && now >= fence; }
+
 constexpr double kPublishEveryS = 0.5;
 
 // Whether STATS is published now: from the top of the loop, from a decode run's steps (`in_run`), and at once (`forced`) when a tenant's

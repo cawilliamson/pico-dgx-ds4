@@ -138,8 +138,8 @@ size_t Model::Impl::lend_whole(int id) const {
   size_t whole = (size_t)numbers_for(0, std::min(65536 * 16, opt.max_ctx) - 1);
   for (const int f : {32, 64})
     if (lazy_win && scan_[level_of(f)].open) whole = std::max(whole, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
-  // and one largest image request's rows (set_lend_keep); a non-image tenant also what the image set may still need of K
-  return whole + lend_keep_extra + (id < 0 ? 0 : lend::image_keep_numbers(id, tenants, lend_keep_groups));
+  // and what tenant `id` leaves beside it (lend::leaves: nothing for images, the start's check -1 included)
+  return lend::leaves(id, whole, 0, tenants, 0);
 }
 
 // Numbers one conversation of the longest window the options allow needs, open or not: the pool keeps that room whatever its
@@ -151,8 +151,8 @@ size_t Model::Impl::lend_room_whole(int id) const {
     if (opt.max_ctx <= 65536 * (f / 2)) continue;  // no request can need factor f
     whole = std::max(whole, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
   }
-  // and one largest image request's rows (set_lend_keep); a non-image tenant also what the image set may still need of K
-  return whole + lend_keep_extra + (id < 0 ? 0 : lend::image_keep_numbers(id, tenants, lend_keep_groups));
+  // and what tenant `id` leaves beside it (lend::leaves: nothing for images, the start's check -1 included)
+  return lend::leaves(id, whole, 0, tenants, 0);
 }
 
 // `g` more groups out of the pool for factor f's window: the numbers above the new end are made free (pool_vacate), the
@@ -166,9 +166,8 @@ int Model::Impl::window_make_room(int f, int g) {
   LendOps ops{*this};
   lend::Lender<LendOps> L(ops, lent);
   lend_who = f == 32 ? "the window of factor 32" : f == 64 ? "the window of factor 64" : "a window";
-  // a window is a non-image tenant: it leaves what the image set may still need of K
-  const int st = L.take(g, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1) +
-                               lend::image_keep_numbers(lend::kTenantWindows, tenants, lend_keep_groups));
+  // a window's take leaves one conversation of that window and nothing for images (lend::leaves)
+  const int st = L.take(g, lend::leaves(lend::kTenantWindows, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1), 0, tenants, 0));
   if (st == lend::kNoRoom) return kWindowNoRoom;
   if (st == lend::kBusy) return win_busy_g[level_of(f)] = g, kWindowBusy;
   if (st != lend::kOk) return kWindowFailed;

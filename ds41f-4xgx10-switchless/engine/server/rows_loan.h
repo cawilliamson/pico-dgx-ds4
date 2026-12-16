@@ -33,6 +33,21 @@ inline std::array<Tier, 3> give_order() {
 #endif
 }
 
+// Whether the set came free for a consumer since the last
+// look: held, a prompt read on it since, none does now.
+inline bool came_free(bool held, bool was_used, bool in_use) { return held && was_used && !in_use; }
+
+// 1: a closed window gave the numbers; 2: a tier began giving; 0: none
+template <class W, class E, class R, class Sh>
+int tiers_give(bool window, W&& close_window, E&& engram, R&& rowset, Sh&& still_short) {
+  for (const Tier t : give_order()) {
+    if (t == Tier::Window) { if (window && close_window() && !still_short()) return 1; }
+    else if (t == Tier::Engram) { if (engram()) return 2; }
+    else if (rowset()) return 2;
+  }
+  return 0;
+}
+
 struct State {
   bool enabled = false;         // a second set is configured (--prefill-rows-max above --prefill-rows)
   int64_t set = 0;              // the numbers the set takes

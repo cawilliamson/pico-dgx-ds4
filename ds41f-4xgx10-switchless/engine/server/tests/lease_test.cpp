@@ -83,10 +83,10 @@ int main() {
   check(g == std::vector<uint64_t>{1}, "the store lends enough for the first only: the first is granted, in order (not the smaller second)");
   check(!bk.holds(1), "a size held but not final: not yet (the SUBMIT follows the final kStage)");
   g = bk.grant(a.sum() + b.sum());
-  check(g.empty(), "the second waits while the first may still grow: room is kept for the oldest");
+  check(g == std::vector<uint64_t>{2}, "red: the second is granted beside the first: no room is kept for growth of the first that may never come");
   check(bk.stage(1, a, true) == lease::Answer::Granted && bk.holds(1), "the first's final size, as held: granted at once");
   g = bk.grant(a.sum() + b.sum());
-  check(g == std::vector<uint64_t>{2} && bk.waiting() == 0 && bk.held_bytes() == a.sum() + b.sum(), "then the second");
+  check(bk.waiting() == 0 && bk.held_bytes() == a.sum() + b.sum(), "both held, nothing waits");
   check(bk.holds(2), "a final size held: its request is admitted");
   check(bk.stage(1, {4 * MiB, 10 * MiB, 60 * MiB}, true) == lease::Answer::Granted && bk.holds(1), "a final size under what is held: granted at once");
   bk.submitted(1);
@@ -111,12 +111,12 @@ int main() {
 
   // ---- the work areas at first use
   using A = lease::Areas;
-  check(lease::areas_goal(true, false, false, 0, 100, 30) == A::Take, "a request that may encode and no areas: take them");
-  check(lease::areas_goal(false, true, false, 0, 100, 30) == A::Take, "a request waiting for them: take them");
-  check(lease::areas_goal(true, false, true, 0, 100, 30) == A::Keep, "held while one may encode: keep");
-  check(lease::areas_goal(false, false, true, 90, 100, 30) == A::Keep, "the last stopped 10 s ago: they linger (30 s)");
-  check(lease::areas_goal(false, false, true, 60, 100, 30) == A::GiveBack, "40 s with none: back to the store (534 MiB a Spark for text)");
-  check(lease::areas_goal(false, false, false, 60, 100, 30) == A::Keep, "not held and nobody wants them: nothing to do");
+  check(lease::areas_goal(true, false, false) == A::Take, "a request that may encode and no areas: take them");
+  check(lease::areas_goal(false, true, false) == A::Take, "a request waiting for them: take them");
+  check(lease::areas_goal(true, false, true) == A::Keep, "held while one may encode: keep");
+  check(lease::areas_goal(false, false, false) == A::Keep, "not held and nobody wants them: nothing to do");
+  check(lease::areas_goal(false, false, true) == A::GiveBack, "S6, the areas go back at once: GiveBack [Keep]");
+  check(lease::media_hold(0, 9 * 64 * 2916352ull) == 0, "S6, image staging holds only the asks: media_hold(0, 9 groups) == 0 [9 groups]");
 
   // ---- the request-frames line
   {
@@ -182,49 +182,59 @@ int main() {
     lease::Book none(1434 * MiB);
     check(none.want_first_bytes() == 0, "an empty book: 0");
   }
-  {  // two leases that each hold part of their size and both grow, beside a tenant 2 that cannot grow (60 MiB). Were the younger granted
-     // beside the older's part, both would wait for each other for good (the grant stops at the first ask that does not fit); room is kept
-     // for the oldest lease that may still grow (to the largest lease while it is not final): a younger ask is granted only beside that
-     // room, so the oldest always reaches its size
+  {
     lease::Book k(100 * MiB);
     k.stage(1, {10 * MiB, 10 * MiB, 10 * MiB}, false);  // A: 30 MiB, not final
     k.grant(60 * MiB);
     check(k.find(1)->granted.sum() == 30 * MiB, "A, the oldest, granted its 30 MiB");
     k.stage(2, {10 * MiB, 10 * MiB, 10 * MiB}, false);  // B: 30 MiB, not final
-    check(!k.grantable(60 * MiB), "B is not grantable beside A's room (A may grow to the largest lease)");
     k.grant(60 * MiB);
-    check(k.find(2)->granted.sum() == 0, "B waits: nothing of A's room is lent to it");
+    check(k.find(2)->granted.sum() == 30 * MiB, "red: B is granted its 30 MiB beside A: nothing of the store is kept for A's growth");
     k.stage(1, {20 * MiB, 10 * MiB, 20 * MiB}, false);  // A grows to 50 MiB
     k.stage(2, {20 * MiB, 10 * MiB, 10 * MiB}, false);  // B grows to 40 MiB
     k.grant(60 * MiB);
-    check(k.find(1)->granted.sum() == 50 * MiB, "A grows to its 50 MiB beside a tenant that cannot grow: no younger lease holds its room");
-    check(k.stage(1, {20 * MiB, 10 * MiB, 20 * MiB}, true) == lease::Answer::Granted && k.holds(1), "A's final size: held, its request may be admitted");
-    k.close(1);  // A's request ended
+    check(k.waiting() == 2 && k.first_waiting() == 1, "red: both wait to grow, A first in line");
+    check(k.granted_unsubmitted() == 0, "red: nothing granted to a lease that waits for nothing: nothing will free room for A");
+    k.close(1);
     k.grant(60 * MiB);
-    check(k.find(2)->granted.sum() == 40 * MiB, "then B, the oldest now, is granted its 40 MiB");
+    check(k.find(2)->granted.sum() == 40 * MiB, "then B is granted its 40 MiB");
   }
-  {  // the other half: the kept room is inside what tenant 2 holds, so with tenant 2 sized to the asks alone a second image request's first
-     // ask would wait until the oldest lease is final: the oldest request's whole way to its SUBMIT (its parse, its URL fetches of up to
-     // 60 s each, its first looks). While a younger ask waits beside an oldest lease that is not final, tenant 2's
-     // goal adds what that lease may still grow by (reserve_want): when the store has that room the younger is granted after one tenant
-     // change; when it has not, the goal falls back (serve.cpp media_one_) and the kept room makes it wait, as above
+  {
+    lease::Book k(100 * MiB);
+    k.stage(1, {10 * MiB, 10 * MiB, 10 * MiB}, false);
+    k.grant(30 * MiB);
+    k.stage(1, {20 * MiB, 10 * MiB, 20 * MiB}, false);
+    k.grant(30 * MiB);
+    check(k.held_bytes() == 30 * MiB && k.first_waiting() == 1 && k.granted_unsubmitted() == 0,
+          "a lone lease waiting to grow: 30 MiB held, all its own: nothing else will free room (2569bc3 counted held_bytes, 30 MiB, as another's)");
+    lease::Book k2(100 * MiB);
+    k2.stage(1, {10 * MiB, 10 * MiB, 10 * MiB}, false);
+    k2.grant(30 * MiB);
+    k2.stage(2, {1 * MiB, 1 * MiB, 1 * MiB}, true);
+    k2.grant(33 * MiB);
+    k2.stage(1, {20 * MiB, 10 * MiB, 20 * MiB}, false);
+    k2.grant(33 * MiB);
+    check(k2.find(2)->granted.sum() == 3 * MiB && k2.first_waiting() == 1 && k2.granted_unsubmitted() == 3 * MiB,
+          "red: another lease granted (beside A's part, no room kept) and not waiting: its 3 MiB count, and A waits for it");
+  }
+  {
+    lease::Book k(100 * MiB);
+    k.stage(1, {1 * MiB, 1 * MiB, 1 * MiB}, true);
+    k.stage(2, {2 * MiB, 2 * MiB, 1 * MiB}, true);
+    k.grant(8 * MiB);
+    k.submitted(1);
+    k.stage(3, {10 * MiB, 10 * MiB, 10 * MiB}, false);
+    k.grant(8 * MiB);
+    check(k.find(1)->granted.sum() == 3 * MiB && k.find(2)->granted.sum() == 5 * MiB && k.waiting() == 1 && k.granted_unsubmitted() == 5 * MiB,
+          "S1 and img_grow, only a lease with no request yet counts: granted_unsubmitted() == 5 MiB [8 MiB]");
+  }
+  {
     lease::Book k(100 * MiB);
     k.stage(1, {10 * MiB, 10 * MiB, 10 * MiB}, false);  // A: 30 MiB, not final
     k.grant(k.want_bytes() + k.reserve_want());
-    check(k.find(1)->granted.sum() == 30 * MiB && k.reserve_want() == 0, "one lease: tenant 2 wants its ask and nothing more");
-    k.stage(2, {10 * MiB, 10 * MiB, 10 * MiB}, false);  // B: 30 MiB, waits beside A's room
-    check(k.reserve_want() == 70 * MiB, "a younger ask waits beside the oldest, not final: tenant 2 also wants the oldest's way to the largest "
-                                        "lease (100 - 30 MiB)");
-    const uint64_t goal = k.want_bytes() + k.reserve_want();
-    check(goal == 130 * MiB && k.grantable(goal), "with its goal held (the asks 60 + 70 MiB), the younger ask is grantable");
-    k.grant(goal);
-    check(k.find(2)->granted.sum() == 30 * MiB, "... and granted: it waited for a tenant change, not for the oldest request's SUBMIT");
-    check(k.reserve_want() == 0, "no younger ask waits: nothing beyond the asks again (the groups linger, then go back)");
-    k.stage(1, {20 * MiB, 10 * MiB, 20 * MiB}, true);   // A's final size, 50 MiB: it waits for 20 more
-    k.stage(2, {20 * MiB, 10 * MiB, 10 * MiB}, false);  // B grows to 40 MiB: it waits beside A
-    check(k.reserve_want() == 0, "the oldest's size is final: its room is its own ask, in the asks' sum already");
-    k.grant(k.want_bytes());
-    check(k.find(1)->granted.sum() == 50 * MiB && k.find(2)->granted.sum() == 40 * MiB, "the asks' sum then grants both (A first, then B the oldest)");
+    k.stage(2, {10 * MiB, 10 * MiB, 10 * MiB}, false);  // B: 30 MiB
+    check(k.reserve_want() == 0, "red: a younger ask waits beside the oldest, not final: tenant 2 wants the asks only (the old rule: 70 MiB more)");
+    check(k.grantable(k.want_bytes()), "red: with the asks held the younger ask is grantable");
   }
   {  // images only in the settings they were tested in on the Sparks: the 128-row build (the one the encoder-freeze test runs, CMake's
      // default DSK_WIDE_ROWS), DSGB10_WIDE unset or 128, --kv-split tiered (served.h's default, which every GPU case starts with), not

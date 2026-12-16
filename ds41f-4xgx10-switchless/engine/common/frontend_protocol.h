@@ -195,8 +195,8 @@ struct Caps {
   uint64_t lease_unit_bytes;      // the bytes of one store number (leases are counted in whole numbers; a group is 64)
   uint64_t pull_window_bytes;     // E of a pulling request: the read window's bytes (pull.h kWindowBytes)
   uint64_t text_frame_max_bytes;  // the largest frame with no lease the reader takes: a larger one is refused with DONE
-  uint32_t linger_ms;             // how long lent groups no lease uses stay before they go back
-  uint32_t flags;                 // kCapsHeldFollows, kCapsDroppedFollows
+  uint32_t linger_ms;
+  uint32_t flags;
 };
 constexpr uint32_t kCapsHeldFollows = 1;
 constexpr uint32_t kCapsDroppedFollows = 2;

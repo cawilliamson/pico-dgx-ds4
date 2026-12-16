@@ -9,7 +9,10 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
+#include "../img_room.h"
+#include "../lend_pace.h"
 #include "../rows_loan.h"
 
 using rowsloan::Act;
@@ -207,6 +210,198 @@ int main(int argc, char** argv) {
     const SimOut c = simulate(200, true, 2400);
     std::printf("     runs asking 200 numbers: %d takes, %d returns\n", c.takes, c.returns);
     check("small asks: the set is never sent back", c.takes == 0 && c.returns == 0);
+  }
+  {
+    using imgroom::Act;
+    using imgroom::Take;
+    imgroom::State s;
+    s.take = Take::Rows, s.lack = 576;
+    check("nothing can give and nothing runs: refused (503), not left waiting", imgroom::decide(s) == Act::Refuse);
+    s.change = true;
+    check("a tenant's change under way (a tier giving): it waits", imgroom::decide(s) == Act::Wait);
+    s.change = false, s.lack = 1472, s.tiers = 1472;
+    check("the tiers cover the lack: they give", imgroom::decide(s) == Act::Tiers);
+    s.lack = 1920;
+    check("the tiers would not make it fit: they stay (text keeps its 16K passes), and the take is refused", imgroom::decide(s) == Act::Refuse);
+    s.tiers = 0, s.running = 1;
+    check("another request runs: it waits", imgroom::decide(s) == Act::Wait);
+    const std::vector<imgroom::Flight> fl = {imgroom::view(7, false, fe::kWaitNone, true, false, false), imgroom::view(8, true, fe::kWaitNone, true, false, false),
+                                             imgroom::view(9, false, fe::kWaitWindow, true, false, false), imgroom::view(10, false, fe::kWaitNone, false, false, false)};
+    check("of four flights only one other runs (not its own, not parked, not waiting for a window, not a read not begun)",
+          imgroom::others_running(fl, 7, false) == 0 && imgroom::others_running(fl, 1, false) == 1);
+  }
+  {
+    using imgroom::Act;
+    using imgroom::Take;
+    {
+      imgroom::State s;
+      s.take = Take::Lease, s.lack = 576, s.sum = true;
+      check("M1, the sum is short of numbers, the first ask alone: FirstAlone [Refuse]", imgroom::decide(s) == Act::FirstAlone);
+    }
+    {
+      bool sent = false;
+      imgroom::State st;
+      st.take = Take::Rows, st.lack = 1920, st.tiers = 1472;
+      const Act a = imgroom::short_step([] { return false; }, [&] { return st; }, [&] { sent = true; return true; });
+      check("M2, the tiers cannot cover, none is asked: Refuse and !sent [sent]", a == Act::Refuse && !sent);
+    }
+    {
+      imgroom::State s;
+      s.take = Take::Areas, s.groups = true, s.lack = 3, s.unsubmitted = 9ull << 20;
+      check("S1, the areas wait beside another's lease: Wait [Refuse]", imgroom::decide(s) == Act::Wait);
+    }
+    {  // a grow that fits gives nothing away
+      imgroom::State s;
+      s.take = Take::Lease, s.lack = 0, s.tiers = 64;
+      check("S3, a grow that fits gives nothing away: Wait [Tiers]", imgroom::decide(s) == Act::Wait);
+    }
+    {  // text frees no group room
+      check("S4, text frees no group room: others_running(text, groups) == 0, with lease 1 [1]",
+            imgroom::others_running({imgroom::view(7, false, 0, true, true, false)}, 0, true) == 0 &&
+                imgroom::others_running({imgroom::view(7, false, 0, true, true, true)}, 0, true) == 1);
+    }
+    {  // owed groups are the reclaim at work
+      imgroom::State s;
+      s.take = Take::Lease, s.groups = true, s.lack = 2, s.owed = 2;
+      check("S4, owed groups are the reclaim at work: Wait [Refuse]", imgroom::decide(s) == Act::Wait);
+    }
+    {
+      imgroom::State s;
+      s.take = Take::Rows, s.lack = 100, s.imager = true;
+      check("text's rule, the imager still copies: Wait [Refuse]", imgroom::decide(s) == Act::Wait);
+    }
+    {
+      check("S2, a decoder waiting to grow counts: kWaitPool on a line 1 [0]",
+            imgroom::others_running({imgroom::view(9, false, fe::kWaitPool, true, true, false)}, 0, false) == 1);
+      check("S2, one waiting for a window does not: 0",
+            imgroom::others_running({imgroom::view(9, false, fe::kWaitWindow, true, true, false)}, 0, false) == 0);
+      check("S2, one waiting for numbers with no line does not: 0",
+            imgroom::others_running({imgroom::view(9, false, fe::kWaitPool, true, false, false)}, 0, false) == 0);
+    }
+    {  // a backed-off tier counts nothing
+      check("S5, a backed-off tier counts nothing: tier_groups(5,2,true,23,false) == 23, (5,2,false,23,true) == 3 [26]",
+            imgroom::tier_groups(5, 2, true, 23, false) == 23 && imgroom::tier_groups(5, 2, false, 23, true) == 3);
+    }
+    {
+      const int r = rowsloan::tiers_give(false, [] { return false; }, [] { return false; }, [] { return true; }, [] { return true; });
+      check("S5, the row set is asked when the Engram cache cannot give: 2 [0]", r == 2);
+    }
+    {
+      imgroom::State st;
+      st.take = Take::Lease, st.lack = 64, st.tiers = 64;
+      const Act a = imgroom::short_step([] { return false; }, [&] { return st; }, [] { return false; });
+      check("S5, counted tiers that cannot act, refused: Refuse [Tiers]", a == Act::Refuse);
+    }
+  }
+  {
+    using imgroom::Act;
+    using imgroom::Take;
+    const char* an[] = {"Go", "Wait", "FirstAlone", "Tiers", "Refuse"};
+    {
+      imgroom::State s;
+      s.take = Take::Lease, s.groups = true, s.lack = -7, s.sum = true;
+      std::printf("     a no-room answer, lack -7, a sum: %s\n", an[(int)imgroom::decide(s)]);
+      check("red: a no-room answer with a lack the server counts under 1 still falls to the first ask: FirstAlone [Wait]", imgroom::decide(s) == Act::FirstAlone);
+      imgroom::State a;
+      a.take = Take::Areas, a.groups = true, a.lack = 0;
+      std::printf("     the areas' no-room answer, lack 0: %s\n", an[(int)imgroom::decide(a)]);
+      check("red: ... and is refused when nothing will free it: Refuse [Wait]", imgroom::decide(a) == Act::Refuse);
+    }
+    std::printf("     judge_queued(false, 751, false): %d\n", (int)imgroom::judge_queued(false, 751, false));
+    check("red: a queued image request no line fits is judged: true [false]", imgroom::judge_queued(false, 751, false));
+    check("a resumed read is not judged in the queue (never refused): false", !imgroom::judge_queued(true, 751, false));
+    check("a text request (rows 0) is not judged: false", !imgroom::judge_queued(false, 0, false));
+    check("a request the count fits is not judged: false", !imgroom::judge_queued(false, 751, true));
+    std::printf("     give_blocked(2048, 1024, true): %d\n", (int)imgroom::give_blocked(2048, 1024, true));
+    check("red: a failed grow blocks no give: false [true]", !imgroom::give_blocked(2048, 1024, true));
+    check("a failed give blocks the give: true", imgroom::give_blocked(512, 1024, true));
+    std::printf("     others_running(a queued request with a lease, groups): %d\n", imgroom::others_running({imgroom::view(7, false, 0, false, false, true)}, 0, true));
+    check("red: a queued request counts through its lease: 1 [0]", imgroom::others_running({imgroom::view(7, false, 0, false, false, true)}, 0, true) == 1);
+    check("a queued request without a lease does not: 0", imgroom::others_running({imgroom::view(7, false, 0, false, false, false)}, 0, true) == 0);
+    check("a queued request waiting for a line does not: 0", imgroom::others_running({imgroom::view(7, false, fe::kWaitSlot, false, false, true)}, 0, true) == 0);
+  }
+  {
+    using imgroom::Act;
+    using imgroom::Idle;
+    using imgroom::Take;
+    const char* an[] = {"Go", "Wait", "FirstAlone", "Tiers", "Refuse"};
+    const char* in[] = {"Start", "TooLong", "Refuse", "Again"};
+    {
+      imgroom::State s;
+      s.take = Take::Lease, s.groups = true, s.lack = 2, s.owed = 2, s.reclaim_s = 61;
+      std::printf("     owed groups 61 s: %s\n", an[(int)imgroom::decide(s)]);
+      check("red: owed groups that do not settle are no reason to wait for ever: Refuse [Wait]", imgroom::decide(s) == Act::Refuse);
+      s.reclaim_s = 10;
+      check("owed groups 10 s: Wait", imgroom::decide(s) == Act::Wait);
+    }
+    {
+      imgroom::State s;
+      s.take = Take::Rows, s.lack = 100, s.imager = true, s.reclaim_s = 61;
+      std::printf("     the imager 61 s: %s\n", an[(int)imgroom::decide(s)]);
+      check("red: the imager at work for over a minute holds no image take: Refuse [Wait]", imgroom::decide(s) == Act::Refuse);
+    }
+    {
+      imgroom::State s;
+      s.take = Take::Areas, s.lack = 64, s.change = true, s.reclaim_s = 61;
+      std::printf("     a change 61 s: %s\n", an[(int)imgroom::decide(s)]);
+      check("red: a change in flight for over a minute: Refuse [Wait]", imgroom::decide(s) == Act::Refuse);
+    }
+    std::printf("     others_running(queued_view(7, true, false), numbers): %d; groups: %d\n",
+                imgroom::others_running({imgroom::queued_view(7, true, false)}, 0, false), imgroom::others_running({imgroom::queued_view(7, true, false)}, 0, true));
+    check("red: a request waiting in the queue counts only while a flight moves: 0 [1]", imgroom::others_running({imgroom::queued_view(7, true, false)}, 0, false) == 0);
+    check("red: ... for a lease's room too: 0 [1]", imgroom::others_running({imgroom::queued_view(7, true, false)}, 0, true) == 0);
+    check("a waiting queued request while a flight moves: 1", imgroom::others_running({imgroom::queued_view(7, true, true)}, 0, false) == 1);
+    check("a queued request that does not wait: 1", imgroom::others_running({imgroom::queued_view(7, false, false)}, 0, false) == 1);
+    std::printf("     idle_answer(false, 751, Tiers): %s; (false, 751, Refuse): %s\n", in[(int)imgroom::idle_answer(false, 751, Act::Tiers)],
+                in[(int)imgroom::idle_answer(false, 751, Act::Refuse)]);
+    check("red: an idle engine answers an image request by the image decision: Again [TooLong]", imgroom::idle_answer(false, 751, Act::Tiers) == Idle::Again);
+    check("red: ... and refuses it 503 when nothing will give: Refuse [TooLong]", imgroom::idle_answer(false, 751, Act::Refuse) == Idle::Refuse);
+    check("a text request no line fits: TooLong", imgroom::idle_answer(false, 0, Act::Refuse) == Idle::TooLong);
+    check("a request that fits: Start", imgroom::idle_answer(true, 751, Act::Refuse) == Idle::Start);
+    std::printf("     base_after(Again, 7, 0): %d\n", (int)imgroom::base_after(Idle::Again, 7, 0));
+    check("red: a fork asked again keeps its base: 7 [0, read cold]", imgroom::base_after(Idle::Again, 7, 0) == 7);
+    check("one that starts cold has none, one whose base fits keeps it", imgroom::base_after(Idle::Start, 7, 0) == 0 && imgroom::base_after(Idle::Start, 7, 7) == 7);
+    check("moves: a parked flight, a reader waiting for room, an unbegun one: false; a decoder waiting to grow: true",
+          !imgroom::moves(imgroom::view(1, true, fe::kWaitNone, true, true, false)) && !imgroom::moves(imgroom::view(2, false, fe::kWaitPool, true, false, false)) &&
+              !imgroom::moves(imgroom::view(3, false, fe::kWaitNone, false, false, false)) && imgroom::moves(imgroom::view(4, false, fe::kWaitPool, true, true, false)));
+  }
+  {
+    const std::vector<bool> idle = {true, true, false, true};
+    const auto str = [](const std::vector<int>& v) { std::string o = "{"; for (int x : v) o += (o.size() > 1 ? "," : "") + std::to_string(x); return o + "}"; };
+    std::printf("     lines_to_detach(idle, 1): %s; (idle, 2): %s; (idle, -1): %s\n", str(imgroom::lines_to_detach(idle, 1)).c_str(),
+                str(imgroom::lines_to_detach(idle, 2)).c_str(), str(imgroom::lines_to_detach(idle, -1)).c_str());
+    check("red: only the line the busy answer named lets go: {1} [{0, 1, 3}]", imgroom::lines_to_detach(idle, 1) == std::vector<int>{1});
+    check("red: a line a request holds stays: {} [{0, 1, 3}]", imgroom::lines_to_detach(idle, 2).empty());
+    check("red: no line named, none let go: {} [{0, 1, 3}]", imgroom::lines_to_detach(idle, -1).empty());
+  }
+  {
+    const auto asks = [](bool reader_ends_at_30) {
+      double next = 0;
+      int n = 0;
+      bool used = reader_ends_at_30;
+      for (int sec = 0; sec < 60; ++sec) {
+        const bool in_use = reader_ends_at_30 && sec < 30;
+        if (rowsloan::came_free(true, used, in_use)) {
+          used = false;
+          if (lendpace::room_waits(sec, next)) next = 0;
+        }
+        if (sec >= next) ++n, next = lendpace::room_retry_at(sec, false);
+      }
+      return n;
+    };
+    const int idle = asks(false), reader = asks(true);
+    std::printf("     asks in a minute: the set idle %d, a reader ending at 30 s %d\n", idle, reader);
+    check("red: the set held and idle: the waiting image grow asks once in a minute: 1 [60]", idle == 1);
+    check("red: a reader on the set ends at 30 s: one more ask, then no other: 2 [31]", reader == 2);
+    check("a set that is not held never comes free", !rowsloan::came_free(false, true, false));
+    double next = 0;
+    int busy = 0;
+    for (int sec = 0; sec < 60; ++sec) {
+      if (rowsloan::came_free(true, false, false) && lendpace::room_waits(sec, next)) next = 0;
+      if (sec >= next) ++busy, next = sec + lendpace::busy_delay(busy);
+    }
+    std::printf("     busy answers in a minute: %d\n", busy);
+    check("red: a busy grow backs off: 6 asks in a minute [59]", busy == 6);
   }
   std::printf("%s rows_loan_test (%s): %d failed\n", fails ? "FAIL" : "PASS", old ? "the old policy" : "the policy", fails);
   return fails ? 1 : 0;

@@ -91,14 +91,13 @@ class Book {
     const auto it = open_.find(id);
     return it == open_.end() ? nullptr : &it->second;
   }
-  // The room kept for the oldest lease that may still grow: a lease with no SUBMIT whose
-  // size is not final may grow to the largest lease, a final one not yet held to its final size. A younger ask is granted only beside that
-  // room, so two leases that each hold part of their size never wait for each other when tenant 2 cannot grow (the grant stops at the
-  // first ask that does not fit): the oldest always reaches its size, then the next one is the oldest. Not a pre-SUBMIT all-or-nothing:
-  // the front-end waits for each growing ask's grant (dsfront engine.rs stage()), so a lease granted only whole would never be granted.
-  // The room is kept inside what tenant 2 holds; tenant 2's goal adds it while a younger ask waits (reserve_want), so that ask waits for
-  // a tenant change when the store has the room, and for the oldest's final size only when it has not.
+  // No room is kept for a growing lease: asks are granted as staged, oldest first; rank 0 refuses the
+  // oldest waiting ask when nothing else will free room (img_room.h).
   uint64_t kept_room(uint64_t* oldest) const {
+#ifndef PICO_OLD_RULES
+    if (oldest) *oldest = 0;
+    return 0;
+#endif
     const Lease* o = nullptr;
     uint64_t oid = 0;
     for (const auto& [id, l] : open_) {
@@ -147,6 +146,19 @@ class Book {
     return held_bytes() + (to.sum() - first->granted.sum()) + (oldest == first_id ? 0 : room) <= lent;
   }
   void close(uint64_t id) { open_.erase(id); }
+  // The bytes granted to leases that wait for nothing and whose SUBMIT has not come.
+  uint64_t granted_unsubmitted() const {
+    uint64_t b = 0;
+    for (const auto& kv : open_)
+      if (kv.second.order == 0 && !kv.second.submitted) b += kv.second.granted.sum();
+    return b;
+  }
+  uint64_t first_waiting() const {
+    uint64_t id = 0, ord = 0;
+    for (const auto& kv : open_)
+      if (kv.second.order && (!id || kv.second.order < ord)) id = kv.first, ord = kv.second.order;
+    return id;
+  }
   uint64_t held_bytes() const {
     uint64_t b = 0;
     for (const auto& kv : open_) b += kv.second.granted.sum();
@@ -177,14 +189,11 @@ class Book {
     if (first) b += std::max(first->granted.f, first->asked.f) + std::max(first->granted.e, first->asked.e) + std::max(first->granted.w, first->asked.w);
     return b;
   }
-  // What tenant 2 should hold beyond the asks (want_bytes) so that the room kept for the oldest lease (kept_room) does not hold a younger
-  // lease's ask back: while an ask of another lease waits and the oldest is not final, what the oldest may still grow by past its own
-  // ask (to the largest lease). 0 otherwise: a final oldest's room is its own ask, in the sum already. With the asks and this held, every
-  // waiting ask fits beside the kept room (grant): a second image request then waits for one tenant change, not for the first one's
-  // whole way to its SUBMIT (its parse, its URL fetches of up to 60 s each, its first looks: else a slow URL of one request holds the other up).
-  // The store decides: when it has no room for it, tenant 2's goal falls back to the first ask (serve.cpp media_one_) and the younger
-  // waits behind the kept room, which is what the room is for.
+  // What tenant 2 should hold beyond the asks: 0, never for growth that may not come.
   uint64_t reserve_want() const {
+#ifndef PICO_OLD_RULES
+    return 0;
+#endif
     uint64_t oid = 0;
     if (kept_room(&oid) == 0) return 0;
     const auto it = open_.find(oid);
@@ -257,15 +266,15 @@ inline const char* images_untested(int max_rows, int wide_env, int kv_split_mode
 }
 
 
-// What the server asks of the work areas: Take when a request that may encode is admitted or waits for them and they are not held;
-// Keep while any may encode, or for `linger_s` after the last one stopped; GiveBack after that (or at once when idle and someone is
-// short of room: the pool's give-way, not this). `low_since` is when the last request that may encode stopped (0: one may now).
+// What the server asks of the work areas: Take when a request that may encode is admitted or waits; Keep
+// while any may encode; GiveBack when none may and none waits.
 enum class Areas { Keep, Take, GiveBack };
-inline Areas areas_goal(bool any_may_encode, bool any_waits, bool held, double low_since, double now, double linger_s) {
+inline Areas areas_goal(bool any_may_encode, bool any_waits, bool held) {
   if (any_may_encode || any_waits) return held ? Areas::Keep : Areas::Take;
-  if (held && low_since > 0 && now - low_since >= linger_s) return Areas::GiveBack;
-  return Areas::Keep;
+  return held ? Areas::GiveBack : Areas::Keep;
 }
+// What image staging holds: what the leases want, never more
+inline uint64_t media_hold(uint64_t want, uint64_t have) { (void)have; return want; }
 
 // ---- the request-frames line: the reader never waits, so what it reads for an image is lent first ----
 

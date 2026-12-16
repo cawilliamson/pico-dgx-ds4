@@ -284,7 +284,7 @@ class Model {
   // (every rank, the same answer, one at a time; the server calls them at run boundaries). A setting past what the pool can
   // lend, or the block's address space, is cut to what fits (kLendDone, engram_lend_info().mib says what it is). A failed
   // hand-over leaves the cache at its old size and the groups back in the pool, or owed (window_owed) when a rank's driver
-  // cannot make the chunks yet; nothing dies. Test builds (DSGB10_TEST_FAULTS): DSGB10_LEND_FAIL=rank:R,step:B|C|back[,skip:N].
+  // cannot make the chunks yet; nothing dies. DSGB10_LEND_FAIL (test builds): see model/lend_fault.h.
   enum LendStatus { kLendIdle = 0, kLendDone, kLendPending, kLendBusy, kLendNoRoom, kLendFailed, kLendSame };
   enum { kLendBegin = 1, kLendPoll = 2 };
   bool engram_lend_enabled() const;  // the store's cache can change size
@@ -312,13 +312,6 @@ class Model {
   // time, and while it is no window command and no settle of owed groups may run (tenant_active: the server waits). Test
   // builds (DSGB10_TEST_FAULTS) have tenant 15, a dummy device block filled with a pattern; DSGB10_LEND_FAIL's `tenant:N` aims a fault.
   int tenant_lend(int tenant, int phase, int64_t mib);
-  // The numbers every tenant leaves for the requests beyond one conversation of the longest window (lend_whole): with vision weights,
-  // one largest image request's rows (main.cpp: rules::lend_keep), so no tenant takes the start floor's image term. Every rank, before
-  // the start's hand-overs. `k_groups` is the image set's maxima K (the work areas + one largest lease):
-  // every non-image tenant leaves K less what the image tenants hold (lend::image_keep_numbers); 0 without vision weights.
-  void set_lend_keep(size_t numbers, int k_groups = 0);
-  // The numbers the pool keeps whatever its tenants take (lend_room_whole: one conversation of the longest window the options allow
-  // and set_lend_keep's), for the start check (rules::tenant_floor_numbers). After set_lend_keep.
   size_t lend_room_numbers() const;
   bool tenant_active() const;     // a change is in flight
   bool window_may_run() const;    // no window command and no settle of owed groups while a tenant's change is in flight (lend::StoreQueue)
@@ -542,7 +535,11 @@ class Model {
   TakeRoom take_room(int groups) const;
   // This rank's plan of the groups the next command grows tenant `id` by, for a setting of `mib` (a shrink: 0; capped at the command's step)
   int tenant_step_groups(int id, int64_t mib) const;
+  int tenant_last_room(int id) const;
+  int engram_groups_for_mib(int64_t mib) const;
+  int tenant_later_groups();
   std::string busy_why() const;  // why the last cut answered busy, in words (rank 0's reading; the log's)
+  int busy_line() const;
   uint64_t moved_numbers_total() const;  // numbers the pool has moved below a cut since the start
   int64_t pool_free_numbers() const;
   // The server's mark on an OnDemand tenant (rank 0's table: next_victim reads it): nothing is using it now.

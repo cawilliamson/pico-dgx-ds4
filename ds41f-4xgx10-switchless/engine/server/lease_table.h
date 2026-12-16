@@ -23,8 +23,9 @@
 namespace lease {
 
 // Why a lease ended: its terminal frame, and for a refusal the front-end's HTTP status (413 over the largest lease, 503 unavailable)
-enum class Why { Closed, RequestEnded, OverMax, Unavailable, NoRequest, FrontGone, Dead };
-inline bool refusal(Why w) { return w == Why::OverMax || w == Why::Unavailable; }
+// (NoMemory: the store has no memory for it and nothing in flight will free it: 503)
+enum class Why { Closed, RequestEnded, OverMax, Unavailable, NoRequest, FrontGone, Dead, NoMemory };
+inline bool refusal(Why w) { return w == Why::OverMax || w == Why::Unavailable || w == Why::NoMemory; }
 // kStagedRefused's flags: unavailable (the memory cannot be lent now: 503) or not (over the largest lease: 413)
 constexpr uint32_t kRefusedUnavailable = 2;
 inline int http_of(const fe::Staged& s) {
@@ -35,6 +36,7 @@ inline int http_of(const fe::Staged& s) {
 constexpr double kNoRequestS = 120.0;  // a lease whose SUBMIT never comes ends after this
 constexpr double kUnavailableAfterS = 5.0;  // an ask is refused for a down helper only after waiting this long (memlimit::kDownS)
 constexpr size_t kEndedKept = 4096;    // the ended leases' ids kept for the checks (consistent(), the tests): the newest ones
+constexpr double kOnItsWayMaxS = 900.0;
 
 struct Effect {
   enum Kind { kFrame, kWaitNote, kSetE, kChargeBug, kReconciled } kind = kFrame;
@@ -71,6 +73,7 @@ class Table {
     } else {
       id = it->second;
     }
+    live_[id].staged = now;
     switch (book_.stage(id, s, final_size)) {
       case Answer::Granted:
         say_granted(id);
@@ -153,6 +156,20 @@ class Table {
       if (lv != live_.end() && now - std::max(lv->second.wait_since, down_since) >= kUnavailableAfterS) lease_end(id, Why::Unavailable);
     }
   }
+  // The store has no memory for an image request: the oldest waiting ask is refused (503). False: none waits.
+  bool refuse_oldest() {
+    const std::vector<uint64_t> w = book_.waiting_ids();
+    if (w.empty()) return false;
+    lease_end(w.front(), Why::NoMemory);
+    return true;
+  }
+  // The lease of (conn, req) is refused, 503. False: no such lease.
+  bool refuse(uint64_t conn, uint64_t req) {
+    const auto it = ids_.find(std::make_pair(conn, req));
+    if (it == ids_.end()) return false;
+    lease_end(it->second, Why::NoMemory);
+    return true;
+  }
   // The front-end's open leases on `conn` (kReconcile): an engine lease the list leaves out a second time in a row ends (once may be a
   // frame in flight: the grace agreed with the front-end); the answer lists what stays open (kReconciled)
   void reconcile(uint64_t conn, const std::vector<uint64_t>& reqs, double now) {
@@ -173,6 +190,7 @@ class Table {
   // The clock: a lease whose SUBMIT has not come no_request_s after its first kStage or the last reconcile list that named it ends (the
   // front-end waits up to 900 s for a grant and lists its open leases every 5 s)
   void tick(double now) {
+    for (auto& kv : live_) if (kv.second.wait_since > 0) kv.second.staged = now;
     std::vector<uint64_t> old;
     for (const auto& kv : live_)
       if (!kv.second.submitted && now - kv.second.alive >= no_request_s_) old.push_back(kv.first);
@@ -181,6 +199,16 @@ class Table {
   std::vector<Effect> take_effects() { return std::move(effects_); }
 
   // ---- what the server reads ----
+  // The bytes granted to leases whose requests are coming: no SUBMIT yet, not waiting to grow, a recent ask.
+  uint64_t granted_unsubmitted(double now) const {
+    uint64_t b = 0;
+    for (const auto& kv : live_) {
+      const Lease* l = book_.find(kv.first);
+      if (l && !l->submitted && l->order == 0 && now - kv.second.staged < no_request_s_ && now - kv.second.born < kOnItsWayMaxS)
+        b += l->granted.sum();
+    }
+    return b;
+  }
   // Whether a kStage not taken yet pauses a decoding run, as an arrival does: a growth ask a request waits on, whether tenant 2's bytes
   // cover it or tenant 2 must grow for it (the change an arrival needs too), with no other ask waiting ahead of it. A shrink, a close, an
   // ask the size already covers, one over the largest lease, or one queued behind a waiting ask waits for the run's end.
@@ -238,6 +266,7 @@ class Table {
     bool submitted = false, may_encode = false;
     int missed = 0;  // the front-end's reconcile lists that left it out, in a row
     double wait_since = 0;  // when its current ask began to wait (0: none waits)
+    double staged = 0;
   };
   fe::Staged granted_of(uint64_t id) const {
     fe::Staged x{};
@@ -277,7 +306,7 @@ class Table {
       fe::Staged x{};
       x.req_id = en.req;
       x.state = refusal(why) ? fe::kStagedRefused : fe::kStagedClosed;
-      x.flags = why == Why::Unavailable ? kRefusedUnavailable : 0;
+      x.flags = why == Why::Unavailable || why == Why::NoMemory ? kRefusedUnavailable : 0;
       push_frame(id, en.conn, en.req, x, true, why);
     }
     const auto k = std::make_pair(en.conn, en.req);

@@ -37,7 +37,7 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |
 | the Engram row cache | groups lent out | by groups, down to its floor, last |
-| the image encoder's work area | three groups lent out (472 MiB used) | with `--leases`, 30 s after the last image request; never while a request may encode |
+| the image encoder's work area | three groups lent out (472 MiB used) | with `--leases`, right after the last image request; never while a request may encode |
 
 A running request is in flight and not paused between turns. Everything else in the store is cache, and it gives way in one
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
@@ -56,12 +56,23 @@ demand): G groups of 178 MiB`).
 |---|---|---|---|
 | 0, windows | device | on demand | a request's factor: the 2M and 4M windows' graphs and score buffers, opened when first needed |
 | 1, Engram cache | host | cache | `--engram-cache-mib`, between `--engram-cache-min-mib` and `--engram-cache-max-mib`; live from the dashboard |
-| 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses are kept 30 s |
-| 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken at the first image request and given back 30 s after the last |
+| 2, image staging | outside the engine (the front-end, rank 0's request frames, the media workers) | on demand | the open image leases: what each image request needs outside the store (`--lease-max-mib` at most), lent when its lease is granted and given back when the request ends; groups no lease uses go back at once |
+| 3, work area | device | on demand | the image encoder's two image areas and 16 output slots (472 MiB): taken at the first image request and given back right after the last |
 | 4, prefill rows | device | on demand | `--prefill-rows-max`: a second complete set of the prefill's row buffers for 16,384 rows, 23 groups (about 4,065 MiB a Spark), taken at the start and kept |
 
+No tenant keeps room aside for images, and no size is cut for them: every tenant (the prefill rows, a window, the Engram cache, image
+staging, the work areas, a run-time model) leaves one conversation of the longest window and nothing more, and the Engram cache
+starts at its setting. An image request takes its memory as any request does: its rows from free chunks and what the store frees
+(cache at rest, copied to the SSD first when it has no copy, idle lines); its lease and work areas from the free groups, and when
+tenants hold them they give way when what they can give covers the lack (the Engram cache down to its floor, then the prefill rows; no window is closed for it,
+since a closed window's groups stay out of every tenant's room). When every tier answers it can give nothing more now and nothing in
+flight will free memory (no other request in flight or paused, no other image request's lease held), the request is refused with
+503: its lease's ask is refused (kStagedRefused, unavailable) or the request ends DONE `unavailable`. While something in flight may
+free it, it waits as any request does; a lease grow asked in vain is asked again at a room event (a tenant's change ends, owed groups
+are settled, a lease ends, the prefill rows' reader ends) or after 60 s, not every second.
+
 The prefill rows tenant is taken at the start and kept, and it is the last to give way. It goes back only for a consumer that would
-otherwise wait or fail, after the free chunks, the cache that is on the SSD, the idle lines, the cache at rest that had to be copied
+otherwise wait or fail (an image request's lease or work areas included), after the free chunks, the cache that is on the SSD, the idle lines, the cache at rest that had to be copied
 first (all of it: the copy is repeated while the consumer is short), the windows no request needs and the Engram cache down to its
 floor (by default its floor is its size, so it gives nothing); it never goes back for a bookmark's room. After that it is not asked for again before a cool-off (60 s, doubled each time it is sent back again soon,
 up to 15 min), and then only when no request is in flight and the store has the set's chunks plus what a take must leave: the
@@ -126,8 +137,8 @@ line at its cap. The start is refused, with the reason in the log, when
 
 - `--pool-free-gib` is given without `--front-mib` (give the engine `--front-mib` and `dsfront serve` the same value),
 - one of the engine's own lines already holds more than its cap at the read, or
-- the store is smaller than one conversation of `--max-ctx` plus the Engram cache's groups, one largest image request's rows
-  and the largest window a request may open.
+- the store is smaller than one conversation of `--max-ctx` plus the Engram cache's groups (cut to fit, never a refusal), the
+  largest window a request may open and the encoder's work areas the start takes (without `--leases`). There is no image term.
 
 A rank projected to have under 2 GiB available once the store and the lines are full gets a warning line. A start by
 `--pool-tokens` alone leaves nothing aside by this rule and needs no front-end cap.

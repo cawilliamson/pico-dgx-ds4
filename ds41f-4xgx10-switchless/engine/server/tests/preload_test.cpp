@@ -311,8 +311,21 @@ int main() {
     const std::string lg2 = body_of(sv, "  void lease_goals(double t) {");
     check(lg2.find("media_one_ ? table_.book().want_first_bytes() : table_.book().want_bytes()") != std::string::npos,
           "lease_goals steers tenant 2 to the first waiting ask while the sum is refused");
-    const std::string lt2 = body_of(sv, "  void lend_tick() {");
-    check(lt2.find("media_one_ = true") != std::string::npos, "lend_tick: tenant 2's grow refused for room -> one ask at a time");
+    const std::string is2 = member_of(sv, "  void image_short(bool media, bool groups, double t) {");
+    check(is2.find("media_one_ = true") != std::string::npos, "image_short: tenant 2's grow refused for room -> one ask at a time (imgroom FirstAlone)");
+  }
+  {
+    const std::string sv = read("server/serve.cpp");
+    const std::string lt = member_of(sv, "  void lend_tick() {");
+    const std::string rc = member_of(sv, "  void room_changed() {");
+    check(rc.find("media_next_ = 0") != std::string::npos && rc.find("work_next_ = 0") != std::string::npos, "room_changed asks image staging and the work areas again");
+    const size_t done = lt.find("if (st == M::kLendDone || st == M::kLendFailed) {");
+    check(done != std::string::npos && lt.find("room_changed();", done) != std::string::npos && lt.find("room_changed();", done) < lt.find("if (st == M::kLendPending)", done),
+          "a tenant's change that ended (done or failed) is a room event");
+    check(member_of(sv, "  void settle_windows() {").find("room_changed();") != std::string::npos, "a settle of owed groups is a room event");
+    check(member_of(sv, "  void lease_goals(double t) {").find("room_changed();") != std::string::npos, "image goals that fell are a room event");
+    check(member_of(sv, "  void loan_policy(double t) {").find("if (rowsloan::came_free(loan_held(), loan_used_, loan_in_use())) loan_used_ = false, room_changed();") != std::string::npos,
+          "the end of the row set's last reader is a room event, the set held and idle is none");
   }
   {  // the limits in the server: tenant 2's want holds rank 0's headroom; a down helper refuses what waits on it; a grant that
      // waits for a raised limit pauses the run once the next read-back is due; the limits' target follows tenant 2's goal (its linger)
@@ -452,12 +465,10 @@ int main() {
     check(read("model/model.h").find("kVitOutSlots = vitslots::kOutSlots;") != std::string::npos,
           "Model::kVitOutSlots is model/vit_slots.h's kOutSlots (the count vit_slots_test checks against a piece's jobs)");
   }
-  {  // the room kept for the oldest lease is inside what tenant 2 holds, so tenant 2's goal
-     // adds it while a younger ask waits (lease::Book::reserve_want): the younger request waits for a tenant change, not for the oldest
-     // request's whole way to its SUBMIT
+  {
     const std::string lg = member_of(read("server/serve.cpp"), "  void lease_goals(double t) {");
     check(lg.find("want_bytes() + ") != std::string::npos && lg.find("reserve_want()") != std::string::npos,
-          "tenant 2's goal is the asks and, while a younger ask waits, the oldest lease's kept room (lease_goals: reserve_want)");
+          "tenant 2's goal is the asks (lease_goals; reserve_want, 0 under the rule)");
   }
   {  // the media worker's memory with leases: its line outside the store is its idle line on every rank (rank 0 and ranks 1-3); what a
      // request needs beyond it is lent with the request's lease

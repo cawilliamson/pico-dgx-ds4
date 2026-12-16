@@ -168,7 +168,7 @@ On an engine that leases (protocol version 9, `--leases`), nothing is reserved f
 borrows memory from the engine's store (its tenant 2, [store.md](store.md)) for itself alone, as a lease of three sizes
 ([protocol.md](protocol.md#a-request-under-a-memory-lease)): F, what dsfront holds for it on rank 0's Spark; E, rank 0's frames of its
 pixels; W, what its calls may hold at once on each media worker. The lease is held to the request's end, then given back; the store's
-groups go back after `linger_ms` (30 s) unused.
+groups go back at once (`linger_ms` is 0: nothing lingers for a next request).
 
 - **When a request leases.** A body is scanned for image parts (an `image_url`, `input_image` or `video_url` key, or a `type` of an image
   or a clip) before it is parsed; a text request never takes a lease, and a data URL inside text is no image part. A body larger than
@@ -233,7 +233,7 @@ match their grid). The layout and its checks are in `engine/server/pixels.h`.
   (`engine/vision`). Each rank writes the image's span rows straight into the request's chunks, so no row crosses the fabric.
   Rank 0 copies the image's pixels through a pinned staging buffer (6 MiB) and a gather brings the image to every rank.
 - **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB a rank (two image areas and the 16
-  output slots). It is taken at the first image request and given back 30 s after the last (`--leases`, on in `--mode serve`;
+  output slots). It is taken at the first image request and given back right after the last (`--leases`, on in `--mode serve`;
   `--no-leases` turns it off, and a start with images is then refused); an image request waits for it as it waits for its lease.
   It is taken whole or not at all, on all four ranks together; the start prints "vision work area: ... taken at the first image
   request (--leases)".

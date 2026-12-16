@@ -4,9 +4,11 @@
 // going back; a rank's readings disagreeing at B), the one queue of store changes (a window queued during a change waits; with
 // the rule off its allocation falls between readings B and C and a good change is rolled back), the order tenants give way in,
 // and the digest's tenant terms. Built with -DPICO_OLD_RULES the cases marked "red" fail. Host only: no engine, no GPU.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -15,6 +17,7 @@
 #include "model/tenant.h"
 #include "model/tests/store_fake.h"
 #include "model/vmm.h"
+#include "server/img_room.h"
 #include "server/lend_pace.h"
 
 namespace lend = model::lend;
@@ -46,6 +49,7 @@ struct Rank {
   std::unique_ptr<vmm::Pool> pool;
   std::unique_ptr<model::chunks::Alloc> calloc;
   uint64_t used = 0;  // bytes in use outside the pool: the tenants' blocks, a window's buffers
+  int evictions = 0;
 
   static size_t chunks_for_n(size_t nums) {
     size_t c = 0;
@@ -68,7 +72,7 @@ struct Rank {
   }
   size_t numbers() const { return calloc->numbers(); }
   bool vacate(size_t top) { return calloc->first_taken_from((uint32_t)top) != 0; }
-  bool make_room(size_t) { return true; }
+  bool make_room(size_t) { return ++evictions, true; }
   bool shrink_to(size_t top) {
     const size_t before = pool->total();
     const size_t was = calloc->numbers();
@@ -123,9 +127,10 @@ struct Env {
   uint64_t avail() const { return r.avail(); }
   uint64_t chunks_for(size_t n) const { return Rank::chunks_for_n(n); }
   uint64_t chunk_bytes() const { return vmm::kChunk; }
-  const lend::Tenants* tn = nullptr;  // the table, for the image set's keep (lend::image_keep_numbers)
+  const lend::Tenants* tn = nullptr;
   int k_groups = 0;                    // the image set's maxima K
-  size_t whole(int id) const { return whole_n + (tn ? lend::image_keep_numbers(id, *tn, k_groups) : 0); }
+  size_t rows_n = 0;
+  size_t whole(int id) const { return tn ? lend::leaves(id, whole_n, rows_n, *tn, k_groups) : whole_n + rows_n; }
   size_t room_whole(int id) const { return whole(id); }
   int later_groups() { return later; }
   uint64_t null_bytes() const { return 12 * lend::kMiB; }
@@ -151,6 +156,7 @@ struct Body {
   Rank& r;
   uint64_t cur = 0, rss_before = 0, rss_after = 0;
   bool fail_begin = false, fail_state = false, stuck = false;  // this rank's failures
+  bool whole_only = false;
   int delay = 1, polls = 0;
   int last_room = -1, planned = 0;
   int notes[8] = {};
@@ -160,6 +166,10 @@ struct Body {
     last_room = room;
     tenant::BodyPlan p;
     int g = (int)((want + kGroupBytes - 1) / kGroupBytes);
+    if (whole_only && (uint64_t)g > cur / kGroupBytes && g > room) {
+      p.status = lend::kPlanRefused, p.groups = (int)(cur / kGroupBytes), p.bytes = cur;
+      return p;
+    }
     if (g > room) g = room, p.cut = true;
     p.groups = g, p.bytes = (uint64_t)g * kGroupBytes;
     const uint64_t cg = cur / kGroupBytes;
@@ -482,6 +492,19 @@ int main() {
     check(f.tn.groups_of(1) == kMaxTotal - 10 && f.eng.cur == (uint64_t)(kMaxTotal - 10) * kGroupBytes, "a size past the room is cut to it");
   }
   {
+    Fixture f;
+    const int st = f.d.begin(lend::kTenantEngram, f.eng, 4 * kGroupBytes);
+    check(st == tenant::kPending && f.d.active() && f.d.change().id == lend::kTenantEngram, "fixture: the Engram cache's grow is in flight");
+    check(lend::rows_set_ready(true, f.d.active(), f.d.change().id, 3, 0),
+          "red: the lent rows stay ready while another tenant's change is in flight (a prompt reading on them reads on)");
+    f.finish(1, f.eng, st);
+    check(lend::rows_set_ready(true, f.d.active(), f.d.change().id, 3, 0), "the lent rows are ready with no change in flight");
+    check(!lend::rows_set_ready(true, true, lend::kTenantPrefill, 3, 0), "a change of the lent rows' own tenant makes them not ready");
+    check(!lend::rows_set_ready(true, false, -1, 0, 0) && !lend::rows_set_ready(true, false, -1, 3, 1) &&
+              !lend::rows_set_ready(false, false, -1, 3, 0),
+          "not ready without groups, with groups pending, or before the set is made");
+  }
+  {
     Fixture f;  // a third tenant's grow takes room another tenant is then refused
     f.finish(15, f.dummy, f.d.begin(15, f.dummy, 100 * kGroupBytes, false));
     check(f.tn.groups_of(15) == 100, "fixture: tenant 15 holds 100 groups");
@@ -643,6 +666,18 @@ int main() {
     st = g.finish(1, g.eng, g.d.begin(lend::kTenantEngram, g.eng, 30 * kGroupBytes, false));
     check(st == tenant::kDone && g.tn.groups_of(1) == 30, "an uncapped begin (the start) moves 30 at once");
   }
+  {
+    Fixture f;
+    f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    Body media{f.r};
+    media.whole_only = true;
+    int st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, 18 * kGroupBytes));
+    std::printf("     the first command: status %d, %d groups\n", st, f.tn.groups_of(lend::kTenantMedia));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantMedia) == 16, "red: a tenant taken whole or not at all grows 18 groups in steps: 16 in its first command");
+    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, 18 * kGroupBytes));
+    std::printf("     the second command: status %d, %d groups\n", st, f.tn.groups_of(lend::kTenantMedia));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantMedia) == 18, "and the other 2 in the second");
+  }
 
   // ---- the pool's top against a group boundary ----
   // Index 0 is the reserved null number, so a pool of n numbers has n - 1 usable ones. A lend of g groups removes exactly 64 g usable
@@ -711,7 +746,6 @@ int main() {
     check(t.next_victim() == lend::kTenantEngram, "red: the lent prefill rows with a grow in flight are not asked");
   }
 
-  // ---- the image set's keep K ----
   {
     lend::Tenants t;
     t.add(lend::kTenantWindows, lend::kKindDevice, lend::kRequired);
@@ -723,41 +757,138 @@ int main() {
     check(lend::image_tenant(lend::kTenantMedia) && lend::image_tenant(lend::kTenantWork) && !lend::image_tenant(lend::kTenantEngram) &&
               !lend::image_tenant(lend::kTenantPrefill) && !lend::image_tenant(lend::kTenantWindows) && !lend::image_tenant(15),
           "the image tenants are 2 (image staging) and 3 (the work areas)");
-    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)K * 64, "red: with the image set holding nothing, the Engram cache leaves all of K");
-    check(lend::image_keep_numbers(lend::kTenantPrefill, t, K) == (size_t)K * 64 && lend::image_keep_numbers(lend::kTenantWindows, t, K) == (size_t)K * 64 &&
-              lend::image_keep_numbers(15, t, K) == (size_t)K * 64,
-          "red: so do the prefill loan, the windows and tenant 15 (every non-image tenant)");
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)K * 64 && lend::image_keep_numbers(lend::kTenantPrefill, t, K) == (size_t)K * 64 &&
+              lend::image_keep_numbers(lend::kTenantWindows, t, K) == (size_t)K * 64 && lend::image_keep_numbers(15, t, K) == (size_t)K * 64,
+          "the old rule: with the image set holding nothing every non-image tenant kept all of K");
     check(lend::image_keep_numbers(lend::kTenantMedia, t, K) == 0 && lend::image_keep_numbers(lend::kTenantWork, t, K) == 0, "an image tenant leaves none of K");
     t.find(lend::kTenantWork)->groups = 3, t.find(lend::kTenantMedia)->pending = 1;
-    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)(K - 4) * 64, "red: K less what the image tenants hold and have in flight");
+    check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == (size_t)(K - 4) * 64, "K less what the image tenants hold and have in flight");
     t.find(lend::kTenantMedia)->groups = 20;
     check(lend::image_keep_numbers(lend::kTenantEngram, t, K) == 0, "never below 0: once the image set holds more than K the others are held back by its groups");
     check(lend::image_keep_numbers(lend::kTenantEngram, t, 0) == 0, "K = 0 (no vision weights): no keep");
   }
-  // the driver: the Engram cache set to the pool's whole room stops K short of it; the image set then takes K
   {
     Fixture f;
     f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
     f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
     f.e.k_groups = 11;
     int st = f.finish(lend::kTenantEngram, f.eng, f.d.begin(lend::kTenantEngram, f.eng, (uint64_t)(kMaxTotal + 50) * kGroupBytes, false));
-    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantEngram) == kMaxTotal - 11,
-          "red: the Engram cache asked for more than the pool can lend is cut K short of the whole room");
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantEngram) == kMaxTotal,
+          "red: at run time the Engram cache asked for more than the pool can lend is cut to the whole room: nothing kept aside for images");
     Body media{f.r};
-    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, (uint64_t)11 * kGroupBytes, false));
-    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantMedia) == 11, "the image set finds its K: image staging takes 11 groups beside it");
-    check(f.tn.consistent(f.led), "the table stays consistent");
+    media.whole_only = true;
+    const size_t n_before = f.r.numbers();
+    st = f.d.begin(lend::kTenantMedia, media, (uint64_t)11 * kGroupBytes, false);
+    check(st == tenant::kNoRoom && f.r.numbers() == n_before && f.tn.consistent(f.led), "red: image staging then finds no room; nothing left the pool");
   }
-  // the take's own check (Lender::take's whole): a non-image tenant's grow that the room allows but the keep does not is refused
   {
     Fixture f;
     f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
     f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
     f.e.k_groups = 11;
     lend::Lender<Env> L(f.e, f.led);
-    check(L.take(kMaxTotal - 10, f.e.whole(lend::kTenantEngram)) == lend::kNoRoom, "red: a take into K for a non-image tenant is no room");
-    check(L.take(kMaxTotal - 11, f.e.whole(lend::kTenantEngram)) == lend::kOk, "one group less fits");
-    check(L.give(kMaxTotal - 11), "and goes back");
+    const bool eng = L.take(kMaxTotal, f.e.whole(lend::kTenantEngram)) == lend::kOk;
+    check(eng, "red: the Engram cache's take at run time may take every group the pool can lend");
+    check(!eng || L.give(kMaxTotal), "and goes back");
+    f.tn.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);
+    const bool all = L.take(kMaxTotal, f.e.whole(lend::kTenantPrefill)) == lend::kOk;
+    check(all, "red: the prefill's row set takes every group the pool can lend: it keeps nothing aside for images");
+    check(!all || L.give(kMaxTotal), "and goes back");
+  }
+
+  {
+    lend::Tenants t;
+    t.add(lend::kTenantWindows, lend::kKindDevice, lend::kRequired);
+    t.add(lend::kTenantEngram, lend::kKindHost, lend::kCache);
+    t.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    t.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    t.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);
+    t.add(15, lend::kKindDevice, lend::kOnDemand);
+    const size_t C = 322, R = 751;
+    const int K = 12;
+    check(lend::leaves(lend::kTenantPrefill, C, R, t, K) == C, "red: the prefill's second row set leaves one conversation and nothing for images");
+    check(lend::leaves(15, C, R, t, K) == C, "red: tenant 15 (a run-time model) leaves one conversation and nothing for images");
+    check(lend::leaves(lend::kTenantWindows, C, R, t, K) == C, "red: a window's take leaves one conversation of its window and nothing for images");
+    check(lend::leaves(lend::kTenantMedia, C, R, t, K) == C && lend::leaves(lend::kTenantWork, C, R, t, K) == C,
+          "red: image staging and the work areas leave one conversation and nothing for images");
+    check(lend::leaves(lend::kTenantEngram, C, R, t, K) == C, "red: the Engram cache's take leaves one conversation and nothing for images");
+    check(lend::leaves(-1, C, R, t, K) == C, "red: the start's check leaves one conversation: no image term");
+    check(lend::leaves(lend::kTenantPrefill, C, 0, t, 0) == C && lend::leaves(lend::kTenantEngram, C, 0, t, 0) == C, "no vision weights (no rows, K 0): one conversation");
+  }
+  {
+    Fixture f(3051);
+    f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    f.tn.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);
+    f.e.whole_n = 322, f.e.rows_n = 751, f.e.k_groups = 12;
+    const int lendable = lend::max_total_groups(3051, 322);
+    check(lendable == 41, "premise: the 10M store lends 41 groups beside one 1M conversation");
+    int st = f.finish(lend::kTenantEngram, f.eng, f.d.begin(lend::kTenantEngram, f.eng, 12 * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantEngram) == 12, "the Engram cache's start hand-over holds its 12 groups");
+    Body rows{f.r};
+    rows.whole_only = true;
+    st = f.finish(lend::kTenantPrefill, rows, f.d.begin(lend::kTenantPrefill, rows, 23 * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantPrefill) == 23, "red: the row set's take holds its 23 groups beside the Engram cache's 12");
+    Body media{f.r}, areas{f.r};
+    media.whole_only = areas.whole_only = true;
+    const size_t n_before = f.r.numbers();
+    const int out_before = f.led.groups, ev_before = f.r.evictions;
+    st = f.d.begin(lend::kTenantMedia, media, 9 * kGroupBytes);
+    check(st == tenant::kNoRoom && f.r.numbers() == n_before && f.led.groups == out_before && f.r.evictions == ev_before && f.tn.consistent(f.led),
+          "red: an image request's lease finds the room held by the row set: no room, nothing left the pool, nothing evicted for it");
+    if (st == tenant::kPending) f.finish(lend::kTenantMedia, media, st);
+    const bool set_held = f.tn.groups_of(lend::kTenantPrefill) == 23;
+    st = f.finish(lend::kTenantPrefill, rows, f.d.begin(lend::kTenantPrefill, rows, 0));
+    if (st == tenant::kDone && f.tn.groups_of(lend::kTenantPrefill) > 0) st = f.finish(lend::kTenantPrefill, rows, f.d.begin(lend::kTenantPrefill, rows, 0));
+    check(set_held && st == tenant::kDone && f.tn.groups_of(lend::kTenantPrefill) == 0,
+          "red: the row set, held beside the image request's room, goes back (two commands of at most 16 groups)");
+    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, 9 * kGroupBytes));
+    check((st == tenant::kDone || st == tenant::kSame) && f.tn.groups_of(lend::kTenantMedia) == 9, "the lease's grow asked again lands: image staging holds its 9 groups");
+    st = f.finish(lend::kTenantWork, areas, f.d.begin(lend::kTenantWork, areas, 3 * kGroupBytes));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantWork) == 3, "and the work areas'");
+    check(f.r.numbers() >= 322 + 751 && f.tn.consistent(f.led), "the pool still holds one 1M conversation and the request's rows; the table is consistent");
+    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, 26 * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantMedia) == 26 && f.r.numbers() >= 322 && f.tn.consistent(f.led),
+          "red: image staging grows to 26 groups, its room beside one conversation alone (the old room kept the rows: 15)");
+  }
+
+  {
+    Fixture f(1953);
+    f.tn.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    f.tn.add(lend::kTenantWork, lend::kKindDevice, lend::kOnDemand);
+    f.tn.add(lend::kTenantPrefill, lend::kKindDevice, lend::kOnDemand);
+    f.e.whole_n = 322, f.e.rows_n = 751, f.e.k_groups = 12;
+    bool none = true;
+    for (const int id : std::initializer_list<int>{lend::kTenantWindows, lend::kTenantEngram, lend::kTenantMedia, lend::kTenantWork, lend::kTenantPrefill, 15})
+      none = none && f.e.whole(id) == 322 && f.e.room_whole(id) == 322;
+    check(none, "red: no tenant's room depends on an image setting: every take and room leaves one conversation (rows 751 and K 12 set)");
+    int st = f.finish(lend::kTenantEngram, f.eng, f.d.begin(lend::kTenantEngram, f.eng, 12 * kGroupBytes, false));
+    check(st == tenant::kDone && f.tn.groups_of(lend::kTenantEngram) == 12, "red: the Engram cache starts at its setting, 12 groups: no start size is cut for images");
+    Body media{f.r}, areas{f.r};
+    media.whole_only = areas.whole_only = true;
+    st = f.finish(lend::kTenantMedia, media, f.d.begin(lend::kTenantMedia, media, 9 * kGroupBytes));
+    const int st2 = f.finish(lend::kTenantWork, areas, f.d.begin(lend::kTenantWork, areas, 3 * kGroupBytes));
+    check(st == tenant::kDone && st2 == tenant::kDone && f.tn.consistent(f.led), "one largest image request's lease (9 groups) and work areas (3) are taken");
+    check(f.r.numbers() < 751 + 188, "red: the pool cannot hold that request's rows and positions (417 numbers of 939)");
+    imgroom::State rs;
+    rs.take = imgroom::Take::Rows, rs.lack = (int64_t)(751 + 188) - (int64_t)f.r.numbers();
+    check(imgroom::decide(rs) == imgroom::Act::Refuse, "red: no tier can give and nothing is in flight: the request is refused (503), not left waiting");
+    rs.running = 1;
+    check(imgroom::decide(rs) == imgroom::Act::Wait, "with another request running it waits, as any request does");
+  }
+  {
+    using L = lend::Lender<CoreRank>;
+    CoreRank r(449);
+    for (int i = 0; i < 11; ++i) r.idle(7, 100 + i, 100000);
+    r.line(0, 1, 100000), r.line(1, 2, 100000);
+    check(r.alloc.free() == 6, "premise: the store is full: eleven stored conversations and two on lines");
+    lend::Tenants t;
+    t.add(lend::kTenantMedia, lend::kKindHost, lend::kOnDemand);
+    lend::Ledger led;
+    L L1(r, led);
+    const int st = L1.take(1, lend::leaves(lend::kTenantMedia, 40, 350, t, 12));
+    const bool oldest_gone = !r.core->store_of().sess.count(100) || r.core->store_of().sess.at(100).in_pool() == 0;
+    check(st == lend::kOk && led.groups == 1 && oldest_gone, "red: image staging's group lands after the least recently used cached conversation is freed");
   }
 
   // ---- the digest's tenant terms ----
@@ -787,6 +918,21 @@ int main() {
     check(core.digest(t2) != core.digest(t), "its groups in flight change it too");
   }
 
+
+  {
+    model::detail::StoreCore::VacateWhy w;
+    w.line = 3, w.seq = 5;
+    std::printf("     busy_line_of(line 3 of vacate 5, take began at 5): %d\n", model::detail::StoreCore::busy_line_of(w, 5));
+    check(model::detail::StoreCore::busy_line_of(w, 5) == -1,
+          "red: a take that answered busy before its vacate (make_room failed) names no line, not an earlier failure's: -1 [3]");
+    check(model::detail::StoreCore::busy_line_of(w, 4) == 3, "a take whose own vacate answered busy names its line: 3");
+    CoreRank r(449);
+    r.line(0, 1, 100000);
+    const uint32_t top = (uint32_t)r.numbers() - 64;
+    r.core->vacate(top);
+    r.core->vacate(top);
+    check(r.core->vacates == 2 && r.core->last_vacate.seq == 2, "the store core counts its vacates and stamps the last one's reason with it");
+  }
 
   // ---- H3 and H11: the take over the real core ----
   {

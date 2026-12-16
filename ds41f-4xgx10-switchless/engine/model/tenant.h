@@ -17,8 +17,7 @@
 // Env (the pool's backend of lend::Lender, plus):
 //   handles() avail() chunks_for(numbers) chunk_bytes()   the readings and the pool's arithmetic
 //   whole(id) room_whole(id)              numbers tenant `id` leaves: one conversation of the longest open window / the longest allowed
-//                                         window, one largest image request's rows and, for a non-image tenant, the image set's keep left
-//                                         (lend::image_keep_numbers)
+//                                         window
 //   later_groups()                        groups of the windows the options allow that are not open (the largest of the ranks')
 //   null_bytes()                          the null control's spread (the proof's tolerance)
 //   fault(Step)                           a test build's injected failure of this rank at this step
@@ -94,6 +93,8 @@ class Driver {
   bool active() const { return ch_.phase != 0; }
   Counts& counts(int id) { return counts_[id & (lend::kTenantMax - 1)]; }
   const Counts& counts(int id) const { return counts_[id & (lend::kTenantMax - 1)]; }
+  // The room (groups the tenant may hold) every rank agreed on at tenant `id`'s last begin.
+  int last_room(int id) const { return last_room_[id & (lend::kTenantMax - 1)]; }
 
   // The first step. kSame: nothing to change; kNoRoom: refused; kBusy: running requests hold what the cut takes (or a window
   // command runs); kFailed: the readings or the pool's accounting did not match, the groups are back (or owed); kPending:
@@ -107,11 +108,13 @@ class Driver {
     const size_t n0 = led_.groups ? led_.n0 : e_.numbers();
     const int later = e_.later_groups();
     const int room = (int)e_.agree_min((uint64_t)tn_.room(id, led_, n0, e_.room_whole(id), later), kStepRoom);
+    last_room_[id & (lend::kTenantMax - 1)] = room;
     BodyPlan plan = body.plan(want, room);
     const uint64_t least = e_.agree_min(plan.bytes, kStepPlan);  // every rank takes the smallest any can have
     if (least != plan.bytes) plan = body.plan(least, room);
     if (capped && plan.status == lend::kPlanGrow && plan.groups - t->groups > kStepGroups) {  // this command's step of a larger grow
-      plan = body.plan(plan.bytes, t->groups + kStepGroups);
+      const BodyPlan step = body.plan(plan.bytes, t->groups + kStepGroups);
+      plan = step.status == lend::kPlanRefused ? body.plan(body.size_for_groups(t->groups + kStepGroups), room) : step;
     } else if (capped && plan.status == lend::kPlanShrink && t->groups - plan.groups > kStepGroups) {
       plan = body.plan(body.size_for_groups(t->groups - kStepGroups), room);
     }
@@ -259,6 +262,7 @@ class Driver {
   lend::Tenants& tn_;
   Change ch_;
   Counts counts_[lend::kTenantMax];
+  int last_room_[lend::kTenantMax] = {};
 };
 
 }  // namespace model::tenant

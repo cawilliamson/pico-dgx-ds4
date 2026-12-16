@@ -426,11 +426,8 @@ int main() {
     check(pull::read_allowance(60000, 4096, 1000, true) == (int64_t)model::imgrows::numbers_for(60000) &&
               pull::read_allowance(60000, 4096, 1000, false) == allow,
           "an ahead read reserves every row it takes; a read in pieces a piece's allowance");
-    // the start floor holds one largest image request's rows, numbers_for(--max-image-rows) a rank (main.cpp
-    // image_nums): an ahead read of that size must fit in it exactly (its rows start at a number's edge and are not trimmed before
-    // its whole read, so they never straddle one: no +1)
     check(pull::read_allowance(614400, 8192, 1024, true) == (int64_t)model::imgrows::numbers_for(614400),
-          "a largest ahead read (614,400 rows) reserves exactly the start floor's image term (751 numbers), not one more");
+          "a largest ahead read (614,400 rows) reserves exactly its rows' numbers (751), not one more");
     check(pull::rows_allowance(0, 4096, 1000) == 0 && pull::rows_allowance(500, 4096, 500) == (int64_t)model::imgrows::numbers_for(500) + 1,
           "no rows left: no allowance; fewer rows than a piece: those rows' numbers");
     check(pull::grow_ask(3, 5) == 0 && pull::grow_ask(7, 5) == 2 && pull::resv_after_take(5, 3) == 2 && pull::resv_after_take(5, 7) == 0 &&

@@ -88,10 +88,9 @@ inline uint64_t applied_tenant_of(uint64_t lim, uint64_t idle, uint64_t s) { ret
 inline bool s_counts(bool node1, uint64_t front_base, bool front_unmanaged) { return node1 && (front_base == 0 || front_unmanaged); }
 // tenant 2's want: the leases' asks, and while the helper limits rank 0's Spark one largest F + E more, so its worker gets T - S >= its W
 inline uint64_t tenant_want(uint64_t asks, uint64_t largest_fe, bool limited) { return asks + (limited ? largest_fe : 0); }
-// Tenant 2's goal and the borrowers' limits' target, MiB, from what it holds (`have`), what it should hold once its linger is over
-// (`want`) and, with a helper (`limited`), the most any rank's limit still covers (`hold`). A shrink goes no lower than `hold`, and the
-// limits are set to the wanted size (at most what is held), not to the goal: they come down first, the next read reports them lower, and
-// the goal follows. Set to the goal, which waits for them, neither would ever move and tenant 2 would keep its groups with nothing lent
+// Tenant 2's goal and the borrowers' limits' target, MiB, from what it holds
+// (`have`), what it should hold (`want`) and, with a helper, the most any
+// rank's limit still covers (`hold`). A shrink goes no lower than `hold`.
 struct MediaSteer {
   int64_t goal_mib = 0, limit_mib = 0;
 };

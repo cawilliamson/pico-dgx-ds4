@@ -123,7 +123,7 @@ and about 0.4 GiB of host memory on rank 0's Spark.
 | front-end (`dsfront`) | rank 0's Spark, CPU | the API, the chat encoding and the image limits; the session table, with each image's place, rows and hash; a request's records and downloads while it is in flight, within its lease's F under `--leases` |
 | media worker (`pico-media`) | every Spark, a container (on 127.0.0.1 on rank 0's Spark, on the fabric on the others), CPU only | fetches, decodes and pads images, samples clips into frames; its lanes shared fairly between requests; its memory from its idle line (128 MiB) up, lent per image request under `--leases` ([media.md](media.md#the-memory-lend)) |
 | engine, rank 0 | rank 0's Spark | holds a request's pixels in its frame until the request ends; decides which image is encoded when; copies the pixels to the GPU through a 6 MiB pinned buffer |
-| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken at the first image request and given back 30 s after the last); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
+| engine, every rank | all four Sparks, GPU | its quarter of the tower (232.80 MiB of device memory); the encoder's work area (472 MiB of the store, with `--leases` taken at the first image request and given back right after the last); its share of every encode; the request's image rows in its own store chunks; the prefill that reads them |
 
 ## The path of one image
 
@@ -198,7 +198,7 @@ room.
   encoder".
 - **The work area** is a tenant of the store ([store.md](store.md)): device memory, 472 MiB on every rank: two image areas (each
   the largest image's buffers, the four-block pixel slot and the scratch of the sums) and the 16 output slots the encoder beside the
-  decoders writes into. It is taken at the first image request and given back 30 s after the last, never while an admitted
+  decoders writes into. It is taken at the first image request and given back right after the last, never while an admitted
   request may encode; an image request waits for it as it waits for its lease. It is taken whole or not at all, on all four ranks
   together. Each rank's start line gives its size: "vision work area: ... taken at the first image request (--leases)".
 - **The tower on the ring.** One encode command runs a range of blocks of one image on every rank (`engine/model/vit_cmd.cu`):
@@ -240,7 +240,7 @@ What the encoder holds on each Spark, by the path in use:
 |---|---|---|
 | every rank, a line outside the store | the media worker: its idle line, `--media-idle-mib` 128 MiB (its share of each image request lent with the lease) | the encoder container, `--encoder-mib` 1,260 MiB |
 | every rank, outside the store | its quarter of the tower, 232.80 MiB of device memory; 6 MiB of pinned memory (used on rank 0) | nothing |
-| every rank, inside the store | the encoder's work area (472 MiB) from the first image request to 30 s after the last; a running request's image rows (each rank's quarters of 819 a chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 a chunk number, as the engine's) |
+| every rank, inside the store | the encoder's work area (472 MiB) from the first image request to right after the last; a running request's image rows (each rank's quarters of 819 a chunk number; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (each rank's quarters of 819 a chunk number, as the engine's) |
 | what a request carries | its pixels, 588 bytes a patch, in the front-end and in rank 0's frame | its rows, 10 KiB each, from the encoder to the front-end to rank 0, then broadcast to ranks 1 to 3 |
 
 So rank 0 no longer holds the whole tower, PyTorch or the rows' copies, and nothing on this path can grow past its line while the
@@ -261,7 +261,7 @@ work area's 356 MiB, leaves the conversations about 100 MiB more on every Spark.
 | engine | `--vision-weights FILE` | unset | each rank's quarter of the tower; without it the engine serves text and answers a pixel request with an error |
 | engine | `--media-mib N` | 2,048 | the media worker's line outside the store only when nothing lends it memory; with `--leases` and the helper (served) its line is `--media-idle-mib` (128) and the rest is lent with each lease |
 | engine | `--leases` | on in `--mode serve` (`--no-leases`: off, and images are refused) | image memory lent per request (protocol 9): [media.md](media.md#the-memory-lend); `--lease-max-mib` (1,434) the largest lease, `--memlimit-socket PATH` each Spark's memory-limit helper (`~/dsgb10/run/pico-memlimit.sock` in `--mode serve`; `off`: none, and a start with images is then refused, exit 78), `--media-idle-mib` (128) the worker's idle line |
-| engine | `--max-image-rows N` | 614,400 | the image rows one request may take (600 images of 1,024); the start check holds one such request; said to the front-end in `CAPS`; over it a request is refused |
+| engine | `--max-image-rows N` | 614,400 | the image rows one request may take (600 images of 1,024); nothing is sized or kept for it (a request the store cannot give its memory is refused, 503); said to the front-end in `CAPS`; over it a request is refused |
 | engine | `--encoder-mib N` | 1,260 | the encoder container's cap, the same line without the vision weights |
 | engine | `--frame-stage-mib N` | 400 | the largest request frame the engine reads |
 | engine | `--interleave-gap-ms N` | 600 | the longest a decoding user should wait between steps; encode units and row pieces are sized from it |

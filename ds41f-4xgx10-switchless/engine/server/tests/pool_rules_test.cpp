@@ -260,9 +260,6 @@ int main() {
           "the work area's groups: 356 MiB is two groups of 64 numbers of 2.78 MiB");
     check(rules::need_min_numbers(42, 0, 135, 0, 2) == 42 + 135 + 2 * 64,
           "start floor: the encoder's two work-area groups are counted (one --max-ctx line, one image request, the work area)");
-    // every tenant leaves one conversation and, with vision weights, one largest image request's rows
-    check(rules::lend_keep(42, 135, true) == 42 + 135 && rules::lend_keep(42, 135, false) == 42,
-          "start floor: the pool's tenants leave the image term too when vision weights are loaded (not without)");
     // --engram-cache-mib 0 beside a display reservation: no wrap-round
     check(rules::engram_ordinary_bytes(0, 1792ull << 20) == 0 && rules::engram_ordinary_bytes(4096, 1792ull << 20) == (4096ull - 1792) << 20,
           "start floor: the Engram cache's ordinary bytes never go below 0 (--engram-cache-mib 0 with a display reservation)");
@@ -273,27 +270,19 @@ int main() {
           "premise: the lend gives one group of a 224-number store beside 85, and the numbers' floor passes it");
     check(rules::tenant_floor_numbers(85, 2) > 224,
           "start floor: a store of 224 numbers is under the floor of a two-group work area beside 85 numbers");
-    // the image set's maxima K: the work areas and one largest lease, each in whole groups
     {
-      const uint64_t gb = 64 * nb;  // 178 MiB
-      check(rules::image_keep_groups(392ull << 20, 1434ull << 20, nb) == 3 + 9,
-            "K = the work areas' 3 groups (392 MiB) + one largest lease's 9 groups (1,434 MiB)");
-      check(rules::image_keep_groups(392ull << 20, 0, nb) == 3 && rules::image_keep_groups(0, 0, nb) == 0 && rules::image_keep_groups(0, gb, nb) == 1,
-            "K's parts in whole groups: no lease, no vision weights, a lease of exactly one group");
       check(rules::engram_start_groups(40, 100, 12) == 40 && rules::engram_start_groups(200, 100, 12) == 88 && rules::engram_start_groups(200, 10, 12) == 0,
-            "the Engram cache's start size is its setting cut to the room less K, never below 0");
+            "the Engram cache's start groups: its setting cut to the room less what the start takes before it, never below 0");
       rules::FloorTerms t;
-      t.store = 300, t.need = 1100, t.max_ctx = 131072, t.conversation = 42, t.engram_groups = 1, t.image_numbers = 45, t.work_groups = 3, t.lease_groups = 9,
-      t.room_whole = 87;
+      t.store = 300, t.need = 1100, t.max_ctx = 131072, t.conversation = 42, t.engram_groups = 1, t.window_groups = 2, t.work_groups = 3, t.room_whole = 87;
       const std::string why = rules::floor_refusal(t);
-      check(why.find("the image set's maxima (12 groups: the encoder's work areas 3 and one largest lease 9)") != std::string::npos,
-            ("the refusal names the image set's maxima K and its two parts [" + why + "]").c_str());
-      check(why.find("--lease-max-mib") != std::string::npos, "and says which setting lowers the lease part");
+      check(why.find("the encoder's work areas the start takes (3 groups)") != std::string::npos && why.find("image") == std::string::npos &&
+                why.find("--lease-max-mib") == std::string::npos && why.find("--max-image-rows") == std::string::npos,
+            ("the refusal names the work areas the start takes and no image term [" + why + "]").c_str());
       check(why.rfind("the start is refused: the store of 300 numbers", 0) == 0 && why.find("(1100 numbers") != std::string::npos,
             "the refusal begins with the store and names the floor");
-      // the floor with K: one conversation, the rows, the Engram cache, the windows and K as the pool lends them
-      check(rules::need_min_numbers(42, 1, 45, 0, 12) == 42 + 45 + 13 * 64 && rules::tenant_floor_numbers(87, 12) == (87 + 2 + 12 * 64 + 63) / 64 * 64,
-            "the floor counts K as required groups (need_min_numbers and tenant_floor_numbers with K in the work areas' place)");
+      check(rules::start_need(42, 42, 1, 2, 3) == std::max<uint64_t>(42 + (1 + 2 + 3) * 64, rules::tenant_floor_numbers(42, 3 + 2)),
+            "red: the start's floor: one conversation, the Engram cache, the windows and the work areas the start takes, as the pool lends them (the old floor counted K in the work areas' place)");
     }
     bool same = true;
     uint64_t bad_store = 0, bad_room = 0, bad_g = 0;
@@ -312,7 +301,7 @@ int main() {
     const rules::StoreCheck ok = rules::store_check(A, need + 1, need);
     check(!ok.refuse, "a store that holds the minimum starts");
     const rules::StoreCheck small = rules::store_check(A, need - 1, need);
-    check(small.refuse && small.why == rules::Refuse::TooSmall, "red: a store under conversation + Engram cache + image request + window is refused with the reason");
+    check(small.refuse && small.why == rules::Refuse::TooSmall, "red: a store under its floor (one conversation, the Engram cache and the largest window) is refused with the reason");
     rules::Ledger H[4];
     caps(H, 0, 0);
     H[2].now[kHeap] = 2 * GiB;  // a worker's heap over its cap at the read: the engine's own line
@@ -336,6 +325,9 @@ int main() {
           "the table gives the refusal's reason");
     const std::string t3 = rules::store_table(A, rd, have, 0, need - 1, img, keep10, 14, 15, small);
     check(t3.find("refused: the store is") != std::string::npos, "the table gives the too-small reason");
+    const std::string why3 = t3.find("refused: the store is") == std::string::npos ? t3 : t3.substr(t3.find("refused: the store is"));  // the reason's line on
+    std::printf("     the too-small reason names an image term: %d\n", (int)(why3.find("image") != std::string::npos));
+    check(why3.find("image") == std::string::npos, "red: the too-small reason names no image term [it named one largest image request]");
     check(rules::front_cap_refusal(0) != nullptr && std::string(rules::front_cap_refusal(0)).find("set PICO_FRONT_MIB") != std::string::npos,
           "red: serve mode with no cap on the front-end is refused with the instruction to set PICO_FRONT_MIB");
     check(rules::front_cap_refusal(840) == nullptr, "a cap of 840 MiB starts");

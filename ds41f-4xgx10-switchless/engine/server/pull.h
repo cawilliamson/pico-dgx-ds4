@@ -361,7 +361,8 @@ inline int64_t rows_allowance(size_t rest_rows, size_t cap_rows, size_t span_max
 // them all (as a whole read takes them at its begin), with its line, and waits unbegun until they fit: phase 1 then grows inside its
 // own reservation and never waits for room (else, with no disk tier, it and a decoder that waits to
 // grow would wait for each other). Its rows start at a number's edge and none goes back before its whole read, so they never straddle one:
-// exactly numbers_for(rows), which the start floor holds for the largest request alone (main.cpp image_nums).
+// exactly numbers_for(rows). A read whose rows the store cannot
+// give, with nothing in flight to free them, is refused.
 inline int64_t read_allowance(size_t rest_rows, size_t cap_rows, size_t span_max, bool ahead) {
   return ahead ? (int64_t)model::imgrows::numbers_for(rest_rows) : rows_allowance(rest_rows, cap_rows, span_max);
 }

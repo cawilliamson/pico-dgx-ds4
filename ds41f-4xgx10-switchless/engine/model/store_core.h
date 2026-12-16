@@ -617,9 +617,13 @@ class StoreCore {
     int handle = 0, line = -1;
     uint32_t refs = 0, names = 0;
     uint64_t taken = 0, free_below = 0;  // kNoRoom: the numbers in the cut, the free numbers below it
+    uint64_t seq = 0;
   };
+  // The line a busy answer names: last_vacate's, only when a vacate ran since the take began.
+  static int busy_line_of(const VacateWhy& w, uint64_t vacates_at_take) { return w.seq > vacates_at_take ? w.line : -1; }
   VacateWhy last_vacate;
   uint64_t moved_total = 0;  // numbers moved since the start
+  uint64_t vacates = 0;
   bool move_check = false;   // sum every moved pair and stop when one differs (DSGB10_MOVE_CHECK)
   bool move_fault = false;   // fault build: a pair that differs is reported and the move goes on
   bool fault_vacate_busy = false;  // fault build (DSGB10_VACATE_BUSY=1): vacate answers busy at once, kind kNoName, whatever the cut holds

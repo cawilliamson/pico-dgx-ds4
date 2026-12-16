@@ -394,26 +394,33 @@ inline MediaPlan media_plan(uint64_t want_bytes, int floor, int have, int room, 
   if (target < have) return {kPlanShrink, target};
   return {kPlanSame, have};
 }
+// The groups image staging's next grow takes toward `want`
+// bytes from `have` groups (0: no grow), at most `cap`
+inline int media_step_groups(uint64_t want, int have, uint64_t gb, int cap) { const MediaPlan p = media_plan(want, 0, have, 1 << 20, gb); return p.status == kPlanGrow ? std::min(p.groups - have, cap) : 0; }
 // An outside tenant's proof after its groups left (C against A): the memory is still available to the system (its borrowers use it
 // later, outside the engine)
 inline int proof_outside(const Reading& a, const Reading& c, uint64_t tol) { return c.avail + tol < a.avail ? kProofAvail : kProofOk; }
 
-// ---- the image set's keep ----
+// ---- what a take leaves ----
 
 // The image tenants: image staging (the leases) and the encoder's work areas. Every other tenant is a non-image tenant.
 inline bool image_tenant(int id) { return id == kTenantMedia || id == kTenantWork; }
-// The numbers tenant `id` leaves beyond one conversation and one largest image request's rows, for the image set's maxima K
-// (`k_groups`: the work areas + one largest lease): an image tenant leaves none of K; any other tenant leaves K less what the image
-// tenants hold or have in flight, never below 0 (once they hold more than K, the others are held back by those groups already:
-// Tenants::room subtracts them).
+// The keep for the image set's maxima K, read by leaves() under PICO_OLD_RULES only.
 inline size_t image_keep_numbers(int id, const Tenants& t, int k_groups) {
-#ifdef PICO_OLD_RULES
-  (void)id, (void)t, (void)k_groups;
-  return 0;  // the old rule: one keep (the rows) for every tenant, the image set's room not kept from the others
-#else
   if (image_tenant(id) || k_groups <= 0) return 0;
   const int held = t.groups_of(kTenantMedia) + t.pending_of(kTenantMedia) + t.groups_of(kTenantWork) + t.pending_of(kTenantWork);
   return held >= k_groups ? 0 : (size_t)(k_groups - held) * kGroupNums;
+}
+// The numbers a take by tenant `id` leaves in the pool: one conversation of the longest window
+// (`conversation`), nothing for images. An image request takes its memory as any request does and is
+// refused (server/img_room.h) when nothing can give it.
+inline size_t leaves(int id, size_t conversation, size_t rows_numbers, const Tenants& t, int k_groups) {
+#ifdef PICO_OLD_RULES
+  if (id < 0) return conversation + rows_numbers;
+  return conversation + (id == kTenantWindows ? 0 : rows_numbers) + image_keep_numbers(id, t, k_groups);
+#else
+  (void)id, (void)t, (void)rows_numbers, (void)k_groups;
+  return conversation;
 #endif
 }
 
@@ -439,5 +446,16 @@ struct StoreQueue {
 #endif
   }
 };
+
+// The lent prefill row set can take a prompt's next piece when it is made, its tenant holds its groups, and
+// no change of its own tenant is in flight.
+inline bool rows_set_ready(bool made, bool change_active, int change_id, int groups, int pending) {
+#ifdef PICO_OLD_RULES
+  (void)change_id;
+  return made && !change_active && groups > 0 && pending == 0;
+#else
+  return made && !(change_active && change_id == kTenantPrefill) && groups > 0 && pending == 0;
+#endif
+}
 
 }  // namespace model::lend

@@ -18,6 +18,7 @@
 
 #include "common/alloc_seal.h"
 #include "engram/engram.h"
+#include "model/lend_fault.h"
 #include "model/impl.h"
 #include "model/lend_ops.h"
 
@@ -53,25 +54,13 @@ uint64_t mem_avail() {
 }  // namespace
 
 #ifdef DSGB10_TEST_FAULTS
-// DSGB10_LEND_FAIL=rank:R,step:B|C|back|win[,skip:N][,tenant:T]: this rank, once, at that step's N+1-th occurrence (N = 0 when no skip
-// is given; B: the check after the groups left; C: the check after the body made its part; back: the pool's grow when groups come
-// back; win: the memory check after a window's buffers were made) of tenant T's changes (1, the Engram cache, when none is named). `skip:1` leaves the start's hand-over alone and fails
-// the first change after it.
+// DSGB10_LEND_FAIL=rank:R,step:B|C|back|win[,skip:N][,tenant:T][,count:C]: see model/lend_fault.h.
 bool Model::Impl::lend_fault(const char* step) const {
   static int seen[4] = {0, 0, 0, 0};
-  static bool fired[4] = {false, false, false, false};
-  const char* env = std::getenv("DSGB10_LEND_FAIL");
-  if (!env) return false;
-  int r = -1, skip = 0, tn = 1;
-  char st[16] = {};
-  if (std::sscanf(env, "rank:%d,step:%15[^,]", &r, st) != 2 || r != rank) return false;
-  if (const char* k = std::strstr(env, "skip:")) skip = std::max(0, std::atoi(k + 5));
-  if (const char* k = std::strstr(env, "tenant:")) tn = std::atoi(k + 7);
-  if (tn != fault_tenant) return false;
+  const lend::LendFault f = lend::parse_lend_fault(std::getenv("DSGB10_LEND_FAIL"));
+  if (!f.ok || f.rank != rank || f.tenant != fault_tenant || std::strcmp(f.step, step) != 0) return false;
   const int i = !std::strcmp(step, "B") ? 0 : !std::strcmp(step, "C") ? 1 : !std::strcmp(step, "win") ? 3 : 2;
-  if (std::strcmp(st, step) != 0 || fired[i]) return false;
-  if (seen[i]++ < skip) return false;
-  fired[i] = true;
+  if (!lend::lend_fault_fires(f, seen[i]++)) return false;
   std::printf("rank %d: lend fault injected at step %s\n", rank, step);
   return true;
 }
@@ -318,6 +307,7 @@ int Model::Impl::tenant_lend(int id, int phase, int64_t mib, bool capped) {
   // that moves or frees the store's numbers waits for it (the main path never waits for the encoder)
   const int groups0 = lent.groups;
   lend_who = lend::tenant_name(id);
+  if (phase == kLendBegin && core) vacates_at_take = core->vacates;
   const int st = tenant_lend_run(id, phase, mib, capped);
   // The lend zone follows the cut: after the driver's last agreement of the command, on the replicated ledger's groups, so every rank
   // makes the collective or none does (never from a rank-0 read).
@@ -406,7 +396,6 @@ int Model::Impl::engram_lend(int phase, int64_t mib) { return tenant_lend(lend::
 bool Model::engram_lend_enabled() const { return d_->el.enabled; }
 int Model::engram_lend(int phase, int64_t mib) { return d_->engram_lend(phase, mib); }
 int Model::tenant_lend(int tenant, int phase, int64_t mib) { return d_->tenant_lend(tenant, phase, mib); }
-void Model::set_lend_keep(size_t numbers, int k_groups) { d_->lend_keep_extra = numbers, d_->lend_keep_groups = k_groups; }
 size_t Model::lend_room_numbers() const { return d_->lend_room_whole(); }
 bool Model::tenant_active() const { return d_->drv.active(); }
 bool Model::window_may_run() const { return d_->drv.queue.window_may_run(); }
@@ -465,6 +454,7 @@ std::string Model::busy_why() const {
                 w.number, w.refs, w.names, w.handle, w.line, words, (unsigned long long)w.taken, (unsigned long long)w.free_below);
   return std::string(b) + "; " + held_line();
 }
+int Model::busy_line() const { return d_->core ? detail::StoreCore::busy_line_of(d_->core->last_vacate, d_->vacates_at_take) : -1; }
 uint64_t Model::moved_numbers_total() const { return d_->core ? d_->core->moved_total : 0; }
 
 // The log line of a take that moved or evicted anything: what moved, and the time of each part (rank 0).
@@ -496,6 +486,8 @@ int Model::Impl::tenant_step_groups(int id, int64_t mib) {
     return rows_step_groups(mib);
   } else if (id == lend::kTenantWork) {
     return vit_step_groups(mib);
+  } else if (id == lend::kTenantMedia) {
+    return lend::media_step_groups(want, t->groups, (uint64_t)lend::kGroupNums * chunk_image(), tenant::kStepGroups);
   }
 #ifdef DSGB10_TEST_FAULTS
   else if (id == 15) {
@@ -512,6 +504,14 @@ int Model::Impl::tenant_step_groups(int id, int64_t mib) {
   return capped ? std::min(g, tenant::kStepGroups) : g;
 }
 int Model::tenant_step_groups(int id, int64_t mib) const { return d_->tenant_step_groups(id, mib); }
+int Model::tenant_last_room(int id) const { return d_->drv.last_room(id); }
+int Model::tenant_later_groups() { return d_->tenv.later_groups(); }
+int Model::engram_groups_for_mib(int64_t mib) const {
+  const Impl& m = *d_;
+  if (!m.el.enabled || !m.store || mib <= 0) return 0;
+  const uint64_t gb = (uint64_t)lend::kGroupNums * m.chunk_image();
+  return lend::sizes((uint64_t)mib, m.store->cache_display_bytes(), engram::kRowBytes, gb).groups;
+}
 
 int64_t Model::pool_free_numbers() const { return d_->calloc ? (int64_t)d_->calloc->free() : 0; }
 int Model::tenant_group_count(int id) const { return d_->tenants.groups_of(id); }
