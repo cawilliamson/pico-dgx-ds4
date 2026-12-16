@@ -43,6 +43,16 @@ add_executable(preload_test tests/preload_test.cpp)
 target_compile_definitions(preload_test PRIVATE ENGINE_SRC="${CMAKE_SOURCE_DIR}")
 target_include_directories(preload_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# the encoder beside decode's start-up vote (server/start_vote.h):
+# one rendezvous after every rank-local decision (host only)
+add_executable(start_vote_test tests/start_vote_test.cpp)
+target_include_directories(start_vote_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(start_vote_test PRIVATE pthread)
+
+# common/stream_prio.h (host only): the main stream one level above the encoder's
+add_executable(stream_prio_test tests/stream_prio_test.cpp)
+target_include_directories(stream_prio_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # server/memlimit.h: the helper's lines and the borrowers' limits (host only)
 add_executable(memlimit_test tests/memlimit_test.cpp)
 

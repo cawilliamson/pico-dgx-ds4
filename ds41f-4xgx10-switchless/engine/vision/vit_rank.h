@@ -17,13 +17,19 @@
 // newline and end rows are rank r's quarter of those weight rows). The four quarters side by side, rank order, are the
 // whole span's [rows][5120] bytes (vit_test --quarter, vit_ring_test quarter).
 //
+// Row chunks (vit_chunk.h): RankRunConfig::chunks (1: none; 0: the default rule) cuts an image's rows into
+// chunks; a block then makes C gathers per phase, laid out chunk-major, and step() takes a WaitFn to wait
+// for the gathers a unit reads.
+//
 // A gather is in place: `buf` holds four equal blocks, this rank's own at buf + rank * block_bytes already written;
 // after the gather every block is there. Block sizes are multiples of 16 bytes.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "vision/vit.h"
+#include "vision/vit_chunk.h"
 
 namespace vit {
 
@@ -32,13 +38,19 @@ struct GatherPoint {
   void* buf;           // four blocks of block_bytes each, device memory inside the rank's work area
   size_t block_bytes;  // one rank's block
   const char* what;    // "pixels", "o", "x1", "h", "x2", "g", "aligner": equal on the four ranks at each point
+  int index = 0;
+  int chunk = 0;
 };
+using WaitFn = std::function<void(int index)>;
 
 struct RankRunConfig {
   const DevWeights* w = nullptr;  // this rank's quarter of the weights (slice_rank / its weight file)
   int rank = 0;
   Grid grid{};
   void* work = nullptr;  // rank_work_bytes(grid.patches(), grid.merged()) of device memory
+  // When set, x, big and y (the all-gathers' targets) are in this area of device or registered host memory
+  // instead of the work area's.
+  void* land = nullptr;
   // The image's padded pixels, u8 [nh*14][nw*14][3] on the device: rank 0 only (the other ranks pass null; their
   // copy of the image arrives with the pixel gather). Needed when the range starts at block 0. When it is
   // pixel_slot(work, ...) itself, the caller has already written block 0 of the pixel slot (the image, then zeros up to
@@ -64,6 +76,10 @@ struct RankRunConfig {
   // When set (rank 0 of a test): a digest of x after every block of the range, layout independent (blocks the stream:
   // test use only).
   std::vector<uint64_t>* trace = nullptr;
+  // The row chunks: 1 = none; 0 = the default rule (the same on all ranks: a function of the grid); n >= 2
+  // = that many. Every rank must agree.
+  int chunks = 1;
+  bool wave_split = false;
 };
 
 class RankRun {
@@ -73,12 +89,13 @@ class RankRun {
   // Runs this rank's compute up to the next gather and returns true with it in *g; the caller gathers, in place and
   // on the same stream, and calls step() again. Returns false (nothing to gather) once the range is complete: the
   // work is queued on the stream, the caller synchronizes. Every call only queues work.
-  bool step(GatherPoint* g);
-  bool done() const { return stage_ == kEnd; }
+  bool step(GatherPoint* g, const WaitFn& wait = {});
+  bool done() const { return next_ >= steps_.size(); }
   int gathers_issued() const { return issued_; }
+  int chunks() const { return plan_.chunks(); }
+  const ChunkPlan& plan() const { return plan_; }
 
-  // The gathers a range makes (131 for [0, 32); 130 with quarter_span).
-  static int gather_count(int b0, int b1, int nblocks, bool quarter_span = false);
+  static int gather_count(int b0, int b1, int nblocks, bool quarter_span = false, int chunks = 1);
 
   // What persists between two calls of one image (a RankRun for [0, k) and another for [k, nblocks)): the work area's
   // x (all four blocks, gathered) and the rotary table. Nothing else is read before it is written; every other buffer
@@ -87,19 +104,22 @@ class RankRun {
   static void poison_all_but_state(void* work, const Grid& g, cudaStream_t st);
 
  private:
-  enum Stage { kPix, kO, kX1, kH, kX2, kG1, kG2, kTail, kEnd };
   void flush_trace();
+  void run_unit(const Unit& u);
 
   RankRunConfig c_;
-  int n_, m_, nblocks_, bi_, b1_, issued_ = 0;
-  Stage stage_;
-  bool embed_pending_, trace_pending_ = false;
+  int n_, m_, nblocks_, b1_, issued_ = 0;
+  ChunkPlan plan_;
+  std::vector<Step> steps_;
+  size_t next_ = 0;
+  bool trace_pending_ = false;
 };
 
 // Bytes of one block of the pixel gather for n patches: 588 n rounded up to 16 (the padding is zero).
 size_t pixel_block_bytes(int patches);
 // One rank's work area for a RankRun: split_work_bytes plus the pixel slot (four pixel blocks).
 size_t rank_work_bytes(int patches, int merged);
+size_t land_bytes(int patches);
 // The pixel slot inside a work area made for (patches, merged): four blocks of pixel_block_bytes(patches), block 0 first.
 uint8_t* pixel_slot(void* work, int patches, int merged);
 // After a range that ended at the last block: rows [first, first + count) of the image's span (the aligner's output in the
@@ -121,6 +141,9 @@ struct LockstepOpts {
   std::vector<uint64_t>* trace = nullptr;    // rank 0's digests of x after each block
   int* gathers = nullptr;                    // out: the gathers rank 0 issued
   bool quarter_span = false;                 // spans[r] get rank r's quarter, [rows][1280] (RankRunConfig::quarter_span)
+  int chunks = 1;
+  bool wave_split = false;
+  void* const* lands = nullptr;
 };
 
 // Steps four RankRuns on one GPU, in lockstep: every rank computes to its next gather point, then the four blocks

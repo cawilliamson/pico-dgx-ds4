@@ -59,6 +59,8 @@ add_executable(test_pattn tests/test_pattn.cu)
 target_link_libraries(test_pattn dsk_kernels dsattn)
 add_executable(bench_pattn tests/bench_pattn.cu)
 target_link_libraries(bench_pattn dsk_kernels dsattn)
+add_executable(probe_ctx tests/probe_ctx.cu)
+target_link_libraries(probe_ctx cuda)
 add_executable(bench_chain tests/bench_chain.cu)
 target_link_libraries(bench_chain dsk_kernels dsattn vit_kernels cuda)  # vit_kernels and the driver API: --beside-vit (green contexts)
 

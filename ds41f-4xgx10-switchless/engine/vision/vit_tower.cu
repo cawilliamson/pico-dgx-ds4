@@ -65,6 +65,8 @@ const char* name_of(Wrong w) {
     case Wrong::QkvOrder: return "qkv-order";
     case Wrong::GateUp: return "gate-up";
     case Wrong::Delimiters: return "delimiters";
+    case Wrong::ChunkOrder: return "chunk-order";
+    case Wrong::ChunkNoWait: return "chunk-no-wait";
   }
   return "?";
 }

@@ -429,6 +429,14 @@ def main():
                            r['pp_first'], A['pp_first'], r['lost'], A['lost'], allow, enc, r['rate_alone'], r['enc_inplace_s'], r['enc_equiv_s'],
                            r['enc_beside_s'], strict, r['step_during'], r['step_after'], r['res_lost'], A['res_lost'], r['clock_lost'], A['clock_lost'],
                            max(0.0, A['clock_lost']) * (1 + a.tol) + r['clock_alone'] * enc))
+            if k != 'H' and mode != 'burst' and a.k > 0:
+                part = (r['lost'] - A['lost']) / a.k
+                part_ms = 1e3 * part / r['rate_alone'] if r['rate_alone'] > 0 else float('nan')
+                strict_line = max(0.0, A['lost']) * (1 + a.tol)
+                print('INFO %s %s: the encoder\'s part an image %.2f tokens = %.1f ms of the decoders\' time (lost %.0f - %.0f over %d images, %.1f tok/s alone); '
+                      'the strict line lost <= %.0f (A\'s x %.2f): %s by %.0f tokens' % (
+                          mode, k, part, part_ms, r['lost'], A['lost'], a.k, r['rate_alone'], strict_line, 1 + a.tol,
+                          'met' if r['lost'] <= strict_line else 'not met', abs(r['lost'] - strict_line)))
             if mode == 'burst' and k != 'H':  # A's text subject joins the burst and is read whole, the image one never does: not alike
                 print('INFO %s (not judged: in a burst the text subject is read whole and the image one is not)' % what)
                 continue

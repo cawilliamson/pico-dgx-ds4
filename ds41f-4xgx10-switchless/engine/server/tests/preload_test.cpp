@@ -133,6 +133,84 @@ int main() {
   check(!w.empty() && ctx != std::string::npos && loop != std::string::npos && lv != std::string::npos && lc != std::string::npos &&
             ctx < lv && ctx < lc && lv < loop && lc < loop,
         "the worker calls vit::load_kernels and comm::load_kernels in its green context before its first image");
+  {
+    const std::string bs = body_of(cmd, "bool Model::vision_beside_start(int sms, comm::Ring& ring) {");
+    const size_t gcs = bs.find("cuGreenCtxStreamCreate("), sp = bs.find("cudaStreamCreateWithPriority("), ev = bs.find("DSGB10_VIT_COMPUTE");
+    check(!bs.empty() && sp != std::string::npos && ev != std::string::npos,
+          "H8 the compute streams (bst, bvs) are made in the primary context at the lowest priority (cudaStreamCreateWithPriority), the control read from DSGB10_VIT_COMPUTE");
+    check(gcs != std::string::npos && bs.find("bcomm") != std::string::npos && bs.find("bcompute_green") != std::string::npos,
+          "H8 the gathers' stream (bcomm) is made in the green context, and the mode is kept (bcompute_green) for the worker and the teardown");
+    const size_t th = bs.find("I.vit.bth = std::thread"), lv = bs.find("vit::load_kernels("), lc = bs.find("comm::load_kernels("), guard = bs.find("if (!I.vit.bcompute_green) {  // every kernel");
+    check(th != std::string::npos && lv != std::string::npos && lc != std::string::npos && lv < th && lc < th && guard != std::string::npos && guard < lv && guard < lc &&
+              bs.substr(guard, std::min(lv, lc) - guard).find("else") == std::string::npos && bs.find("if (I.vit.bcompute_green) {  // every kernel") == std::string::npos,
+          "H9 vision_beside_start loads the vision and the comm kernels in the primary context (under !bcompute_green: the primary-compute mode) before the worker starts (nothing is served yet)");
+    const std::string wk = body_of(cmd, "void Model::Impl::vit_beside_loop() {");
+    const size_t cc = wk.find("cuCtxSetCurrent");
+    check(cc != std::string::npos && wk.rfind("bcompute_green", cc) != std::string::npos && cc - wk.rfind("bcompute_green", cc) < 80,
+          "H8 the worker makes the green context current only when the compute is there (the control): otherwise it keeps the primary one");
+    check(wk.find("vit.bcompute_green ? nullptr : vit.bcomm") != std::string::npos,
+          "H8 a single image's gathers beside decode go to the green context's stream (vit_run_on's gather stream) when its compute is in the primary context");
+    const std::string ro = body_of(cmd, "int Model::Impl::vit_run_on(");
+    check(ro.find("cudaStreamWaitEvent(gs, ") != std::string::npos && ro.find("cudaStreamWaitEvent(s, ") != std::string::npos,
+          "H8 vit_run_on hands each gather to the gather stream and back to the compute stream with events (a lockstep, as one stream was)");
+  }
+  {
+    const std::string un = body_of(cmd, "int Model::Impl::vit_unit_on(");
+    const std::string ro2 = body_of(cmd, "int Model::Impl::vit_run_on(");
+    const std::string ru = body_of(cmd, "int Model::Impl::vit_run(");
+    const std::string wk2 = body_of(cmd, "void Model::Impl::vit_beside_loop() {");
+    check(un.find("n < 1 || n > Model::kVitUnitMax") != std::string::npos, "P1 vit_unit_on takes a unit of one image (a lone image is the chunked path's)");
+    check(un.find("vit::gather_defaults(") != std::string::npos && un.find("c.chunks = ") != std::string::npos && un.find("allgather_multi(*env.ch, &seg, 1, cs, env.gather_blocks, ") != std::string::npos,
+          "P2 a unit's images take their chunks from gather_defaults and its all-gathers the ring piece");
+    check(ro2.find("vit::gather_defaults(") != std::string::npos && ro2.find("allgather_multi(c, &seg, 1, gs, gblocks, ") != std::string::npos &&
+              ro2.find("allgather_multi(c, &seg, 1, s, gblocks, ") != std::string::npos,
+          "P3 a range's lockstep gathers (vit_run_on) take the ring piece, on either stream");
+    check(ru.find("vit_one_as_unit(") != std::string::npos && ru.find("vit_unit(") != std::string::npos && wk2.find("vit_one_as_unit(") != std::string::npos && wk2.find("vit_unit_on(") != std::string::npos,
+          "P4 a lone whole image, in place and beside decode, runs as a unit of one when gather_defaults chunks it");
+    check(un.find("su.launch_window = env.dst &&") != std::string::npos && un.find("vit::launch_window_gathers(imgs[0].runs[0].chunks)") != std::string::npos,
+          "P6 the launch window (two blocks of gathers, H7) is on beside decode (the worker's thread: env.dst) and off in place (the engine's main thread)");
+    {
+      const std::string bs3 = body_of(cmd, "bool Model::vision_beside_start(int sms, comm::Ring& ring) {");
+      const std::string ms4 = read("server/main.cpp");
+      check(!bs3.empty() && bs3.find("allgather_host(") == std::string::npos && bs3.find("kCallVit") == std::string::npos,
+            "P7 vision_beside_start makes no cross-rank call (its returns are rank-local; main's vote is the one rendezvous)");
+      check(ms4.find("startvote::word(") != std::string::npos && ms4.find("startvote::decide(") != std::string::npos && ms4.find("vision_gather_today()") != std::string::npos,
+            "P8 main's vote word carries DSGB10_VIT_GATHER (startvote::word) and its verdict is startvote::decide's");
+      check(cmd.find("\"green\"") != std::string::npos && cmd.find("DSGB10_TEST_FAULTS") != std::string::npos && bs3.find("vit_start_fault(") != std::string::npos,
+            "P9 a fault build can take rank R's green context away (DSGB10_VIT_FAIL=rank:R,at:green) at the first line of vision_beside_start");
+    }
+    {
+      const std::string md = read("model/model.cu"), bc = read("kernels/tests/bench_chain.cu");
+      check(md.find("cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, sp.main)") != std::string::npos && md.find("cudaStreamCreateWithFlags(&st, ") == std::string::npos &&
+                md.find("streamprio::stream_prios(") != std::string::npos,
+            "P10 the main stream st is created at streamprio::stream_prios's main level (one above the encoder), not with flags only");
+      check(md.find("model: stream priorities") != std::string::npos, "P10 the engine prints the priority range and the three levels at its start");
+      check(cmd.find("cudaStreamCreateWithPriority(x, cudaStreamNonBlocking, vit_encoder_priority())") != std::string::npos &&
+                cmd.find("cuGreenCtxStreamCreate(&c, g, CU_STREAM_NON_BLOCKING, vit_encoder_priority())") != std::string::npos,
+            "P11 the encoder's streams (primary and green) are created at vit_encoder_priority() = stream_prios(...).encoder");
+      check(bc.find("--chain-prio") != std::string::npos && bc.find("streamprio::stream_prios(") != std::string::npos && bc.find("cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, ") != std::string::npos,
+            "P12 bench_chain's --chain-prio tie|above puts the chain's main stream at the engine's old level and at the new one");
+    }
+    {
+      const std::string cs5 = read("comm/collectives.cu"), ch5 = read("comm/collectives.h"), rt5 = read("vision/tests/vit_ring_test.cu");
+      check(ch5.find("ThinCarve") != std::string::npos && cs5.find("AgShape::ThinCarve") != std::string::npos &&
+                cs5.find("cudaFuncSetAttribute((const void*)allgather_multi_thin_kernel, cudaFuncAttributePreferredSharedMemoryCarveout") != std::string::npos,
+            "P13 AgShape::ThinCarve: the thin kernel with cudaFuncAttributePreferredSharedMemoryCarveout set (collectives.cu)");
+      check(rt5.find("AgShape::ThinCarve") != std::string::npos && rt5.find("C2ktc") != std::string::npos, "P13 chunkmore has the arms with the thin shape and the carveout (C2ktc, P1ktc)");
+    }
+    {
+      const std::string ov = read("vision/vit_overlap.cpp"), oh = read("vision/vit_overlap.h");
+      const std::string one = body_of(cmd, "bool Model::Impl::vit_one_as_unit(int nh, int nw) const {");
+      const std::string bsd = body_of(cmd, "bool Model::vision_beside_start(int sms, comm::Ring& ring) {");
+      check(oh.find("constexpr int kOverlapMaxChunks = 16") != std::string::npos && ov.find("kOverlapMaxChunks") != std::string::npos && ov.find("die(\"run_overlapped: image %d has %d row chunks") != std::string::npos,
+            "m2 run_overlapped dies for an image of more row chunks than its event ring holds (kOverlapMaxChunks = 16), not on a wait for a re-recorded event");
+      check(!one.empty() && one.find("area_bytes") == std::string::npos && one.find("gather_defaults(") != std::string::npos,
+            "m3 vit_one_as_unit decides from the grid and the control alone (the same on every rank); vit_unit_on dies when the area is short");
+      check(bsd.find("if (const cudaError_t e = cudaStreamCreateWithPriority(") != std::string::npos && bsd.find("CUDA_CHECK(cudaStreamCreateWithPriority") == std::string::npos,
+            "m4 a failing cudaStreamCreateWithPriority in vision_beside_start is the rank's soft failure (main's vote), not an abort");
+    }
+    check(cmd.find("DSGB10_VIT_GATHER") != std::string::npos && cmd.find("\"today\"") != std::string::npos, "P5 DSGB10_VIT_GATHER=today puts the old behaviour back (the control)");
+  }
   // a grid-barrier collective's blocks all resident at once: at most one 1024-thread block an SM of its context
   check(comm::grid_blocks(8) <= 8 && comm::grid_blocks(16) <= 16 && comm::grid_blocks(48) == 16 && comm::grid_blocks(1) == 1,
         "the all-gather's blocks fit the SMs it runs on: 8 SMs " + std::to_string(comm::grid_blocks(8)) + ", 16 SMs " +

@@ -374,6 +374,45 @@ void test_gemm_rope() {
   }
 }
 
+void test_attention_rows() {
+  const int ld = 768, ldo = 256, qo = 0, ko = 256, vo = 512;
+  struct C {
+    const char* name;
+    int n;
+    std::vector<int> cuts;
+    bool reverse = false;
+  };
+  const C cases[] = {{"n 300 cut at 100 (not a tile boundary), launched last chunk first", 300, {0, 100, 300}, true},
+                     {"n 5476 in 2 chunks (2688 | 2788)", 5476, {0, 2688, 5476}},       {"n 5476 in 3 chunks", 5476, {0, 1792, 3712, 5476}},
+                     {"n 1521 in 2 chunks (768 | 753)", 1521, {0, 768, 1521}},         {"n 5476, a chunk of 128 rows and the rest", 5476, {0, 128, 5476}},
+                     {"n 300 in 2 chunks (128 | 172)", 300, {0, 128, 300}},            {"n 9216 in 2 chunks", 9216, {0, 4608, 9216}}};
+  for (const C& c : cases) {
+    Rng g(7000 + c.n);
+    const int n = c.n, hw = 256;
+    std::vector<u16> x((size_t)n * ld);
+    const std::vector<u16> q = spread(g, (size_t)n * hw, 2, 0.25f), k = spread(g, (size_t)n * hw, 2, 0.25f), v = spread(g, (size_t)n * hw, 4, 1.0f);
+    for (int r = 0; r < n; r++)
+      for (int j = 0; j < hw; j++) {
+        x[(size_t)r * ld + qo + j] = q[(size_t)r * hw + j];
+        x[(size_t)r * ld + ko + j] = k[(size_t)r * hw + j];
+        x[(size_t)r * ld + vo + j] = v[(size_t)r * hw + j];
+      }
+    Dev dx(x), dwant((size_t)n * ldo), dgot((size_t)n * ldo), dctl((size_t)n * ldo);
+    vit_legacy::attention<false, false>(dx.p + qo, ld, dx.p + ko, ld, dx.p + vo, ld, dwant.p, ldo, n, 4, 0);
+    for (size_t j = 0; j + 1 < c.cuts.size(); j++) {
+      const size_t i = c.reverse ? c.cuts.size() - 2 - j : j;
+      const int r0 = c.cuts[i], r1 = c.cuts[i + 1];
+      attention_rows(dx.p + qo + (size_t)r0 * ld, ld, dx.p + ko, ld, dx.p + vo, ld, dgot.p + (size_t)r0 * ldo, ldo, r1 - r0, n, 4, 0);
+      attention_rows(dx.p + qo + (size_t)r0 * ld, ld, dx.p + ko, ld, dx.p + vo, ld, dctl.p + (size_t)r0 * ldo, ldo, r1 - r0, r1, 4, 0);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::vector<u16> want = from_dev(dwant.p, (size_t)n * ldo);
+    const size_t nd = differ(from_dev(dgot.p, (size_t)n * ldo), want), nc = differ(from_dev(dctl.p, (size_t)n * ldo), want);
+    expect(nd == 0, std::string("attention_rows ") + c.name + ": the chunks' bytes equal the whole launch's (" + std::to_string(nd) + " words differ)");
+    expect(nc != 0, std::string("control attention_rows ") + c.name + ": keys only up to each chunk's end give other bytes (" + std::to_string(nc) + " words differ)");
+  }
+}
+
 __global__ void k_exp2_check(unsigned long long* bad, unsigned first, unsigned count) {
   for (unsigned i = blockIdx.x * (unsigned)blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
     const float x = __uint_as_float(first + i);
@@ -446,7 +485,7 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaGetDeviceProperties(&p, 0));
   std::printf("vit_bits_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
   if (g) test_gemm();
-  if (a) test_attention(), test_attention_denormal(), test_exp2();
+  if (a) test_attention(), test_attention_denormal(), test_exp2(), test_attention_rows();
   if (e) test_elementwise();
   if (f) test_gemm_add(), test_gemm_swiglu(), test_gemm_rope();
   std::printf("%s\n", fails ? "FAILED" : "all ok");

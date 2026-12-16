@@ -30,6 +30,11 @@ target_link_libraries(host_gather_test PRIVATE pthread)
 add_executable(gid_pick_test tests/gid_pick_test.cpp)
 target_include_directories(gid_pick_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# comm/ag_chunk.h (host only): the ring piece of a multi-buffer
+# all-gather; its control (always the cap) must fail
+add_executable(ag_chunk_test tests/ag_chunk_test.cpp)
+target_include_directories(ag_chunk_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # comm/qp_retry.h (host only): how long the queue pairs outlast a link that is down; its control, the default exponent,
 # must not cover the shortest recorded outage
 add_executable(qp_retry_test tests/qp_retry_test.cpp)

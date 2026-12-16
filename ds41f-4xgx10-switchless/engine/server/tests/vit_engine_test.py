@@ -48,6 +48,11 @@ unsplit span rows, `<basename of the image file>.span.bin`, written by `vit_ring
             of mixed sizes: every span's four quarters side by side equal the unsplit run's (--ref), and rank 0's log (--log, the engine
             with DSGB10_LOG_DETAIL=1) has an "encoded as one overlapped unit" line for units of two or more covering every image.  [vit_unit]
             Its negative control: the same run on a build without the overlapped unit (every image its own command).
+  startfault the start itself, the engine started in a fault build: --fault green
+            (DSGB10_VIT_FAIL=rank:R,at:green: rank R has no green context) or --fault gather
+            (DSGB10_VIT_GATHER=today on rank R alone). With --logs (the four ranks') every rank's log must
+            show, within --wait-s, the start's refusal ("the start is refused: ..."); a rank that never prints
+            it is a hang (FAIL). No socket is needed.                                  [vit_startfault]
   check-log after any of them: --logs rank0.log .. rank3.log: no BUG line, equal store digests on the four ranks line by line, the
             expected fault lines.
 Every check prints ok / FAIL; the exit status is 0 only when all hold. Each test says in its output how many numbers the requests' rows and
@@ -633,6 +638,23 @@ def last_start(text, start_re):
     return text[at[-1]:] if at else text
 
 
+def cmd_startfault(a):
+    want = {'green': 'the image encoder beside decode could not start on every rank', 'gather': 'DSGB10_VIT_GATHER differs between the ranks'}[a.fault]
+    t0 = time.time()
+    texts = ['' for _ in a.logs]
+    while time.time() - t0 < a.wait_s:
+        texts = [open(p, errors='replace').read() if os.path.exists(p) else '' for p in a.logs]
+        if all(want in t for t in texts):
+            break
+        time.sleep(1.0)
+    for r, t in enumerate(texts):
+        check(want in t, 'rank %d: the start was refused ("%s")%s' % (r, want, '' if want in t else ' - NOT PRINTED within %.0f s: a hang' % a.wait_s))
+    if a.fault == 'green':
+        check(any('vision fault injected at green' in t for t in texts), 'the fault fired (rank %d had no green context)' % a.rank)
+    check(not any('BUG' in t for t in texts), 'no BUG line')
+    return 0
+
+
 def cmd_check_log(a):
     texts = [last_start(open(p, errors='replace').read(), a.start_re) for p in a.logs]
     for r, t in enumerate(texts):
@@ -706,6 +728,11 @@ def main():
     p.add_argument('--save-text')
     p.add_argument('--text-ref')
     p.add_argument('--work-groups', type=int, default=3, help='the work areas\' groups: two areas of 195.8 MiB in groups of about 178 MiB')
+    p = sub.add_parser('startfault')
+    p.add_argument('--logs', nargs=4, required=True)
+    p.add_argument('--fault', choices=['green', 'gather'], required=True)
+    p.add_argument('--rank', type=int, default=2, help='the rank the fault was set on')
+    p.add_argument('--wait-s', type=float, default=120.0)
     p = sub.add_parser('clip')
     common(p, dump=False)
     p.add_argument('--clip', required=True)
@@ -746,7 +773,7 @@ def main():
     a = ap.parse_args(argv + lead)
     if a.cmd in ('bytes', 'cancel', 'resume', 'arena', 'unit') and not a.image and not (a.cmd == 'arena' and not a.fault):
         ap.error('--image FILE:HxW is needed')
-    rc = {'bytes': cmd_bytes, 'ranges': cmd_ranges, 'two': cmd_two, 'cancel': cmd_cancel, 'resume': cmd_resume, 'arena': cmd_arena,
+    rc = {'bytes': cmd_bytes, 'ranges': cmd_ranges, 'two': cmd_two, 'cancel': cmd_cancel, 'resume': cmd_resume, 'arena': cmd_arena, 'startfault': cmd_startfault,
           'clip': cmd_clip, 'unit': cmd_unit, 'check-log': cmd_check_log}[a.cmd](a)
     print('%s vit_engine_test %s: %d failed' % ('FAIL' if fails else 'PASS', a.cmd, fails))
     return 1 if fails else rc

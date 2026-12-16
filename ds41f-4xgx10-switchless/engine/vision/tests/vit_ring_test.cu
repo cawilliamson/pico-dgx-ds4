@@ -1,52 +1,11 @@
-// A rank's own run of the split image encoder over the real fabric: vit::RankRun on every rank, each gather the in-place
-// comm::allgather_multi of four equal blocks. Every rank runs the same command (engine/comm/run4-vit.sh does that);
-// rank 0's output is the report.
-//
-// What it proves, by image, for every image of the set:
-//   correct   each rank's span rows (every rank writes the whole span) equal, in bytes, the unsplit run's on rank 0
-//             (vit::run_unsplit on the whole weights: the checkpoint under --model, or the synthetic set under
-//             --synthetic): the phase machine, the pixel gather (rank 0 alone holds the image), the in-place
-//             all-gather at the encoder's block sizes (n * 512, n * 1408 and m * 2560 bytes, chunked above the ring's
-//             cap) and the weights files together. With --blocks k (default 13; 0: off) every image is also run as
-//             blocks [0, k) then [k, 32) by two RankRuns, every buffer but x and the rotary table poisoned between.
-//   control   --wrong swap-shard: ranks 1 and 2 exchange block 17's slices (over the ring's host sockets) and every
-//             rank's span must then differ from the unsplit run's; swapped back, the bytes are equal again.
-//   time      an image's time on rank 0's stream, with the part of it inside the gathers, at 1,521 / 3,025 / 5,476 (74x74:
-//             a 1024 x 1024 image) / 5,625 / 8,649 / 9,189 patches: one uncounted run, then --repeats (5) runs, ranks started together by a host
-//             barrier; median, min and max, and each rank's median. "in gathers" is the GPU time from before each
-//             gather's launch to after it, summed: it includes the wait for the slowest rank's compute before it.
-//   pair      images through vit::run_overlapped (two in flight: each image's compute on its own stream, every gather
-//             on one comm stream in the turn order): each image's span on every rank equals the unsplit run's, bytes
-//             (39x39 + 93x93, 93x93 + 39x39, 75x75 + another 75x75, one in flight, five images of mixed sizes, a 93x93
-//             whose blocks [k, 32) follow [0, k) beside a 55x55), and every rank issued the same gathers in the same
-//             order. Control: rank 1 alone takes the two images' turns the other way round (75x75 + 75x75b, one grid,
-//             so no collective changes size): its gathers pair with the other image's, its spans must differ from the
-//             unsplit run's and the other ranks' must not; then the same pair in one order is equal again. Hooks (the
-//             engine's way): five images in quarter output, rank 0's pixels by on_image_enter, each rank's rows by
-//             on_image_done, every image's g1_sum voted (two in flight and one): rows and sums equal the unsplit run's;
-//             control: rank 2's merger 1 output of one image changed after its gather, which only rank 2's sums must show.
-//   pairtime  two images: the one-image path one after the other, the driver with one in flight, the driver with two (the
-//             comm stream at the greatest priority, and at the normal one), at the five sizes (each with a second image
-//             of its grid) and 93x93 + 39x39; median of --repeats after one uncounted run of every arm, the arms taken
-//             in turn; the saving, the comm stream's time in the gathers, and the share of the compute hidden.
-//   pairsweep (by name only) where an overlapped pair's time goes: seq and ovl at each all-gather block count, ovl at each
-//             turn order (the lead: image B starts that many gathers behind A, so other phases meet; a pattern), for --sweep-pairs (default 39x39,55x55,75x75,93x93,3x3063,93x93+39x39;
-//             a name alone pairs it with its twin); per arm the wall median and the run's sums of gather, comm idle and
-//             compute time; per phase (each gather kind) the same for seq b16, ovl b16 L0 and the best arm.
-//             pairsweep's arms: --sweep-blocks (default 8) x --sweep-turns (LEAD or LEAD:PATTERN, default 2,3:AABABBAB,2:ABBABAAB)
-//             x the gather of --sweep-quiet (default -1,0,300,2000: allgather_multi, and allgather_multi_quiet sleeping that
-//             many ns, its blocks at the largest shared-memory split), each with its seq arm; --sweep-phases prints every
-//             arm's phase table.
-//   probe     (vit_ring_test_probe only: the comm test-hooks build) every gather's own split by block 0's globaltimer: the
-//             start delay, the copy in and post, the wait for the contributions, the copy-out; seq against overlapped (and
-//             the quiet gather at each --probe-quiet sleep), for --probe-pairs (default 75x75, 93x93), per phase.
-//   quarter   RankRun's quarter output (no aligner gather; each rank writes its 1280 columns of every span row, rank r =
-//             columns [1280 r, 1280 r + 1280)) at the five sizes: every rank's quarter, gathered over the host sockets and
-//             set side by side, equals the unsplit run's span in bytes, also as blocks [0, k) then [k, 32); with ranks 1
-//             and 2's quarters swapped it must not (control). pair also runs small + large in quarter output, two in flight.
+// A rank's own run of the split image encoder over the real fabric: vit::RankRun on every rank, each
+// gather the in-place comm::allgather_multi. Every rank runs the same command (engine/comm/run4-vit.sh).
 //
 // usage: vit_ring_test [--fleet FILE] [--rank r] [--weights FMT] [--model DIR | --synthetic SEED [--layers N]]
 //        [--blocks k] [--wrong swap-shard] [--raw FILE:HxW ...] [--repeats N] [--cap bytes] [--direct d] [tests...]
+//        [--chunks N] [--chunk-split wave]   the row chunks of the images the driver tests run (vit_chunk.h)
+//        [--ag-chunk BYTES]   the ring piece of the piece arms (default 1 MiB; comm/ag_chunk.h)
+// [--skew-us D] [--skew-rank R]   probe's control: rank R spins D us before every gather (defaults 1, 100)
 //        [--only control,time]   tests: correct control time pair pairtime quarter (default: these six) pairsweep probe; --only names a comma list
 //   --weights FMT  this rank's vision weight file, "{rank}" replaced by the rank and a leading "~/" by $HOME
 //                  (default ~/dsgb10/weights/vision.rank{rank}.dsw). The four files' set digest is compared.
@@ -79,6 +38,9 @@
 #include "common/check.h"
 #include "vision/vit.h"
 #include "vision/vit_device.h"
+#include "comm/ag_chunk.h"
+#include "vision/tests/probe_skew.h"
+#include "vision/tests/ring_ref.h"
 #include "vision/vit_overlap.h"
 #include "vision/vit_rank.h"
 #include "host_gather.h"
@@ -192,6 +154,11 @@ struct Run {
   std::vector<cudaEvent_t> ev;  // two per gather and one at each end
 };
 
+int g_chunks = 1;
+bool g_chunk_wave = false;
+uint32_t g_ag_chunk = 1u << 20;
+int g_skew_us = 100, g_skew_rank = 1;
+
 struct Timing {
   double wall_ms = 0;   // host: begin to the stream's end
   double gpu_ms = 0;    // the stream: first to last event
@@ -206,6 +173,7 @@ void run_range(Run& R, const Case& c, const uint8_t* dpx, int b0, int b1, bool t
   cfg.w = &R.w, cfg.rank = rank, cfg.grid = make_grid(c.nh, c.nw), cfg.work = R.work;
   cfg.pixels = rank == 0 ? dpx : nullptr;
   cfg.span = R.span, cfg.st = R.st, cfg.b0 = b0, cfg.b1 = b1, cfg.quarter_span = quarter;
+  cfg.chunks = g_chunks, cfg.wave_split = g_chunk_wave;
   RankRun rr(cfg);
   GatherPoint g;
   size_t k = 0;
@@ -337,6 +305,16 @@ PhaseAgg& phase(PhaseMap& m, const std::string& what) {
   return m.back().second;
 }
 
+__global__ void k_spin_ns(unsigned long long ns) {
+  unsigned long long t0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  for (;;) {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    if (t - t0 >= ns) break;
+  }
+}
+
 struct PairTiming {
   double wall_ms = 0, gpu_ms = 0;  // host begin to the comm stream's end; the comm stream's first to last event
   double gather_ms = 0;            // the comm stream inside the gathers, summed (it waits for each one's compute before)
@@ -345,18 +323,26 @@ struct PairTiming {
 };
 
 struct PairOpts {
+  Wrong wrong = Wrong::None;  // a control build of RankRun
+  int chunks = g_chunks;
+  bool wave_split = g_chunk_wave;
   int in_flight = 2;
   bool swap_turns = false, low_prio = false, timed = false, quarter = false;
   int lead = kOverlapLead;               // OverlapSetup::lead
   int ag_blocks = kOverlapGatherBlocks;   // the all-gather's blocks (comm::allgather_multi)
   std::string pattern;                    // OverlapSetup::pattern ("": alternating)
   int quiet = -1;                         // >= 0: comm::allgather_multi_quiet with this sleep (ns); -1: allgather_multi
+  uint32_t ag_chunk = 0;
+  comm::AgShape shape = comm::AgShape::Wide;
+  int skew_us = 0, skew_rank = 1;
   bool detail = false;    // timed: events around every compute step as well, the per-phase sums in PairTiming::phases
   std::vector<std::pair<int, int>>* order = nullptr;
   // a comm test-hooks build only: every gather's own split (comm::test_probe), one entry a gather in issue order
   struct Probe {
     const char* what;
     double start_ms, post_ms, wait_ms, rest_ms;  // stamp to block 0's start; start to its first post; post to all arrived; to its end
+    size_t bytes;
+    unsigned long long post_ns, arrive_ns, end_ns;
   };
   std::vector<Probe>* probe = nullptr;
 };
@@ -381,6 +367,7 @@ void pair_run(PairRig& P, const std::vector<PairItem>& items, const PairOpts& o,
     c.w = &P.w, c.rank = rank, c.grid = make_grid(items[i].c->nh, items[i].c->nw), c.work = items[i].work;
     c.pixels = rank == 0 ? items[i].dpx : nullptr;
     c.span = items[i].span, c.b0 = items[i].b0, c.b1 = items[i].b1, c.quarter_span = o.quarter;
+    c.chunks = o.chunks, c.wave_split = o.wave_split, c.wrong = o.wrong;
     images[i].runs.push_back(c);
   }
   OverlapSetup su;
@@ -388,6 +375,7 @@ void pair_run(PairRig& P, const std::vector<PairItem>& items, const PairOpts& o,
   su.work[0] = {P.work[0]}, su.work[1] = {P.work[1]};
   su.order = o.order, su.lead = o.lead, su.pattern = o.pattern;
   std::vector<const char*> whats;  // every gather's kind, issue order
+  std::vector<size_t> bytes_of;
 #ifdef DSGB10_COMM_TEST_HOOKS
   if (o.probe) {
     CUDA_CHECK(cudaMemset(g_probe.count, 0, 8));
@@ -431,8 +419,10 @@ void pair_run(PairRig& P, const std::vector<PairItem>& items, const PairOpts& o,
         if (o.probe) comm::test_stamp(cst);
 #endif
         whats.push_back(gp[0].what);
+        bytes_of.push_back(gp[0].block_bytes);
+        if (o.skew_us > 0 && rank == o.skew_rank) k_spin_ns<<<1, 1, 0, cst>>>((unsigned long long)o.skew_us * 1000ull);
         if (o.quiet >= 0) comm::allgather_multi_quiet(P.ring.dev(), &seg, 1, cst, o.ag_blocks, (uint32_t)o.quiet);
-        else comm::allgather_multi(P.ring.dev(), &seg, 1, cst, o.ag_blocks);
+        else comm::allgather_multi(P.ring.dev(), &seg, 1, cst, o.ag_blocks, o.ag_chunk, o.shape);
         if (o.timed) CUDA_CHECK(cudaEventRecord(P.ev[k++], cst));
         n++;
       },
@@ -453,7 +443,7 @@ void pair_run(PairRig& P, const std::vector<PairItem>& items, const PairOpts& o,
     for (size_t i = 0; i < whats.size(); i++) {
       const unsigned long long* r = &rec[i * 6];
       auto d = [](unsigned long long a, unsigned long long b) { return b >= a ? (double)(b - a) * 1e-6 : -(double)(a - b) * 1e-6; };
-      o.probe->push_back({whats[i], d(stamps[i], r[0]), d(r[0], r[1]), d(r[1], r[2]), d(r[2], r[3])});
+      o.probe->push_back({whats[i], d(stamps[i], r[0]), d(r[0], r[1]), d(r[1], r[2]), d(r[2], r[3]), bytes_of[i], r[1], r[2], r[3]});
     }
   }
 #endif
@@ -497,6 +487,7 @@ void pair_run(PairRig& P, const std::vector<PairItem>& items, int in_flight, boo
 
 // Which ranks' span digests equal rank 0's reference digest: bit r set for rank r. Every rank gets the same mask.
 unsigned equal_ranks(comm::Ring& ring, const std::vector<uint8_t>& span, const std::vector<uint8_t>* ref) {
+  if (ref && ref->empty()) die("vit_ring_test: a span is compared with an EMPTY reference: the test's unsplit reference was never computed (vision/tests/ring_ref.h lists the tests that need it)");
   Verdict v{fnv(span.data(), span.size()), ref ? fnv(ref->data(), ref->size()) : 0}, all[4];
   ring.allgather_host(&v, all, sizeof v);
   unsigned m = 0;
@@ -594,7 +585,7 @@ int main(int argc, char** argv) {
   // alternating at lead 2, 75x75 / 93x93, no interference); ABBABAAB at lead 2 the model predicts worse (232.9 / 402.9)
   std::vector<std::pair<int, std::string>> sweep_turns = {{2, ""}, {3, "AABABBAB"}, {2, "ABBABAAB"}};
   std::vector<std::string> probe_pairs = {"75x75", "93x93"};
-  std::vector<int> probe_quiet = {-1, 0, 300};
+  std::vector<int> probe_quiet = {-1};
   std::vector<std::string> sweep_pairs = {"39x39", "55x55", "75x75", "93x93", "3x3063", "93x93+39x39"};
   auto split_list = [](const std::string& v) {
     std::vector<std::string> out;
@@ -634,7 +625,12 @@ int main(int argc, char** argv) {
         p = q + 1;
       }
     }
-    else if (a == "--pdl") vit::set_pdl(std::atoi(next().c_str()) != 0);  // the kernels' programmatic dependent launch (default on), for a comparison
+    else if (a == "--chunks") g_chunks = std::atoi(next().c_str());
+    else if (a == "--chunk-split") g_chunk_wave = next() == "wave";
+    else if (a == "--ag-chunk") g_ag_chunk = (uint32_t)std::strtoul(next().c_str(), nullptr, 10);
+    else if (a == "--skew-us") g_skew_us = std::atoi(next().c_str());
+    else if (a == "--skew-rank") g_skew_rank = std::atoi(next().c_str());
+    else if (a == "--pdl") vit::set_pdl(std::atoi(next().c_str()) != 0);
     else if (a == "--wrong") wrong = next();
     else if (a == "--raw") raws.push_back(next());
     else if (a == "--dump-spans") dump_spans = next();
@@ -660,9 +656,9 @@ int main(int argc, char** argv) {
   }
   if (tests.empty()) tests = {"correct", "control", "time", "pair", "pairtime", "quarter"};  // pairsweep: by name only
   for (const std::string& t : tests)
-    if (t != "correct" && t != "control" && t != "time" && t != "pair" && t != "pairtime" && t != "quarter" && t != "pairsweep" &&
-        t != "probe")
-      die("unknown test %s (correct, control, time, pair, pairtime, quarter, pairsweep, probe)", t.c_str());
+    if (t != "correct" && t != "control" && t != "time" && t != "pair" && t != "pairtime" && t != "quarter" && t != "pairsweep" && t != "chunktime" &&
+        t != "chunkmore" && t != "probe")
+      die("unknown test %s (correct, control, time, pair, pairtime, quarter, pairsweep, chunktime, chunkmore, probe)", t.c_str());
   for (int b : sweep_blocks)
     if (b < 1 || b > 48) die("--sweep-blocks: %d (1 to 48: every block of the all-gather must be resident)", b);
   for (const auto& tu : sweep_turns) {
@@ -765,7 +761,7 @@ int main(int argc, char** argv) {
   if (rank == 0)
     for (size_t i = 0; i < cases.size(); i++) {
       dpx[i] = to_dev(cases[i].px);
-      if (is_on("correct") || is_on("pair") || is_on("quarter") || (is_on("control") && i < 2)) reference(i);  // only what the selected tests compare against
+      if (ring_test_needs_reference(tests, i)) reference(i);
       if (!dump_spans.empty() && !ref[i].empty()) {  // the unsplit run's span rows of each image: the engine's tests compare what it writes to them
         const std::string base = cases[i].name.substr(cases[i].name.find_last_of('/') + 1);
         if (FILE* f = std::fopen((dump_spans + "/" + base + ".span.bin").c_str(), "wb")) {
@@ -898,13 +894,14 @@ int main(int argc, char** argv) {
   }
 
   // ---- pair, pairtime: two images in flight through vit::run_overlapped
-  if (is_on("pair") || is_on("pairtime") || is_on("pairsweep") || is_on("probe")) {
+  if (is_on("pair") || is_on("pairtime") || is_on("pairsweep") || is_on("chunktime") || is_on("chunkmore") || is_on("probe")) {
     const bool pair_on = is_on("pair");
     // a second image of each timed size: the same grid, other pixels
     std::vector<Case> twins;
     for (const auto& t : {std::make_tuple("39x39b", 39, 39, 11), std::make_tuple("55x55b", 55, 55, 12),
                           std::make_tuple("75x75b", 75, 75, 14), std::make_tuple("93x93b", 93, 93, 15),
-                          std::make_tuple("3x3063b", 3, 3063, 16), std::make_tuple("74x74b", 74, 74, 17)}) {
+                          std::make_tuple("3x3063b", 3, 3063, 16), std::make_tuple("74x74b", 74, 74, 17), std::make_tuple("64x64", 64, 64, 18), std::make_tuple("32x32", 32, 32, 19),
+                          std::make_tuple("24x24", 24, 24, 20)}) {
       Case c{std::get<0>(t), std::get<1>(t), std::get<2>(t), {}};
       if (rank == 0) c.px = gen_image(c.nh, c.nw, std::get<3>(t));
       twins.push_back(std::move(c));
@@ -914,7 +911,7 @@ int main(int argc, char** argv) {
     if (rank == 0)
       for (size_t i = 0; i < twins.size(); i++) {
         tpx[i] = to_dev(twins[i].px);
-        if (pair_on) {
+        if (pair_on || is_on("chunkmore") || (is_on("chunktime") && twins[i].name == "64x64")) {
           const Grid g = make_grid(twins[i].nh, twins[i].nw);
           void* work;
           CUDA_CHECK(cudaMalloc(&work, unsplit_work_bytes(g.patches(), g.merged())));
@@ -945,7 +942,7 @@ int main(int argc, char** argv) {
       const Grid g = make_grid(c.nh, c.nw);
       maxp = std::max(maxp, g.patches()), maxm = std::max(maxm, g.merged()), maxr = std::max(maxr, (size_t)g.rows());
     }
-    PairRig P{ring, *w, {}, nullptr, nullptr, {}, std::vector<cudaEvent_t>(4 * 140 + 8), std::vector<cudaEvent_t>(4 * 140 + 8)};
+    PairRig P{ring, *w, {}, nullptr, nullptr, {}, std::vector<cudaEvent_t>(4 * 300 + 8), std::vector<cudaEvent_t>(4 * 300 + 8)};
     int prio_lo, prio_hi;  // greatest priority = the lowest number
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
     for (auto& s : P.cs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -1192,6 +1189,171 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (is_on("chunktime")) {
+      if (rank == 0) {
+        std::printf("== chunktime: one image through the driver, one in flight, ms of wall time on rank 0 (median of %d after one uncounted, checked run of each arm)\n", repeats);
+        std::printf("   C1: one chunk; C2: two chunks cut at the multiple of 128 nearest the middle; C2w: the wave-aware cut; C3: three; C1k and C2k: one and two chunks with the all-gather's ring\n"
+                    "   piece at --ag-chunk (%u bytes; the engine's is the 4 MiB cap: a half of an image's h is then one piece and its copy-out is exposed). gath: the comm stream inside the gathers.\n"
+                    "   Every arm's spans must equal the unsplit run's on every rank AND the C1 arm's of this run (a reference that was never computed made r3 print NO for all).\n", g_ag_chunk);
+        std::printf("%-9s %-8s | %8s %8s %8s %8s %8s %8s | %7s %6s | %7s %7s %7s %7s %7s %7s | %s\n", "image", "patches", "C1", "C2", "C2w", "C3", "C1k", "C2k", "C2 - C1", "%", "gath C1",
+                    "gath C2", "gath C2w", "gath C3", "gath C1k", "gath C2k", "spans equal");
+      }
+      struct CArm {
+        int chunks;
+        bool wave;
+        uint32_t chunk;
+        std::vector<double> wall, gath;
+        bool equal = true;
+        RepeatHashes rep_hash;
+      };
+      std::vector<uint8_t> c1span;
+      bool all_equal = true;
+      for (const char* n : {"39x39", "55x55", "74x74", "75x75", "93x93", "3x3063"}) {
+        const Img v = img(n);
+        if (rank == 0 && v.ref->empty()) die("vit_ring_test chunktime: no unsplit reference of %s (ring_ref.h's rule does not list chunktime?)", n);
+        const std::vector<PairItem> it = items_of({v});
+        std::vector<CArm> arms = {{1, false, 0, {}, {}}, {2, false, 0, {}, {}}, {2, true, 0, {}, {}}, {3, false, 0, {}, {}}, {1, false, g_ag_chunk, {}, {}}, {2, false, g_ag_chunk, {}, {}}};
+        for (int rep = -1; rep < repeats; rep++) {
+          for (CArm& a : arms) {
+            PairOpts o;
+            o.in_flight = 1, o.timed = rep >= 0, o.chunks = a.chunks, o.wave_split = a.wave, o.ag_chunk = a.chunk;
+            PairTiming t;
+            if (rep < 0) CUDA_CHECK(cudaMemset(it[0].span, 0, maxr * kLm * 2));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ring.barrier();
+            pair_run(P, it, o, &t);
+            if (rep < 0) {
+              const std::vector<uint8_t> mine = dev_to_host(it[0].span, *v.c);
+              const bool first = &a == &arms[0];
+              if (first && rank == 0) c1span = mine;
+              a.equal = equal_ranks(ring, mine, rank == 0 ? v.ref : nullptr) == 0xFu && equal_ranks(ring, mine, rank == 0 ? &c1span : nullptr) == 0xFu;
+              a.rep_hash.run(false, mine);
+            } else {
+              a.wall.push_back(t.wall_ms), a.gath.push_back(t.gather_ms);
+              a.rep_hash.run(true, dev_to_host(it[0].span, *v.c));
+            }
+          }
+        }
+        bool eq = true;
+        int rep_differ = 0, rep_n = 0;
+        for (const CArm& a : arms) eq &= a.equal && a.rep_hash.differing == 0, rep_differ += a.rep_hash.differing, rep_n += a.rep_hash.repeats;
+        all_equal &= eq;
+        if (rank == 0) {
+          const double c1 = median(arms[0].wall), c2 = median(arms[1].wall);
+          std::printf("%-9s %-8d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %7.1f %5.1f%% | %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f | %s\n", n, v.c->patches(), c1, c2, median(arms[2].wall),
+                      median(arms[3].wall), median(arms[4].wall), median(arms[5].wall), c2 - c1, 100.0 * (c2 - c1) / c1, median(arms[0].gath), median(arms[1].gath),
+                      median(arms[2].gath), median(arms[3].gath), median(arms[4].gath), median(arms[5].gath), eq ? "yes" : "NO");
+          std::fflush(stdout);
+        }
+        expect(eq, std::string("chunktime ") + n + ": every arm's spans equal the unsplit run's and the C1 arm's, on every rank, and each of the " + std::to_string(rep_n) +
+                       " timed repeats of this rank equals its first run (" + std::to_string(rep_differ) + " differ)");
+      }
+      {
+        const Img v = img("64x64");
+        if (rank == 0 && v.ref->empty()) die("vit_ring_test chunktime: no unsplit reference of 64x64");
+        const std::vector<PairItem> it = items_of({v});
+        auto run_arm = [&](Wrong w) {
+          PairOpts o;
+          o.in_flight = 1, o.chunks = 2, o.wrong = w;
+          PairTiming t;
+          CUDA_CHECK(cudaMemset(it[0].span, 0, maxr * kLm * 2));
+          CUDA_CHECK(cudaDeviceSynchronize());
+          ring.barrier();
+          pair_run(P, it, o, &t);
+          return equal_ranks(ring, dev_to_host(it[0].span, *v.c), rank == 0 ? v.ref : nullptr);
+        };
+        const unsigned right = run_arm(Wrong::None), bad = run_arm(Wrong::ChunkOrder);
+        expect(right == 0xFu, "chunktime control 64x64 in two equal chunks: ranks equal to the unsplit run: " + ranks_of(right));
+        expect(bad != 0xFu, "chunktime control 64x64, rank 1 issuing o(1) before o(0): other bytes (ranks equal to the unsplit run: " + ranks_of(bad) + "): the check sees an order");
+        ring.barrier();
+      }
+      if (rank == 0 && !all_equal) std::printf("   chunktime: A SPAN DIFFERS (see NO above)\n");
+    }
+
+    if (is_on("chunkmore")) {
+      struct XArm {
+        int chunks;
+        bool wave;
+        uint32_t piece;
+        int in_flight;
+        std::vector<double> wall;
+        bool equal = true;
+        bool thin = false;
+        bool carve = false;
+        std::vector<RepeatHashes> rep_hash;
+      };
+      auto run_arms = [&](const std::vector<Img>& v, std::vector<XArm>& arms) {
+        const std::vector<PairItem> it = items_of(v);
+        for (int rep = -1; rep < repeats; rep++)
+          for (XArm& a : arms) {
+            PairOpts o;
+            o.in_flight = a.in_flight, o.timed = rep >= 0, o.chunks = a.chunks, o.wave_split = a.wave, o.ag_chunk = a.piece;
+            o.shape = a.thin ? (a.carve ? comm::AgShape::ThinCarve : comm::AgShape::Thin) : comm::AgShape::Wide;
+            PairTiming t;
+            if (rep < 0)
+              for (const PairItem& x : it) CUDA_CHECK(cudaMemset(x.span, 0, maxr * kLm * 2));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ring.barrier();
+            pair_run(P, it, o, &t);
+            if (a.rep_hash.size() < v.size()) a.rep_hash.resize(v.size());
+            if (rep < 0) {
+              for (size_t k = 0; k < v.size(); k++) {
+                const std::vector<uint8_t> mine = dev_to_host(it[k].span, *v[k].c);
+                a.equal &= equal_ranks(ring, mine, rank == 0 ? v[k].ref : nullptr) == 0xFu;
+                a.rep_hash[k].run(false, mine);
+              }
+            } else {
+              a.wall.push_back(t.wall_ms);
+              for (size_t k = 0; k < v.size(); k++) a.rep_hash[k].run(true, dev_to_host(it[k].span, *v[k].c));
+            }
+          }
+      };
+      if (rank == 0)
+        std::printf("== chunkmore (a) one image in flight, ms of wall on rank 0 (median of %d after one checked run of each arm): C1 C2 C1k C2k as in chunktime (k = %u bytes);\n"
+                    "   C2wk: the wave-aware cut with k pieces; C1m and C2m: 2 MiB pieces;\n   C1kt and C2kt: k pieces with the thin all-gather blocks (256 threads, comm/ag_shape.h); C2ktc: C2kt and the largest shared-memory split asked for\n%-9s %-8s | %8s %8s %8s %8s %8s %8s %8s %8s %8s %8s | %s\n",
+                    repeats, g_ag_chunk, "image", "patches", "C1", "C2", "C1k", "C2k", "C2wk", "C1m", "C2m", "C1kt", "C2kt", "C2ktc", "spans equal");
+      for (const char* n : {"24x24", "32x32", "39x39", "55x55", "74x74", "75x75", "93x93", "3x3063"}) {
+        const Img v = img(n);
+        if (rank == 0 && v.ref->empty()) die("vit_ring_test chunkmore: no unsplit reference of %s", n);
+        std::vector<XArm> arms = {{1, false, 0, 1, {}}, {2, false, 0, 1, {}}, {1, false, g_ag_chunk, 1, {}}, {2, false, g_ag_chunk, 1, {}}, {2, true, g_ag_chunk, 1, {}},
+                                  {1, false, 2u << 20, 1, {}}, {2, false, 2u << 20, 1, {}},
+                                  {1, false, g_ag_chunk, 1, {}, true, true}, {2, false, g_ag_chunk, 1, {}, true, true}, {2, false, g_ag_chunk, 1, {}, true, true, true}};
+        run_arms({v}, arms);
+        bool eq = true;
+        for (const XArm& a : arms) {
+          eq &= a.equal;
+          for (const RepeatHashes& h : a.rep_hash) eq &= h.differing == 0;
+        }
+        if (rank == 0) {
+          std::printf("%-9s %-8d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %s\n", n, v.c->patches(), median(arms[0].wall), median(arms[1].wall), median(arms[2].wall),
+                      median(arms[3].wall), median(arms[4].wall), median(arms[5].wall), median(arms[6].wall), median(arms[7].wall), median(arms[8].wall), median(arms[9].wall), eq ? "yes" : "NO");
+          std::fflush(stdout);
+        }
+        expect(eq, std::string("chunkmore (a) ") + n + ": every arm's spans equal the unsplit run's, on every rank, and every timed repeat equals its arm's first run");
+      }
+      if (rank == 0)
+        std::printf("== chunkmore (b) two images in flight (a unit), ms an image (the pair's wall / 2): P1 one chunk and the cap's piece; P1k, P1m: 1 chunk with k, 2 MiB pieces;\n"
+                    "   P2k: two chunks with k pieces; P2: two chunks, the cap's piece; P1kt: P1k with the thin all-gather blocks; P1ktc: and the largest shared-memory split\n%-9s %-8s | %8s %8s %8s %8s %8s %8s %8s | %s\n",
+                    "image", "patches", "P1", "P1k", "P1m", "P2k", "P2", "P1kt", "P1ktc", "spans equal");
+      for (const char* n : {"39x39", "55x55", "74x74", "75x75", "93x93", "3x3063"}) {
+        const Img v = img(n), w2 = img(std::string(n) + "b");
+        std::vector<XArm> arms = {{1, false, 0, 2, {}}, {1, false, g_ag_chunk, 2, {}}, {1, false, 2u << 20, 2, {}}, {2, false, g_ag_chunk, 2, {}}, {2, false, 0, 2, {}},
+                                  {1, false, g_ag_chunk, 2, {}, true, true}, {1, false, g_ag_chunk, 2, {}, true, true, true}};
+        run_arms({v, w2}, arms);
+        bool eq = true;
+        for (const XArm& a : arms) {
+          eq &= a.equal;
+          for (const RepeatHashes& h : a.rep_hash) eq &= h.differing == 0;
+        }
+        if (rank == 0) {
+          std::printf("%-9s %-8d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %s\n", n, v.c->patches(), median(arms[0].wall) / 2, median(arms[1].wall) / 2, median(arms[2].wall) / 2,
+                      median(arms[3].wall) / 2, median(arms[4].wall) / 2, median(arms[5].wall) / 2, median(arms[6].wall) / 2, eq ? "yes" : "NO");
+          std::fflush(stdout);
+        }
+        expect(eq, std::string("chunkmore (b) ") + n + " pair: every arm's spans of both images equal the unsplit run's, on every rank, and every timed repeat equals its arm's first run");
+      }
+    }
+
     // ---- pairsweep: where the overlap's time goes. Arms: seq (one in flight) and ovl (two in flight) at each all-gather
     // block count of --sweep-blocks, ovl also at each lead of --sweep-lead (image B starting that many gathers behind A, so
     // other phases meet); per phase the comm stream's time in the gathers, its idle time before them, and the compute.
@@ -1324,28 +1486,68 @@ int main(int argc, char** argv) {
                     "   and any further chunk). Arms: seq (one in flight) and ovl at the driver's defaults (lead %d, %d blocks), and ovl\n"
                     "   with the quiet gather at each --probe-quiet sleep (ns)\n",
                     repeats, kOverlapLead, kOverlapGatherBlocks);
+      struct SkewAgg {
+        std::vector<std::pair<std::string, std::array<double, 6>>> ph;
+        double rank_skew[4] = {0, 0, 0, 0}, rank_n = 0;
+        int latest[4] = {0, 0, 0, 0};
+      };
       struct PArm {
         bool ovl;
         int quiet;
+        uint32_t chunk;  // the ring piece (0: the cap)
+        int skew_us;
         std::vector<std::pair<std::string, std::array<double, 5>>> ph;  // what -> n, start, post, wait, rest (sums)
         std::vector<double> wall;
         double probe_sum = 0, event_sum = 0;  // the probe's split against the events around the same gathers (the instrument's check)
+        SkewAgg sk;
       };
+      constexpr double kLineGBs = 24.25;
       for (const std::string& pn : probe_pairs) {
         const std::vector<Img> v{img(pn), img(pn + "b")};
         const std::vector<PairItem> it = items_of(v);
-        std::vector<PArm> arms{{false, -1, {}, {}}, {true, -1, {}, {}}};
+        std::vector<PArm> arms{{false, -1, 0, 0, {}, {}, 0, 0, {}}, {true, -1, 0, 0, {}, {}, 0, 0, {}}};
         for (int q : probe_quiet)
-          if (q >= 0) arms.push_back({true, q, {}, {}});
+          if (q >= 0) arms.push_back({true, q, 0, 0, {}, {}, 0, 0, {}});
+        if (g_ag_chunk > 0) {
+          arms.push_back({false, -1, g_ag_chunk, 0, {}, {}, 0, 0, {}});
+          arms.push_back({true, -1, g_ag_chunk, 0, {}, {}, 0, 0, {}});
+        }
+        const size_t control = arms.size();
+        if (g_skew_us > 0) arms.push_back({false, -1, 0, g_skew_us, {}, {}, 0, 0, {}});
         for (int rep = -1; rep < repeats; rep++)
           for (PArm& a : arms) {
             std::vector<PairOpts::Probe> pr;
-            PairOpts o;
-            o.in_flight = a.ovl ? 2 : 1, o.quiet = a.quiet, o.timed = true, o.probe = &pr;
+            PairOpts o2;
+            o2.in_flight = a.ovl ? 2 : 1, o2.quiet = a.quiet, o2.ag_chunk = a.chunk, o2.timed = true, o2.probe = &pr;
+            o2.skew_us = a.skew_us, o2.skew_rank = g_skew_rank;
             PairTiming t;
             ring.barrier();
-            pair_run(P, it, o, &t);
+            pair_run(P, it, o2, &t);
+            std::vector<unsigned long long> mine(3 * pr.size()), all(4 * mine.size());
+            for (size_t i = 0; i < pr.size(); i++) mine[3 * i] = pr[i].post_ns, mine[3 * i + 1] = pr[i].arrive_ns, mine[3 * i + 2] = pr[i].end_ns;
+            ring.allgather_host(mine.data(), all.data(), mine.size() * 8);
             if (rep < 0) continue;
+            std::array<std::vector<GatherStamp>, 4> st;
+            for (int r = 0; r < 4; r++)
+              for (size_t i = 0; i < pr.size(); i++) {
+                const unsigned long long* q = &all[(size_t)r * mine.size() + 3 * i];
+                st[(size_t)r].push_back({q[0], q[1], q[2]});
+              }
+            for (int view = 0; view < 4; view++) {
+              const std::vector<SkewRow> rows = skew_split(st, view);
+              for (size_t g = 0; g < rows.size(); g++) {
+                if (!rows[g].valid) continue;
+                a.sk.rank_skew[view] += rows[g].skew_ms;
+                if (view != 0) continue;
+                a.sk.rank_n += 1, a.sk.latest[rows[g].latest]++;
+                const uint32_t piece = comm::ag_chunk_bytes((uint32_t)o.cap, a.chunk);
+                const double wire = 3.0 * (double)std::min<size_t>(pr[g].bytes, piece) / (kLineGBs * 1e9) * 1e3;
+                auto f = std::find_if(a.sk.ph.begin(), a.sk.ph.end(), [&](const auto& e) { return e.first == pr[g].what; });
+                if (f == a.sk.ph.end()) a.sk.ph.push_back({pr[g].what, {0, 0, 0, 0, 0, 0}}), f = a.sk.ph.end() - 1;
+                f->second[0] += 1, f->second[1] += rows[g].wait_ms, f->second[2] += rows[g].skew_ms, f->second[3] += rows[g].transfer_ms, f->second[4] += wire;
+                f->second[5] += rows[g].transfer_ms < 0;
+              }
+            }
             a.wall.push_back(t.wall_ms);
             a.event_sum += t.gather_ms;
             for (const PairOpts::Probe& x : pr) {
@@ -1362,18 +1564,45 @@ int main(int argc, char** argv) {
         ring.allgather_host(&ok, all_ok, sizeof ok);
         expect(all_ok[0] && all_ok[1] && all_ok[2] && all_ok[3],
                "probe " + pn + ": every rank's probe parts add up to its events' gather time within 10 % (the instrument agrees)");
+        if (g_skew_us > 0) {
+          const PArm &base = arms[0], &inj = arms[control];
+          const double late = g_skew_us * 1e-3, n = std::max(1.0, base.sk.rank_n);
+          bool ok_c = true;
+          std::string seen;
+          for (int r = 0; r < 4; r++) {
+            const double d = inj.sk.rank_skew[r] / std::max(1.0, inj.sk.rank_n) - base.sk.rank_skew[r] / n;
+            const bool me = r == g_skew_rank;
+            ok_c &= me ? d < 0.3 * late : (d > 0.6 * late && d < 1.4 * late);
+            seen += " " + std::to_string(r) + ":" + std::to_string((int)std::lround(d * 1e3)) + "us";
+          }
+          expect(ok_c, "probe " + pn + " control: rank " + std::to_string(g_skew_rank) + " " + std::to_string(g_skew_us) +
+                           " us late before every gather: the split shows it in the other ranks' skew (change of the mean skew per rank:" + seen + ")");
+        }
         if (rank != 0) continue;
         std::printf("-- %s + %sb\n", pn.c_str(), pn.c_str());
         for (const PArm& a : arms) {
-          std::printf("   %s%s: wall %.1f ms; probe %.1f against events %.1f ms of gathers a run\n", a.ovl ? "ovl" : "seq",
-                      a.quiet >= 0 ? (" quiet " + std::to_string(a.quiet) + " ns").c_str() : "", median(a.wall), a.probe_sum / repeats,
-                      a.event_sum / repeats);
+          std::printf("   %s%s%s%s: wall %.1f ms; probe %.1f against events %.1f ms of gathers a run\n", a.ovl ? "ovl" : "seq",
+                      a.quiet >= 0 ? (" quiet " + std::to_string(a.quiet) + " ns").c_str() : "",
+                      a.chunk ? (" piece " + std::to_string(a.chunk)).c_str() : "", a.skew_us ? (" CONTROL rank " + std::to_string(g_skew_rank) + " +" + std::to_string(a.skew_us) + " us").c_str() : "",
+                      median(a.wall), a.probe_sum / repeats, a.event_sum / repeats);
           std::printf("   %-8s %5s | %8s %8s %8s %8s | %8s\n", "phase", "n", "start", "post", "wait", "rest", "sum");
           for (const auto& e : a.ph) {
             const double n = e.second[0];
             const double st0 = e.second[1] / n, po = e.second[2] / n, wa = e.second[3] / n, re = e.second[4] / n;
             std::printf("   %-8s %5.0f | %8.3f %8.3f %8.3f %8.3f | %8.3f\n", e.first.c_str(), n / repeats, st0, po, wa, re, st0 + po + wa + re);
           }
+          std::printf("   skew     %5s | %8s %8s %8s %8s | %8s   (rank 0's view; the wait split by probe_skew.h; wire = 3 x the first piece at %.2f GB/s)\n", "n", "wait", "skew", "transfer", "wire",
+                      "xfer-wire", kLineGBs);
+          for (const auto& e : a.sk.ph) {
+            const double n = e.second[0];
+            if (n < 1) continue;
+            std::printf("   %-8s %5.0f | %8.3f %8.3f %8.3f %8.3f | %8.3f\n", e.first.c_str(), n / repeats, e.second[1] / n, e.second[2] / n, e.second[3] / n, e.second[4] / n,
+                        (e.second[3] - e.second[4]) / n);
+          }
+          const double rn = std::max(1.0, a.sk.rank_n);
+          std::printf("   skew by rank (mean ms a gather, the gap to the latest rank): %.3f %.3f %.3f %.3f; the rank that posted last: %.0f%% %.0f%% %.0f%% %.0f%%\n",
+                      a.sk.rank_skew[0] / rn, a.sk.rank_skew[1] / rn, a.sk.rank_skew[2] / rn, a.sk.rank_skew[3] / rn, 100.0 * a.sk.latest[0] / rn, 100.0 * a.sk.latest[1] / rn,
+                      100.0 * a.sk.latest[2] / rn, 100.0 * a.sk.latest[3] / rn);
         }
         std::fflush(stdout);
       }

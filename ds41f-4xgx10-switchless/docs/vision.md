@@ -91,7 +91,7 @@ once: while one image's gathers are on the ring, the other image computes.
 - **Units.** A unit of two or more whole images is one command (`kCmdVitUnit`, `Model::vision_unit`, `vision/vit_overlap.h`).
   - Each image computes on its own stream in its own work area, and every gather is on one ring stream.
   - The turn order is computed from the images alone, so it is the same on every rank: lead 2, 8 gather blocks of 1,024 threads,
-    both measured best.
+    both measured best (on the ring, with 1 MiB ring pieces: 93.3 ms an image at 74 x 74 against 99.7 with the ring's own piece).
   - Every image's rows are byte-equal to the image encoded alone.
   - A unit is sized at `kov` (0.80 at the start, then measured) of its images' times one after the other. It holds at most 64
     images and runs at most 600 ms, so a cancel, taken between commands, waits at most that long.
@@ -102,6 +102,18 @@ once: while one image's gathers are on the ring, the other image computes.
   of the largest image, 195.8 MiB each, and the unit's vote sums: three groups of about 178 MiB on each rank (two before). The
   start floor counts them.
 - **The vote.** The four ranks vote once per unit on every image's merger-1 output (the last tensor every rank holds whole).
+
+### Row chunks, ring pieces, the launch window, the compute beside decode (measured on four GB10s, not yet in a release)
+
+- **A lone image runs in two row chunks** (from 1,024 patches; `vit::gather_defaults`, `vision/vit_chunk.h`): the chunk 1's compute overlaps the chunk 0's gathers, bit-identical to the unchunked image, 258 gathers instead of 130,
+  and a lone whole image (in place and beside decode) is a *unit of one* image (its gathers use 8 blocks, as a unit's do, where the one-stream path used 16 in place). A unit of two or more images stays unchunked (the second image already hides the first's gathers). The ring's all-gathers take **1 MiB pieces**
+  (`comm::allgather_multi(..., chunk_bytes)`), so the copy-out of one piece hides behind the next one's wire. Measured, ms of wall, one image: 74 x 74 122.8 -> 102.1 (-17 %), 93 x 93 205.0 -> 165.3 (-19 %), 39 x 39 34.7 -> 31.9 (-8 %).
+  `DSGB10_VIT_GATHER=today` (every rank alike: the start votes it) puts one chunk and the ring's own piece back.
+- **The launch window.** Beside decode the worker queues the step of gather p only after gather p - 8 (p - 16 in two chunks) has landed: the host never queues more than two blocks of launches ahead of the GPU, so decode's launches do not wait behind a
+  long queue; in place there is no window.
+- **The encoder's compute is in the primary context at the least priority on every SM; its gathers are in the 8-SM green context** (at most 8 blocks, one a SM). Decode's main stream is one priority level above the encoder's
+  (`common/stream_prio.h`): it was the default priority, equal to the encoder's, before the stream priorities were set. `DSGB10_VIT_COMPUTE=green` puts the compute back in the green context. A single image beside decode gathers on the green stream through events.
+- **Not yet priced:** `server/vit_sched.h` `EncCost` prices an image at its unchunked in-place time (the safe side: units are sized by it, and a chunked lone image is faster); pricing the budget rows at the measured chunk factor waits for the engine run.
 
 ### Pulled images in the store (protocol version 8)
 

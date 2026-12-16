@@ -418,7 +418,8 @@ struct Model::Impl {
     bool bready = false;           // the worker loaded every kernel it launches in its context (vit_beside_loop)
     void* bctx = nullptr;          // the green context's CUcontext
     void* bgreen = nullptr;        // the green context itself (CUgreenCtx), destroyed by vision_beside_off
-    cudaStream_t bst = nullptr;    // its stream (the lowest priority)
+    bool bcompute_green = false;
+    cudaStream_t bst = nullptr;
     comm::DevChannel bch{};        // the vision ring's channel
     comm::Ring* bring = nullptr;   // ... and its host gather (the vote)
     int bsms = 0;                  // the SMs it was given; 0: off
@@ -447,8 +448,13 @@ struct Model::Impl {
   int vit_run(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels);
   // vit_run on a given stream, channel and host gather; `dst` (the worker): the span's rows' places, read when the image was queued
   // (the command thread checked the image then: nothing of the store is read here)
+  // `gs`: the stream of the gathers when they are not on `s` (the green context's); each gather goes there
+  // and back through events.
   int vit_run_on(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels, cudaStream_t s,
-                 const comm::DevChannel& c, comm::Ring* hr, const std::vector<Vit::RowDst>* dst);
+                 const comm::DevChannel& c, comm::Ring* hr, const std::vector<Vit::RowDst>* dst, cudaStream_t gs = nullptr);
+  // Whether a lone whole image runs as a unit of one image in row chunks (vit::gather_defaults)
+  // rather than through vit_run_on's lockstep.
+  bool vit_one_as_unit(int nh, int nw) const;
   int vit_unit(int key, const Model::VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad);
   // Where a unit runs: in place (vit_unit: the model's st and the ring) or beside decode (the worker: its green context's streams and
   // events, the vision ring, and each image's rows' places read when the unit was queued)

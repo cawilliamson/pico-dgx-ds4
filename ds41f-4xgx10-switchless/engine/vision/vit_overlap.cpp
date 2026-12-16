@@ -1,10 +1,12 @@
 // Two images in flight through RankRun (vit_overlap.h).
 #include "vision/vit_overlap.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
 #include "common/check.h"
+#include "vision/vit_chunk.h"
 
 namespace vit {
 namespace {
@@ -18,7 +20,13 @@ struct Slot {
   int held_on = -1;       // >= 0: this slot's image waits for that image (in the other slot) to issue `lead` gathers
   bool entered = false;   // on_image_enter has been called for the slot's image
   cudaEvent_t computed = nullptr, landed = nullptr;
+  // An image with row chunks waits for the gathers its inputs come from, not for the one before: each
+  // gather records the event ring[index % kRing], and a unit's wait names the index. The lookback is at
+  // most 2 phases of chunks.
+  std::vector<cudaEvent_t> ring;
+  int chunks = 1;  // the image's row chunks
 };
+constexpr int kRing = kOverlapMaxChunks;
 
 bool overlaps(const std::pair<const char*, const char*>& a, const std::pair<const char*, const char*>& b) {
   return a.first < b.second && b.first < a.second;
@@ -51,6 +59,13 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
     CUDA_CHECK(cudaEventCreateWithFlags(&sl[k].computed, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&sl[k].landed, cudaEventDisableTiming));
   }
+  auto ring_event = [](Slot& q, int index) {
+    if (q.ring.empty()) {
+      q.ring.resize(kRing);
+      for (auto& e : q.ring) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    }
+    return q.ring[(size_t)(index % kRing)];
+  };
   cudaEvent_t fork, join[2] = {};
   CUDA_CHECK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
   for (int k = 0; k < slots; k++) CUDA_CHECK(cudaEventCreateWithFlags(&join[k], cudaEventDisableTiming));
@@ -58,13 +73,21 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
   CUDA_CHECK(cudaEventRecord(fork, s.comm));
   for (int k = 0; k < slots; k++) CUDA_CHECK(cudaStreamWaitEvent(s.compute[k], fork, 0));
 
+  // the launch window (OverlapSetup::launch_window): a landing event for each of the last gathers, in a
+  // ring of window + 1
+  const int window = s.launch_window;
+  if (window < 0) die("run_overlapped: launch_window %d", window);
+  const int wring = window > 0 ? window + 1 : s.max_outstanding ? 64 : 0;
+  std::vector<cudaEvent_t> wev((size_t)wring);
+  for (auto& e : wev) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  int gathers_queued = 0, outstanding_max = 0;
   int next = 0;
   const int total = (int)images.size();
   // Puts the next image of the sequence into slot k (or empties it).
   auto load = [&](int k) {
     Slot& q = sl[k];
     q.runs.clear(), q.areas.clear();
-    q.index = 0, q.pending = false, q.held_on = -1, q.entered = false;
+    q.index = 0, q.pending = false, q.held_on = -1, q.entered = false, q.chunks = 1;
     if (next >= total) {
       q.image = -1;
       return;
@@ -85,6 +108,10 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
       q.areas.push_back({b, b + rank_work_bytes(c.grid.patches(), c.grid.merged())});
       q.runs.emplace_back(c);
     }
+    q.chunks = q.runs[0].chunks();
+    if (q.chunks > kOverlapMaxChunks) die("run_overlapped: image %d has %d row chunks, the driver's event ring holds at most %d", q.image, q.chunks, kOverlapMaxChunks);
+    for (const RankRun& r : q.runs)
+      if (r.chunks() != q.chunks) die("run_overlapped: image %d's runs have different row chunks (%d and %d)", q.image, q.chunks, r.chunks());
     for (size_t i = 0; i < q.areas.size(); i++)
       for (size_t j = 0; j < i; j++)
         if (overlaps(q.areas[i], q.areas[j])) die("run_overlapped: image %d's runs %zu and %zu share a work area", q.image, j, i);
@@ -103,20 +130,26 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
     while (q.image >= 0) {
       if (q.held_on >= 0) {
         const Slot& o = sl[1 - k];
-        if (o.image == q.held_on && o.index < s.lead) return;  // not yet: the turn passes
+        if (o.image == q.held_on && o.index < s.lead * o.chunks) return;
         q.held_on = -1;
       }
       if (!q.entered) {
         if (s.on_image_enter) s.on_image_enter(q.image, k, s.compute[k]);
         q.entered = true;
       }
-      if (q.pending) CUDA_CHECK(cudaStreamWaitEvent(s.compute[k], q.landed, 0));  // the compute reads what the gather wrote
+      const bool chunked = q.chunks > 1;
+      // the window: this step's units and gather are queued
+      // only once the gather `window` before it has landed
+      if (const int wq = window_wait_for(gathers_queued, window); wq >= 0) CUDA_CHECK(cudaEventSynchronize(wev[(size_t)(wq % wring)]));
+      if (q.pending && !chunked) CUDA_CHECK(cudaStreamWaitEvent(s.compute[k], q.landed, 0));
       if (s.step_hook) s.step_hook(k, q.image, q.index, true, s.compute[k]);
+      // chunks: each unit waits for the landing of the gathers it reads, queued in the step
+      const WaitFn wf = chunked ? WaitFn([&, k](int j) { CUDA_CHECK(cudaStreamWaitEvent(s.compute[k], ring_event(q, j), 0)); }) : WaitFn();
       const int nr = (int)q.runs.size();
       gp.assign(nr, GatherPoint{});
       bool more0 = false;
       for (int r = 0; r < nr; r++) {
-        const bool more = q.runs[r].step(&gp[r]);
+        const bool more = q.runs[r].step(&gp[r], wf);
         if (r == 0) more0 = more;
         else if (more != more0)
           die("run_overlapped: image %d, gather %d: run %d is %s, run 0 is not", q.image, q.index, r, more ? "gathering" : "done");
@@ -129,7 +162,17 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
         CUDA_CHECK(cudaEventRecord(q.computed, s.compute[k]));
         CUDA_CHECK(cudaStreamWaitEvent(s.comm, q.computed, 0));  // the gather sends what the compute wrote
         gather(q.image, q.index, gp.data(), nr, s.comm);
-        CUDA_CHECK(cudaEventRecord(q.landed, s.comm));
+        CUDA_CHECK(cudaEventRecord(chunked ? ring_event(q, q.index) : q.landed, s.comm));
+        if (wring) {
+          CUDA_CHECK(cudaEventRecord(wev[(size_t)(gathers_queued % wring)], s.comm));
+          if (s.max_outstanding) {
+            int out = 1;
+            for (int k = gathers_queued - 1; k >= 0 && k > gathers_queued - wring; k--) out += cudaEventQuery(wev[(size_t)(k % wring)]) == cudaErrorNotReady;
+            cudaGetLastError();
+            outstanding_max = std::max(outstanding_max, out);
+          }
+        }
+        gathers_queued++;
         if (s.order) s.order->push_back({q.image, q.index});
         q.index++, q.pending = true;
         return;
@@ -165,10 +208,13 @@ void run_overlapped(const std::vector<OverlapImage>& images, const OverlapGather
     CUDA_CHECK(cudaEventRecord(join[k], s.compute[k]));
     CUDA_CHECK(cudaStreamWaitEvent(s.comm, join[k], 0));
   }
+  if (s.max_outstanding) *s.max_outstanding = outstanding_max;
+  for (cudaEvent_t e : wev) CUDA_CHECK(cudaEventDestroy(e));
   // an event may be destroyed while recorded work is pending: its resources go once the device has completed it
   for (int k = 0; k < slots; k++) {
     CUDA_CHECK(cudaEventDestroy(sl[k].computed));
     CUDA_CHECK(cudaEventDestroy(sl[k].landed));
+    for (cudaEvent_t e : sl[k].ring) CUDA_CHECK(cudaEventDestroy(e));
     CUDA_CHECK(cudaEventDestroy(join[k]));
   }
   CUDA_CHECK(cudaEventDestroy(fork));

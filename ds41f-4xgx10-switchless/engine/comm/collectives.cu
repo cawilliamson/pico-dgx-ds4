@@ -1,5 +1,7 @@
 // Standalone collectives on the ring (collectives.h), built from the ring_dev.cuh halves.
 #include "comm/collectives.h"
+#include "comm/ag_chunk.h"
+#include "comm/ag_shape.h"
 
 #include <chrono>
 
@@ -379,8 +381,9 @@ __device__ __forceinline__ void quiet_wait_all(const DevChannel& ch, uint64_t s,
   }
 }
 
-// The multi-buffer all-gather's body (allgather_multi; allgather_multi_quiet with kQuiet, its waits quiet_wait_all).
-template <bool kQuiet>
+// The multi-buffer all-gather's body (allgather_multi; allgather_multi_quiet with kQuiet): kUnroll units of
+// 16 bytes a thread a turn in the copies (the thin shape, comm/ag_shape.h); 1 is the wide kernel's loops.
+template <bool kQuiet, int kUnroll = 1>
 __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const AgArgs& a, uint32_t chunk, uint32_t ns) {
   AG_PROBE_AT(p_start);
   AG_PROBE_VAR(p_post);
@@ -397,10 +400,28 @@ __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const
   auto copy = [&](size_t j, uint64_t s) {
     const uint32_t units = len(j) / 16;
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (uint32_t i = t0; i < units; i += stride) {
-      const size_t x = j * chunk + (size_t)i * 16;
-      const int g = seg_of(x);
-      sb[i] = *(const uint4*)(a.in[g] + (x - a.off[g]));
+    if constexpr (kUnroll == 1) {
+      for (uint32_t i = t0; i < units; i += stride) {
+        const size_t x = j * chunk + (size_t)i * 16;
+        const int g = seg_of(x);
+        sb[i] = *(const uint4*)(a.in[g] + (x - a.off[g]));
+      }
+    } else {
+      for (uint32_t i = t0; i < units; i += stride * kUnroll) {
+        uint4 v[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; u++) {
+          const uint32_t ii = i + (uint32_t)u * stride;
+          if (ii < units) {
+            const size_t x = j * chunk + (size_t)ii * 16;
+            const int g = seg_of(x);
+            v[u] = *(const uint4*)(a.in[g] + (x - a.off[g]));
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; u++)
+          if (i + (uint32_t)u * stride < units) sb[i + (uint32_t)u * stride] = v[u];
+      }
     }
   };
   copy(0, s0);
@@ -417,10 +438,30 @@ __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const
     const uint32_t units = len(j) / 16;
     for (int k = 0; k < kRanks; k++) {
       const uint8_t* p = src(ch, s, k);
-      for (uint32_t i = t0; i < units; i += stride) {
-        const size_t x = j * chunk + (size_t)i * 16;
-        const int g = seg_of(x);
-        *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+      if constexpr (kUnroll == 1) {
+        for (uint32_t i = t0; i < units; i += stride) {
+          const size_t x = j * chunk + (size_t)i * 16;
+          const int g = seg_of(x);
+          *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+        }
+      } else {
+        for (uint32_t i = t0; i < units; i += stride * kUnroll) {
+          uint4 v[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; u++) {
+            const uint32_t ii = i + (uint32_t)u * stride;
+            if (ii < units) v[u] = ld_cv16(p + (size_t)ii * 16);
+          }
+#pragma unroll
+          for (int u = 0; u < kUnroll; u++) {
+            const uint32_t ii = i + (uint32_t)u * stride;
+            if (ii < units) {
+              const size_t x = j * chunk + (size_t)ii * 16;
+              const int g = seg_of(x);
+              *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = v[u];
+            }
+          }
+        }
       }
     }
     if (j + 2 < nchunks) copy(j + 2, s + 2);
@@ -431,6 +472,10 @@ __device__ __forceinline__ void allgather_multi_body(const DevChannel& ch, const
 
 __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
   allgather_multi_body<false>(ch, a, chunk, 0);
+}
+
+__global__ void __launch_bounds__(kAgThinThreads, 5) allgather_multi_thin_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
+  allgather_multi_body<false, kAgThinUnroll>(ch, a, chunk, 0);
 }
 
 __global__ void __launch_bounds__(kThreads) allgather_multi_quiet_kernel(DevChannel ch, AgArgs a, uint32_t chunk, uint32_t ns) {
@@ -702,10 +747,18 @@ AgArgs ag_args(const AgSeg* segs, int nseg) {
 }
 }  // namespace
 
-void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks) {
+void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks, uint32_t chunk_bytes, AgShape shape) {
   const AgArgs a = ag_args(segs, nseg);
   blocks = launch_blocks(blocks, st);  // at most the SMs outside the encoder's (grid_blocks.h)
-  allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
+  if (shape == AgShape::ThinCarve) {
+    static const bool carveout = [] {
+      CUDA_CHECK(cudaFuncSetAttribute((const void*)allgather_multi_thin_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
+      return true;
+    }();
+    (void)carveout;
+  }
+  if (shape != AgShape::Wide) allgather_multi_thin_kernel<<<blocks, kAgThinThreads, 0, st>>>(ch, a, ag_chunk_bytes(ch.cap, chunk_bytes));
+  else allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ag_chunk_bytes(ch.cap, chunk_bytes));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -788,7 +841,7 @@ int load_kernels(double* ms) {
       (const void*)allreduce_bulk_f32_bf16_kernel,    (const void*)allgather_kernel,
       (const void*)allgather_bulk_kernel,             (const void*)reduce_scatter_bulk_kernel<true>,
       (const void*)reduce_scatter_bulk_kernel<false>, (const void*)allgather_multi_kernel,
-      (const void*)allgather_multi_quiet_kernel,      (const void*)alltoall_rows_kernel,
+      (const void*)allgather_multi_quiet_kernel,      (const void*)allgather_multi_thin_kernel, (const void*)alltoall_rows_kernel,
       (const void*)argmax_kernel,
       (const void*)argmax_row_kernel,
 #ifdef DSGB10_COMM_TEST_HOOKS

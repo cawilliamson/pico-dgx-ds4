@@ -4,25 +4,20 @@
 //   bench_vit [--iters N] [n ...]     n = patches (default 1521 3025 9189)
 //   bench_vit --corun [n ...]         a rank's attention and w1 GEMM alone and beside spinning blocks shaped like a waiting
 //                                     all-gather (k_spin's three polls), n default 5625 9189
-//   bench_vit --encode HxW [--blocks K] [--warm W] [--iters N] [--model DIR] [--dump DIR]
-//                                     one whole image (H x W patches; 74x74 = a 1024 x 1024 image = 5,476 patches) through the
-//                                     engine's four RankRuns stepped one after the other on THIS GPU (vit::RankRun, the engine's kernels
-//                                     in the engine's order and shapes, quarter output = 130 gathers; every gather is a device copy, not
-//                                     the ring), timed per phase with events (the phases of the ring test's tables: the compute step that
-//                                     ends in the gather "pixels", "o", "x1", "h", "x2", "g", then the tail after the last gather).
-//                                     K blocks of the tower (default 32; with K < 32 a K-block tower and the tail), W warm-up runs
-//                                     (default 1), N counted runs (default 3), weights of the checkpoint's shapes from a synthetic set
-//                                     or the checkpoint's under --model DIR. The last counted run is inside cudaProfilerStart/Stop
-//                                     (nsys --capture-range=cudaProfilerApi; ncu ignores it unless --profile-from-start off).
-//                                     The output is hashed (FNV-1a 64 over each rank's span quarter, bytes) after every run: the lines
-//                                     "output hash" are what a before/after comparison of two builds reads (same image, weights and blocks:
-//                                     the same hashes mean the same bytes); --dump DIR also writes rank<r>.span.bin.
+// --arena none|device|host|wc|mmap: where the gathered tensors (x, big, y) live: the work area's,
+// cudaMalloc, mapped host, write-combined, or mmap + mlock + cudaHostRegister (the ring slots' kind).
+// bench_vit --encode HxW [--blocks K] [--warm W] [--iters N] [--model DIR] [--dump DIR]
+// one whole image (74x74 = a 1024 x 1024 image) through the engine's four RankRuns stepped one after the
+// other on this GPU, every gather a device copy, timed per phase with events; K blocks of the tower
+// (default 32), W warm-ups (1), N counted runs (3). The last run is inside cudaProfilerStart/Stop. The
+// output is hashed (FNV-1a 64) after every run; --dump DIR writes the spans.
 // Run with the engine stopped. A rank's share + the exchange time of the design (about 1.44 ms a block at
 // n = 3,025) times 32 is the split encode's time.
 #include <cuda_profiler_api.h>
 
 #include <algorithm>
 #include <chrono>
+#include <sys/mman.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +34,41 @@
 using namespace vit;
 
 namespace {
+
+struct Area {
+  void* host = nullptr;
+  void* dev = nullptr;
+  size_t bytes = 0;
+  std::string kind;
+};
+Area area_alloc(const std::string& kind, size_t bytes) {
+  Area a;
+  a.kind = kind, a.bytes = bytes;
+  if (kind == "device") {
+    CUDA_CHECK(cudaMalloc(&a.dev, bytes));
+  } else if (kind == "host" || kind == "wc") {
+    CUDA_CHECK(cudaHostAlloc(&a.host, bytes, kind == "host" ? cudaHostAllocMapped : (cudaHostAllocMapped | cudaHostAllocWriteCombined)));
+    CUDA_CHECK(cudaHostGetDevicePointer(&a.dev, a.host, 0));
+  } else if (kind == "mmap") {
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) die("bench_vit --arena mmap: mmap of %zu bytes failed", bytes);
+    madvise(p, bytes, MADV_HUGEPAGE);
+    if (mlock(p, bytes)) die("bench_vit --arena mmap: mlock of %zu bytes failed (ulimit -l)", bytes);
+    CUDA_CHECK(cudaHostRegister(p, bytes, cudaHostRegisterMapped));
+    a.host = p;
+    CUDA_CHECK(cudaHostGetDevicePointer(&a.dev, p, 0));
+  } else {
+    die("bench_vit --arena %s: none, device, host, wc or mmap", kind.c_str());
+  }
+  return a;
+}
+void area_free(Area& a) {
+  if (a.kind == "device") cudaFree(a.dev);
+  else if (a.kind == "host" || a.kind == "wc") cudaFreeHost(a.host);
+  else if (a.kind == "mmap") cudaHostUnregister(a.host), munlock(a.host, a.bytes), munmap(a.host, a.bytes);
+  a = Area{};
+}
+std::string g_arena = "none";
 
 cudaStream_t st = 0;
 cudaEvent_t e0, e1;
@@ -61,13 +91,32 @@ double time_ms(int iters, F f) {
   return t[t.size() / 2];
 }
 
-bf16* rnd(size_t n, float scale) {
+std::vector<Area> g_areas;
+
+bf16* rnd(size_t n, float scale, bool in_arena = false) {
   std::vector<u16> h(n);
   uint64_t s = 0x2545F4914F6CDD1Dull + n;
   for (auto& x : h) s ^= s << 13, s ^= s >> 7, s ^= s << 17, x = to_bf16(scale * (float)(int32_t)(s >> 32) / 2147483648.0f);
+  if (in_arena && g_arena != "none") {
+    Area a = area_alloc(g_arena, n * 2);
+    if (a.host) std::memcpy(a.host, h.data(), n * 2);
+    else CUDA_CHECK(cudaMemcpy(a.dev, h.data(), n * 2, cudaMemcpyHostToDevice));
+    g_areas.push_back(a);
+    return static_cast<bf16*>(a.dev);
+  }
   bf16* d;
   CUDA_CHECK(cudaMalloc(&d, n * 2));
   CUDA_CHECK(cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice));
+  return d;
+}
+bf16* out_buf(size_t n) {
+  if (g_arena != "none") {
+    Area a = area_alloc(g_arena, n * 2);
+    g_areas.push_back(a);
+    return static_cast<bf16*>(a.dev);
+  }
+  bf16* d;
+  CUDA_CHECK(cudaMalloc(&d, n * 2));
   return d;
 }
 
@@ -198,15 +247,13 @@ struct StepTime {
   double copy_ms;
 };
 
-// One image: vit::run_lockstep's loop (vit_rank.cu) with an event before and after the four ranks' step and after the gather's copies.
-// ev holds 3 events a step. Returns the steps in order; *wall_ms is the host's time from the first step to the last synchronize.
-std::vector<StepTime> encode_run(const DevWeights* dw, const Grid& g, const uint8_t* px, void* const works[kRanks], bf16* const spans[kRanks],
+std::vector<StepTime> encode_run(const DevWeights* dw, const Grid& g, const uint8_t* px, void* const works[kRanks], void* const lands[kRanks], bf16* const spans[kRanks],
                                  cudaStream_t s, const std::vector<cudaEvent_t>& ev, double* wall_ms) {
   std::vector<RankRun> runs;
   runs.reserve(kRanks);
   for (int r = 0; r < kRanks; r++) {
     RankRunConfig c;
-    c.w = &dw[r], c.rank = r, c.grid = g, c.work = works[r];
+    c.w = &dw[r], c.rank = r, c.grid = g, c.work = works[r], c.land = lands ? lands[r] : nullptr;
     c.pixels = r == 0 ? px : nullptr;
     c.span = spans[r], c.quarter_span = true, c.st = s;
     runs.emplace_back(c);
@@ -237,7 +284,7 @@ std::vector<StepTime> encode_run(const DevWeights* dw, const Grid& g, const uint
     for (int src = 0; src < kRanks; src++)
       for (int dst = 0; dst < kRanks; dst++)
         if (dst != src)
-          CUDA_CHECK(cudaMemcpyAsync((char*)gp[dst].buf + src * bb, (char*)gp[src].buf + src * bb, bb, cudaMemcpyDeviceToDevice, s));
+          CUDA_CHECK(cudaMemcpyAsync((char*)gp[dst].buf + src * bb, (char*)gp[src].buf + src * bb, bb, cudaMemcpyDefault, s));
     CUDA_CHECK(cudaEventRecord(ev[k + 2], s));
     k += 3;
   }
@@ -271,10 +318,18 @@ void encode(int nh, int nw, int blocks, int warm, int iters, const std::string& 
   const Weights whole = model.empty() ? make_synthetic(7, blocks) : load_checkpoint(model, blocks);
   DevWeights dw[kRanks];
   void* works[kRanks];
+  void* lands[kRanks] = {};
+  Area land_area[kRanks];
   bf16* spans[kRanks];
+  if (g_arena != "none") std::printf("arena %s: x, big and y (the all-gathers' targets, %zu bytes a rank) in their own %s area\n", g_arena.c_str(), land_bytes(g.patches()),
+                                     g_arena == "device" ? "device-memory" : "host-memory");
   for (int r = 0; r < kRanks; r++) {
     dw[r] = upload(slice_rank(whole, r));
     CUDA_CHECK(cudaMalloc(&works[r], rank_work_bytes(g.patches(), g.merged())));
+    if (g_arena != "none") {
+      land_area[r] = area_alloc(g_arena, land_bytes(g.patches()));
+      lands[r] = land_area[r].dev;
+    }
     CUDA_CHECK(cudaMalloc((void**)&spans[r], (size_t)g.rows() * kSpanQuarter * 2));
   }
   std::vector<uint8_t> hpx((size_t)g.patches() * kPatchK);
@@ -296,7 +351,7 @@ void encode(int nh, int nw, int blocks, int warm, int iters, const std::string& 
     const bool last = i == warm + iters - 1, counted = i >= warm;
     if (last) CUDA_CHECK(cudaProfilerStart());
     double wall;
-    std::vector<StepTime> r = encode_run(dw, g, px, works, spans, s, ev, &wall);
+    std::vector<StepTime> r = encode_run(dw, g, px, works, g_arena == "none" ? nullptr : lands, spans, s, ev, &wall);
     if (last) CUDA_CHECK(cudaProfilerStop());
     uint64_t hsh[kRanks];
     {
@@ -363,7 +418,7 @@ void encode(int nh, int nw, int blocks, int warm, int iters, const std::string& 
   for (auto& e : ev) CUDA_CHECK(cudaEventDestroy(e));
   CUDA_CHECK(cudaStreamDestroy(s));
   cudaFree(px);
-  for (int r = 0; r < kRanks; r++) release(dw[r]), cudaFree(works[r]), cudaFree(spans[r]);
+  for (int r = 0; r < kRanks; r++) release(dw[r]), cudaFree(works[r]), cudaFree(spans[r]), area_free(land_area[r]);
 }
 
 }  // namespace
@@ -387,9 +442,11 @@ int main(int argc, char** argv) {
     else if (a == "--model") model = next();
     else if (a == "--dump") dump = next();
     else if (a == "--pdl") vit::set_pdl(std::atoi(next().c_str()) != 0);
-    else if (a.rfind("--", 0) == 0) die("usage: bench_vit [--iters N] [n ...] | --corun [n ...] | --encode HxW [--blocks K] [--warm W] [--iters N] [--model DIR] [--dump DIR] [--pdl 0|1]");
+    else if (a == "--arena") g_arena = next();
+    else if (a.rfind("--", 0) == 0) die("usage: bench_vit [--iters N] [n ...] | --corun [n ...] | --encode HxW [--blocks K] [--warm W] [--iters N] [--model DIR] [--dump DIR] [--pdl 0|1] [--arena none|device|host|wc|mmap]");
     else ns.push_back(std::atoi(a.c_str()));
   }
+  if (g_arena != "none" && g_arena != "device" && g_arena != "host" && g_arena != "wc" && g_arena != "mmap") die("--arena none, device, host, wc or mmap");
   if (!enc.empty()) {
     int h = 0, w = 0;
     if (std::sscanf(enc.c_str(), "%dx%d", &h, &w) != 2) die("--encode HxW (patches), e.g. 74x74 for a 1024 x 1024 image");
@@ -413,9 +470,8 @@ int main(int argc, char** argv) {
         {"gemm wqkv, whole (3072 x 1024)", 3072, 1024}, {"gemm wo, whole (1024 x 1024)", 1024, 1024},
         {"gemm w1, whole (5632 x 1024)", 5632, 1024}, {"gemm w2, whole (1024 x 2816)", 1024, 2816}};
     bf16* x = rnd((size_t)n * 3072, 1.0f);
-    bf16* big = rnd((size_t)n * 5632, 1.0f);
-    bf16* out;
-    CUDA_CHECK(cudaMalloc(&out, (size_t)n * 5632 * 2));
+    bf16* big = rnd((size_t)n * 5632, 1.0f, true);
+    bf16* out = out_buf((size_t)n * 5632);
     double rank_block = 0, whole_block = 0;
     double t_mm[8];
     for (int i = 0; i < 8; i++) {
@@ -453,7 +509,10 @@ int main(int argc, char** argv) {
     whole_block = 2 * t_norm + t_mm[4] + t_rope16 + t_a16 + t_mm[5] + t_add + t_mm[6] + t_swi + t_mm[7] + t_add;
     std::printf("  a rank's share of one block        %8.3f ms   x32 = %7.1f ms\n", rank_block, 32 * rank_block);
     std::printf("  one block on one GPU, unsplit      %8.3f ms   x32 = %7.1f ms\n", whole_block, 32 * whole_block);
-    cudaFree(x), cudaFree(big), cudaFree(out), cudaFree(w), cudaFree(cs);
+    cudaFree(x), cudaFree(w), cudaFree(cs);
+    if (g_arena == "none") cudaFree(big), cudaFree(out);
+    for (Area& a : g_areas) area_free(a);
+    g_areas.clear();
   }
   return 0;
 }

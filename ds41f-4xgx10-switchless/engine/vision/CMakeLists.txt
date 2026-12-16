@@ -1,7 +1,7 @@
 # The image encoder (docs/vision.md): host side (weights, slices), kernels, the unsplit and four-rank runs.
 find_package(CUDAToolkit REQUIRED)
 
-add_library(vit_host STATIC vit_weights.cpp vit_file.cpp)
+add_library(vit_host STATIC vit_weights.cpp vit_file.cpp vit_chunk.cpp)
 target_include_directories(vit_host PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(vit_host PUBLIC dsw_host dsw_loader)
 
@@ -29,10 +29,14 @@ add_executable(vit_host_test tests/vit_host_test.cpp)
 target_compile_options(vit_host_test PRIVATE -ffp-contract=off)
 target_link_libraries(vit_host_test PRIVATE vit_host)
 
+# host only (the CUDA headers, no GPU): the row-chunk plan, schedule, layout and model
+add_executable(vit_chunk_test tests/vit_chunk_test.cpp)
+target_link_libraries(vit_chunk_test PRIVATE vit_host CUDA::cudart_static)
+
 # GPU: every kernel and the tower, split against unsplit in bytes; the deliberately wrong builds must differ
 add_executable(vit_test tests/vit_test.cu)
 target_compile_options(vit_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
-target_link_libraries(vit_test PRIVATE vit_kernels)
+target_link_libraries(vit_test PRIVATE vit_kernels cuda)
 
 # GPU: vit::gemm and vit::attention against the earlier kernels (tests/vit_legacy.cuh), in bytes; one GPU
 add_executable(vit_bits_test tests/vit_bits_test.cu)

@@ -53,6 +53,11 @@ using OverlapGather = std::function<void(int image, int index, const GatherPoint
 // `blocks`), given to the gather by the caller. Blocks of 256 or 512 threads (so that a gather block fits on an SM beside three
 // attention blocks) measured no better at the large sizes and worse at 32 and 48 blocks.
 constexpr int kOverlapLead = 2;
+// The most row chunks one image may have in the driver: the
+// waits of a chunked image name a gather at most one
+// chunk-count back, and a slot's event ring holds this many
+// gathers. The engine uses 1 or 2, the tests up to 8.
+constexpr int kOverlapMaxChunks = 16;
 constexpr int kOverlapGatherBlocks = 8;
 
 struct OverlapSetup {
@@ -90,6 +95,13 @@ struct OverlapSetup {
   // checks b1.
   std::function<void(int image, int slot, cudaStream_t st)> on_image_done;
   std::vector<int>* slot_of = nullptr;  // out: the slot each image ran in, by image (its work area: work[slot] where not named)
+  // The launch window (vit_chunk.h): > 0: the host queues the step
+  // of gather p only once gather p - launch_window has
+  // landed (an event on comm, waited for on the host: the
+  // worker's thread only, never the engine's main thread).
+  // 0: off (in place). Nothing the ranks agree on: a wait on this rank's own gather.
+  int launch_window = 0;
+  int* max_outstanding = nullptr;
 };
 
 // Runs the images of the sequence, two in flight. Queues work only: it begins after what is already queued on `comm`

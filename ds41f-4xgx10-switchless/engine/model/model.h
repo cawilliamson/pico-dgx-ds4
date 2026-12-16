@@ -371,6 +371,7 @@ class Model {
   // images' collectives go over `ring` (a ring of their own: never interleaved with decode's). False, with the reason printed, when
   // the driver gives no green context: the engine then encodes every image in place.
   bool vision_beside_start(int sms, comm::Ring& ring);
+  static bool vision_gather_today();
   int vision_beside_sms() const;  // the SMs it has; 0: off
   const std::atomic<double>* vision_job_clock() const;  // the worker's job start (0: idle): the watchdog's unit deadline
   pthread_t vision_worker_thread();                     // its thread, whose stack the watchdog asks for

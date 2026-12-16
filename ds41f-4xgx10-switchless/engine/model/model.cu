@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "attn/launch.h"
+#include "common/stream_prio.h"
 #include "common/alloc_seal.h"
 #include "model/exact_rule.h"
 #include "model/impl.h"
@@ -294,11 +295,15 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 #ifdef DSGB10_TEST_FAULTS
   tenants.add(15, lend::kKindDevice, lend::kOnDemand);  // the dummy block of the hand-over's GPU test
 #endif
-  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
-  // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
+  // the main stream is one level above the least priority, where the image encoder's streams are; the side
+  // streams' small kernels go ahead of its queued GEMV CTAs (common/stream_prio.h)
   int pri_lo = 0, pri_hi = 0;
   CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi));
+  const streamprio::Prios sp = streamprio::stream_prios(pri_lo, pri_hi);
+  CUDA_CHECK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, sp.main));
+  if (rank == 0)
+    std::printf("model: stream priorities: the device's range is [%d, %d] (least, greatest); the encoder %d, the main stream %d%s, the side streams %d\n", pri_lo, pri_hi, sp.encoder, sp.main,
+                sp.above() ? " (above the encoder)" : " (NO level above the encoder: it cannot yield to decode)", sp.side);
   CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sr, cudaStreamNonBlocking, pri_hi));

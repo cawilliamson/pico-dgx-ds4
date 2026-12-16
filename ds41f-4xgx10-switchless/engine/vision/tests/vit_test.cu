@@ -1,5 +1,6 @@
 // The image encoder on the GPU: every kernel and the tower, four ranks against the unsplit run, in bytes.
-//   vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW ...]
+//   vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--chunks]
+//            [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW ...]
 // With no selection it runs the eight parts kernels, tower, repeat, lockstep (a rank's phase machine, vit::RankRun,
 // stepped four at a time on this one GPU), pair, quarter, hooks and wrong. The weights are the checkpoint's under --model DIR, else a
 // reproducible random set. --blocks N runs the first N blocks only (default 4; 32 is the whole tower).
@@ -30,7 +31,9 @@
 #include <vector>
 
 #include "common/check.h"
+#include "kernels/tests/ctx_probe.h"
 #include "vision/vit.h"
+#include "vision/vit_chunk.h"
 #include "vision/vit_overlap.h"
 #include "vision/vit_rank.h"
 #include "vision/vit_ref.h"
@@ -510,7 +513,7 @@ void test_tower(Setup& S, const std::vector<std::pair<int, int>>& grids) {
 // The same image through four RankRuns stepped in lockstep. ranges: each [b0, b1) in turn (b1 < 0: through the last
 // block), a new set of RankRuns for each, with every buffer but x and the rotary table poisoned between two calls.
 Result run_lock(Setup& S, int nh, int nw, Wrong wrong, uint64_t seed, const std::vector<std::pair<int, int>>& ranges,
-                int skip_gather = -1, int* gathers = nullptr) {
+                int skip_gather = -1, int* gathers = nullptr, int chunks = 1, void* const* lands = nullptr) {
   const Grid gr = make_grid(nh, nw);
   const std::vector<uint8_t> px = noise_image(nh, nw, seed);
   uint8_t* dpx = dev(px);
@@ -531,7 +534,8 @@ Result run_lock(Setup& S, int nh, int nw, Wrong wrong, uint64_t seed, const std:
     if (k)
       for (auto& w : works) RankRun::poison_all_but_state(w, gr, st);
     LockstepOpts o;
-    o.b0 = ranges[k].first, o.b1 = ranges[k].second, o.skip_gather = skip_gather, o.trace = &res.trace, o.gathers = gathers;
+    o.b0 = ranges[k].first, o.b1 = ranges[k].second, o.skip_gather = skip_gather, o.trace = &res.trace, o.gathers = gathers, o.chunks = chunks;
+    o.lands = lands;
     run_lockstep(use, img, works, span, wrong, o, st);
   }
   if (wrong != Wrong::None)
@@ -685,6 +689,7 @@ struct PairImg {
 };
 
 struct PairRun {
+  unsigned green_sms = 0;
   std::vector<Result> res;                    // each image's four span copies (ranks 0..3)
   std::vector<std::pair<int, int>> order;     // (image, index) of every gather, in issue order
 };
@@ -693,8 +698,15 @@ struct PairRun {
 // (run_lockstep's) on one comm stream. swap_rank1: images 0 and 1 (equal grids) exchange their rank-1 runs, which is
 // what the ring does when rank 1 alone takes the two images' turns the other way round: its contributions go to the
 // other image's collectives, so ranks 0, 2 and 3 compute image 0 with rank 1's run of image 1 (the control).
+__global__ void k_hold(long long cycles) {
+  const long long t0 = clock64();
+  while (clock64() - t0 < cycles) {
+  }
+}
+
 PairRun run_pair(Setup& S, const std::vector<PairImg>& ims, int in_flight, bool swap_turns = false, bool swap_rank1 = false,
-                 bool quarter = false, int lead = 0, const std::string& pattern = "") {
+                 bool quarter = false, int lead = 0, const std::string& pattern = "", int chunks = 1, Wrong wrong = Wrong::None,
+                 int delay_us = 0, int window = 0, int* outstanding = nullptr, bool green = false) {
   const int nimg = (int)ims.size();
   int maxp = 0, maxm = 0;
   for (const PairImg& im : ims) {
@@ -703,10 +715,21 @@ PairRun run_pair(Setup& S, const std::vector<PairImg>& ims, int in_flight, bool 
   }
   cudaStream_t cs[2], comm;
   for (auto& s : cs) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&comm, cudaStreamNonBlocking));
+  PairRun out;
+  if (green) {
+    CUstream gs = nullptr;
+    CUcontext gctx = nullptr;
+    unsigned got = 0;
+    if (!ctxprobe::green_stream(8, &gs, &gctx, &got)) die("vit_test --green: no green context");
+    comm = (cudaStream_t)gs, out.green_sms = got;
+  } else {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&comm, cudaStreamNonBlocking));
+  }
   OverlapSetup su;
   su.compute[0] = cs[0], su.compute[1] = cs[1], su.comm = comm, su.in_flight = in_flight, su.swap_turns = swap_turns;
   su.lead = lead, su.pattern = pattern;
+  su.launch_window = window, su.max_outstanding = outstanding;
+  if (outstanding) *outstanding = -1;
   std::vector<void*> owned;
   for (int k = 0; k < 2; k++)
     for (int r = 0; r < 4; r++) {
@@ -743,18 +766,18 @@ PairRun run_pair(Setup& S, const std::vector<PairImg>& ims, int in_flight, bool 
       RankRunConfig c;
       c.w = &S.dr[r], c.rank = r, c.grid = gr, c.work = own[r];
       c.pixels = r == 0 ? dpx[i] : nullptr;
-      c.span = spans[i][r], c.b0 = im.b0, c.b1 = im.b1, c.quarter_span = quarter;
+      c.span = spans[i][r], c.b0 = im.b0, c.b1 = im.b1, c.quarter_span = quarter, c.chunks = chunks, c.wrong = wrong;
       images[i].runs.push_back(c);
     }
   }
   if (swap_rank1) std::swap(images[0].runs[1], images[1].runs[1]);
   CUDA_CHECK(cudaDeviceSynchronize());  // the set-up ran on the legacy stream, which the run's non-blocking streams do not wait for
-  PairRun out;
   su.order = &out.order;
   run_overlapped(
       images,
-      [](int, int, const GatherPoint* gp, int nruns, cudaStream_t cst) {
+      [delay_us](int, int, const GatherPoint* gp, int nruns, cudaStream_t cst) {
         const size_t bb = gp[0].block_bytes;
+        if (delay_us > 0) k_hold<<<1, 1, 0, cst>>>((long long)delay_us * 2500);
         for (int src = 0; src < nruns; src++)
           for (int dst = 0; dst < nruns; dst++)
             if (dst != src)
@@ -773,7 +796,7 @@ PairRun run_pair(Setup& S, const std::vector<PairImg>& ims, int in_flight, bool 
   }
   for (void* w : owned) cudaFree(w);
   for (auto& s : cs) CUDA_CHECK(cudaStreamDestroy(s));
-  CUDA_CHECK(cudaStreamDestroy(comm));
+  if (!green) CUDA_CHECK(cudaStreamDestroy(comm));
   return out;
 }
 
@@ -1223,8 +1246,151 @@ void test_guards(Setup& S) {
 
 }  // namespace
 
+void test_chunks(Setup& S) {
+  const int nb = (int)S.whole.blocks.size();
+  struct G {
+    int nh, nw, chunks;
+  };
+  const G cases[] = {{16, 16, 2}, {39, 39, 2}, {39, 39, 3}, {55, 55, 2}, {49, 65, 4}, {3, 3063, 2}};
+  for (const G& g : cases) {
+    const uint64_t seed = 100 + g.nh;
+    const int C = chunk_plan(g.nh * g.nw, g.chunks).chunks();
+    const std::string tag = "chunks " + std::to_string(g.nh) + "x" + std::to_string(g.nw) + " in " + std::to_string(C) + " (" + std::to_string(nb) + " blocks)";
+    const Result ref = run_one(S, g.nh, g.nw, true, Wrong::None, seed);
+    int gathers = 0;
+    const Result a = run_lock(S, g.nh, g.nw, Wrong::None, seed, {{0, -1}}, -1, &gathers, g.chunks);
+    expect(spans_equal(a, ref), tag + ": the four RankRuns' span rows through the copy gathers equal run_split's, bytes, every rank");
+    expect(a.trace == ref.trace && a.trace.size() == (size_t)nb, tag + ": x after every block (the chunks' digests summed) equals run_split's");
+    expect(gathers == RankRun::gather_count(0, -1, nb, false, C) && gathers == 1 + 4 * C * nb + 2,
+           tag + ": " + std::to_string(gathers) + " gathers (1 pixel + 4 x " + std::to_string(C) + " a block + 2 aligner)");
+    if (nb >= 2) {
+      const int k = nb / 2;
+      const Result b = run_lock(S, g.nh, g.nw, Wrong::None, seed, {{0, k}, {k, -1}}, -1, nullptr, g.chunks);
+      expect(spans_equal(b, ref) && b.trace == ref.trace,
+             tag + ": blocks [0, " + std::to_string(k) + ") then [" + std::to_string(k) + ", " + std::to_string(nb) + ") with all but x and the rotary table poisoned between: run_split's bytes");
+    }
+    std::vector<PairImg> one{{g.nh, g.nw, seed}};
+    const PairRun p = run_pair(S, one, 1, false, false, false, 0, "", g.chunks);
+    bool seq = (int)p.order.size() == gathers;
+    for (size_t j = 0; j < p.order.size(); j++) seq &= p.order[j] == std::make_pair(0, (int)j);
+    expect(spans_equal(p.res[0], ref) && seq, tag + ": through run_overlapped, one image in flight (two streams, the waits): run_split's bytes, the gathers in the schedule's order");
+    const PairRun q = run_pair(S, one, 1, false, false, false, 0, "", g.chunks, Wrong::None, 1500);
+    expect(spans_equal(q.res[0], ref), tag + ": the same with every gather landing 1.5 ms late: run_split's bytes (the waits hold)");
+    if (C == 2 && g.nh == 39) {
+      const PairRun r2 = run_pair(S, {{g.nh, g.nw, seed}, {55, 55, 203}}, 2, false, false, false, 2, "", g.chunks);
+      expect(spans_equal(r2.res[0], ref) && spans_equal(r2.res[1], run_one(S, 55, 55, true, Wrong::None, 203)),
+             tag + " + 55x55 chunked, two in flight (lead 2 phases): each image's span equal to the image alone's");
+      const PairRun qp = run_pair(S, one, 1, false, false, true, 0, "", g.chunks);
+      const int in_order[4] = {0, 1, 2, 3};
+      expect(join_quarters(qp.res[0].span, make_grid(g.nh, g.nw).rows(), in_order) == run_one(S, g.nh, g.nw, false, Wrong::None, seed).span[0],
+             tag + ", quarter output through the driver: the four quarters side by side equal the unsplit span");
+    }
+    if (g.nh == 16 || (g.nh == 39 && g.chunks == 2)) {
+      const std::string base = tag + ": ";
+      for (int skip : {3, 5}) {
+        const Result d = run_lock(S, g.nh, g.nw, Wrong::None, seed, {{0, -1}}, skip, nullptr, g.chunks);
+        expect(!spans_equal(d, ref), base + "a driver that skips gather " + std::to_string(skip) + " (a chunk's gather) gives other bytes (control)");
+      }
+      if (g.nh == 16) {
+        const Result o = run_lock(S, g.nh, g.nw, Wrong::ChunkOrder, seed, {{0, -1}}, -1, nullptr, g.chunks);
+        expect(!spans_equal(o, ref), base + "rank 1 issuing o(1) before o(0) gives other bytes (control: the order is part of the bytes)");
+      }
+      const PairRun nw = run_pair(S, one, 1, false, false, false, 0, "", g.chunks, Wrong::ChunkNoWait, 1500);
+      expect(!spans_equal(nw.res[0], ref), base + "units queued without their waits, under a gather landing 1.5 ms late, give other bytes (control: the waits are needed)");
+    }
+  }
+}
+
+void test_land(Setup& S) {
+  struct G {
+    int nh, nw, chunks;
+  };
+  const G cases[] = {{16, 16, 1}, {39, 39, 1}, {39, 39, 2}, {49, 65, 2}};
+  for (const G& g : cases) {
+    const uint64_t seed = 300 + g.nh;
+    const Grid gr = make_grid(g.nh, g.nw);
+    const std::string tag = "land " + std::to_string(g.nh) + "x" + std::to_string(g.nw) + " in " + std::to_string(g.chunks) + " chunk(s)";
+    const Result ref = run_lock(S, g.nh, g.nw, Wrong::None, seed, {{0, -1}}, -1, nullptr, g.chunks);
+    const size_t bytes = land_bytes(gr.patches());
+    for (const char* flavour : {"device", "host", "host-wc"}) {
+      void* hosts[4];
+      void* lands[4];
+      const bool dev_mem = std::string(flavour) == "device";
+      for (int i = 0; i < 4; i++) {
+        if (dev_mem) {
+          CUDA_CHECK(cudaMalloc(&lands[i], bytes));
+          CUDA_CHECK(cudaMemset(lands[i], 0xFF, bytes));
+          hosts[i] = nullptr;
+        } else {
+          CUDA_CHECK(cudaHostAlloc(&hosts[i], bytes, std::string(flavour) == "host" ? cudaHostAllocMapped : (cudaHostAllocMapped | cudaHostAllocWriteCombined)));
+          CUDA_CHECK(cudaHostGetDevicePointer(&lands[i], hosts[i], 0));
+          std::memset(hosts[i], 0xFF, bytes);
+        }
+      }
+      const Result r = run_lock(S, g.nh, g.nw, Wrong::None, seed, {{0, -1}}, -1, nullptr, g.chunks, lands);
+      expect(spans_equal(r, ref) && r.trace.empty() == ref.trace.empty(), tag + ", x / big / y in " + flavour + " memory: the four ranks' spans equal the work area's, bytes");
+      std::vector<uint8_t> h(bytes);
+      if (dev_mem) CUDA_CHECK(cudaMemcpy(h.data(), lands[0], bytes, cudaMemcpyDeviceToHost));
+      else std::memcpy(h.data(), hosts[0], bytes);
+      size_t poison = 0;
+      for (uint8_t b : h) poison += b == 0xFF;
+      expect(poison < bytes / 2, tag + ", " + flavour + ": the land area was written by the run (control: a run that ignored it would leave it poison, " + std::to_string(poison) + " of " + std::to_string(bytes) + " bytes are 0xFF)");
+      for (int i = 0; i < 4; i++) {
+        if (dev_mem) cudaFree(lands[i]);
+        else cudaFreeHost(hosts[i]);
+      }
+    }
+  }
+}
+
+void test_green(Setup& S) {
+  struct G {
+    int nh, nw, in_flight, chunks;
+  };
+  const G cases[] = {{16, 16, 1, 2}, {39, 39, 1, 2}, {39, 39, 2, 1}};
+  for (const G& g : cases) {
+    const std::vector<PairImg> ims = g.in_flight == 2 ? std::vector<PairImg>{{g.nh, g.nw, 11}, {g.nh, g.nw, 12}} : std::vector<PairImg>{{g.nh, g.nw, 11}};
+    const std::string tag = "green " + std::to_string(g.nh) + "x" + std::to_string(g.nw) + ", " + std::to_string(ims.size()) + " image(s), " + std::to_string(g.chunks) + " chunk(s)";
+    const PairRun base = run_pair(S, ims, g.in_flight, false, false, false, 0, "", g.chunks);
+    const PairRun late = run_pair(S, ims, g.in_flight, false, false, false, 0, "", g.chunks, Wrong::None, 1500, 0, nullptr, true);
+    bool eq = base.res.size() == late.res.size();
+    for (size_t i = 0; eq && i < base.res.size(); i++)
+      for (int r = 0; r < 4; r++) eq &= base.res[i].span[r] == late.res[i].span[r];
+    expect(late.green_sms > 0, tag + ": the gathers ran on a green stream (" + std::to_string(late.green_sms) + " SMs)");
+    expect(eq, tag + ": gathers 1.5 ms late on the green stream, compute on primary streams with PDL: every span equal to the run without the delay");
+    if (g.chunks > 1) {
+      const PairRun nw = run_pair(S, ims, g.in_flight, false, false, false, 0, "", g.chunks, Wrong::ChunkNoWait, 1500, 0, nullptr, true);
+      bool same = true;
+      for (size_t i = 0; i < base.res.size(); i++)
+        for (int r = 0; r < 4; r++) same &= base.res[i].span[r] == nw.res[i].span[r];
+      expect(!same, tag + ": control, the units queued without their waits under late green gathers give other bytes (the instrument sees a missing wait across contexts)");
+    }
+  }
+}
+
+void test_window(Setup& S) {
+  struct G {
+    int nh, nw, in_flight, chunks;
+  };
+  const G cases[] = {{16, 16, 1, 2}, {39, 39, 1, 2}, {39, 39, 2, 1}};
+  for (const G& g : cases) {
+    const std::vector<PairImg> ims = g.in_flight == 2 ? std::vector<PairImg>{{g.nh, g.nw, 11}, {g.nh, g.nw, 12}} : std::vector<PairImg>{{g.nh, g.nw, 11}};
+    const std::string tag = "window " + std::to_string(g.nh) + "x" + std::to_string(g.nw) + ", " + std::to_string(ims.size()) + " image(s), " + std::to_string(g.chunks) + " chunk(s)";
+    int free_run = -1, win = -1;
+    const PairRun base = run_pair(S, ims, g.in_flight, false, false, false, 0, "", g.chunks, Wrong::None, 1500, 0, &free_run);
+    const int W = 4;
+    const PairRun w = run_pair(S, ims, g.in_flight, false, false, false, 0, "", g.chunks, Wrong::None, 1500, W, &win);
+    bool eq = base.res.size() == w.res.size() && base.order == w.order;
+    for (size_t i = 0; eq && i < base.res.size(); i++)
+      for (int r = 0; r < 4; r++) eq &= base.res[i].span[r] == w.res[i].span[r];
+    expect(eq, tag + ": the same bytes and the same gather order with a window of " + std::to_string(W));
+    expect(win >= 1 && win <= W, tag + ": with a window of " + std::to_string(W) + " at most " + std::to_string(W) + " gathers are queued and not landed (the most seen: " + std::to_string(win) + ")");
+    expect(free_run > W, tag + ": control, no window, gathers landing 1.5 ms late: the host runs ahead of them (the most queued and not landed: " + std::to_string(free_run) + ")");
+  }
+}
+
 int main(int argc, char** argv) {
-  bool kernels = false, tower = false, repeat = false, lockstep = false, pair = false, quarter = false, hooks = false;
+  bool kernels = false, tower = false, repeat = false, lockstep = false, pair = false, quarter = false, hooks = false, chunks = false, land = false, window = false, green = false;
   std::vector<Wrong> wrong;
   std::string model;
   int blocks = 4;
@@ -1242,6 +1408,11 @@ int main(int argc, char** argv) {
     else if (a == "--pair") pair = true;
     else if (a == "--quarter") quarter = true;
     else if (a == "--hooks") hooks = true;
+    else if (a == "--chunks") chunks = true;
+    else if (a == "--land") land = true;
+    else if (a == "--window") window = true;
+    else if (a == "--green") green = true;
+    else if (a == "--pdl") vit::set_pdl(std::atoi(next().c_str()) != 0);
     else if (a == "--model") model = next();
     else if (a == "--blocks") blocks = std::atoi(next().c_str());
     else if (a == "--grid") {
@@ -1257,14 +1428,14 @@ int main(int argc, char** argv) {
           if (v == name_of(w)) wrong.push_back(w), found = true;
         if (!found) die("unknown wrong build %s", v.c_str());
       }
-    } else die("usage: vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW]");
+    } else die("usage: vit_test [--kernels] [--tower] [--repeat] [--lockstep] [--pair] [--quarter] [--hooks] [--chunks] [--land] [--window] [--green] [--pdl 0|1] [--wrong NAME|all] [--model DIR] [--blocks N] [--grid HxW]");
   }
-  if (!kernels && !tower && !repeat && !lockstep && !pair && !quarter && !hooks && wrong.empty())
-    kernels = tower = repeat = lockstep = pair = quarter = hooks = true, wrong = all_wrong();
+  if (!kernels && !tower && !repeat && !lockstep && !pair && !quarter && !hooks && !chunks && !land && !window && !green && wrong.empty())
+    kernels = tower = repeat = lockstep = pair = quarter = hooks = chunks = land = window = green = true, wrong = all_wrong();
   if (grids.empty()) grids = {{39, 39}, {49, 65}, {55, 55}, {3, 3063}};
   CUDA_CHECK(cudaSetDevice(0));
   if (kernels) test_gemm(), test_attention(), test_norm_pointwise(), test_rope(), test_copies();
-  if (tower || repeat || lockstep || pair || quarter || hooks || !wrong.empty()) {
+  if (tower || repeat || lockstep || pair || quarter || hooks || chunks || land || window || green || !wrong.empty()) {
     Setup S(model, blocks);
     if (tower) test_tower(S, grids);
     if (repeat) test_repeat(S, 39, 39);
@@ -1272,6 +1443,10 @@ int main(int argc, char** argv) {
     if (pair) test_pair(S), test_guards(S);
     if (quarter) test_quarter(S);
     if (hooks) test_hooks(S);
+    if (chunks) test_chunks(S);
+    if (land) test_land(S);
+    if (window) test_window(S);
+    if (green) test_green(S);
     if (!wrong.empty()) test_wrong(S, wrong, 49, 65);
   }
   std::printf("%s\n", fails ? "FAILED" : "all ok");

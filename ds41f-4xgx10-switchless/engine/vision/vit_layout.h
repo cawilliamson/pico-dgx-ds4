@@ -32,6 +32,18 @@ struct Split {
   }
 };
 
+// The three gathered tensors of the split run (x, big, y) in an area of their own: for a caller that puts
+// them where the NIC can reach them (registered host memory) or measures what that costs (bench_vit
+// --arena). RankRunConfig::land; the work area's own x, big and y are then unused.
+struct Land {
+  size_t x, big, y, total;
+  explicit Land(int n) {
+    Arena a;
+    x = a.take((size_t)n * 1024), big = a.take((size_t)n * 2816), y = a.take((size_t)n * 1408);
+    total = a.off;
+  }
+};
+
 template <class T>
 T* ptr(void* base, size_t off) {
   return reinterpret_cast<T*>(static_cast<char*>(base) + off);

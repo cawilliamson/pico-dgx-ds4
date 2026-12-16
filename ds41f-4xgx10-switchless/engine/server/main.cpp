@@ -249,6 +249,7 @@
 #include "model/row_attn_rule.h"
 #include "server/bounds.h"
 #include "server/node_stats.h"
+#include "server/start_vote.h"
 #include "server/cmd.h"
 #include "server/golden.h"
 #include "server/ids_file.h"
@@ -1126,17 +1127,23 @@ int main(int argc, char** argv) {
       if (!comm::beside_sms_ok(sms_all, a.vit_beside_sms))
         refuse_start("the start is refused: --vit-beside-sms %d leaves %d of the GPU's %d SMs for decode, whose fixed collectives need %d: "
                      "at most %d", a.vit_beside_sms, sms_all - a.vit_beside_sms, sms_all, comm::kMainFixedGrid, comm::beside_sms_max(sms_all));
-      const uint64_t ok = m.vision_beside_start(a.vit_beside_sms, *vring) ? 1 : 0;
+      // ONE rendezvous after every rank-local decision of the start
+      // (start_vote.h): bit 0 = encoder started, bit 1 = today
+      const uint64_t ok = startvote::word(m.vision_beside_start(a.vit_beside_sms, *vring), model::Model::vision_gather_today());
       uint64_t all[comm::kRanks];
       ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);
-      if (!(all[0] && all[1] && all[2] && all[3])) {
+      const startvote::Verdict verdict = startvote::decide(all);
+      if (verdict != startvote::Verdict::Ok) {
         m.vision_beside_off(ring);
+        if (verdict == startvote::Verdict::GatherMismatch)
+          refuse_start("the start is refused: DSGB10_VIT_GATHER differs between the ranks (today on ranks %d %d %d %d): the same setting on all four",
+                       (int)((all[0] >> 1) & 1), (int)((all[1] >> 1) & 1), (int)((all[2] >> 1) & 1), (int)((all[3] >> 1) & 1));
         if (!images_any_mode)  // no green context on some rank: images would be encoded in place, a mode not served
           refuse_start("the start is refused: the image encoder beside decode could not start on every rank (green contexts %llu %llu %llu %llu), "
-                       "and images are served only with it", (unsigned long long)all[0], (unsigned long long)all[1], (unsigned long long)all[2],
-                       (unsigned long long)all[3]);
+                       "and images are served only with it", (unsigned long long)(all[0] & 1), (unsigned long long)(all[1] & 1), (unsigned long long)(all[2] & 1),
+                       (unsigned long long)(all[3] & 1));
         std::printf("rank %d: image encoder beside decode: off (green contexts on ranks 0-3: %llu %llu %llu %llu): images are encoded in place\n",
-                    a.rank, (unsigned long long)all[0], (unsigned long long)all[1], (unsigned long long)all[2], (unsigned long long)all[3]);
+                    a.rank, (unsigned long long)(all[0] & 1), (unsigned long long)(all[1] & 1), (unsigned long long)(all[2] & 1), (unsigned long long)(all[3] & 1));
       }
     }
     std::printf("rank %d: vision encoder: %.1f MiB of pinned staging for pixels; work area to take from the pool: %llu MiB\n", a.rank,

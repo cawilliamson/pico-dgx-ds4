@@ -24,6 +24,8 @@ constexpr int kBlocks = 32;  // the tower's blocks; a range of blocks costs its 
 // The time of an image on the four ranks over the fabric: k x blocks / 32 x (a + b n + c n^2) ms for n patches. The constants are
 // the fit to five measured image sizes (32 blocks, engine stopped); k starts at 1 and follows
 // the measured pieces (observe), as the interleaver's Cost::k does.
+// NOTE: this prices an image at its UNCHUNKED in-place time. A lone image now runs in two row chunks (9-19
+// % faster at 5,476 patches and up), so a unit sized by this is on the safe side.
 struct EncCost {
   static constexpr double kA = 4.24, kB = 0.021823, kC = 8.192e-7;
   double k = 1.0;

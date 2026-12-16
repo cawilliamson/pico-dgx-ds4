@@ -365,13 +365,10 @@ __device__ __forceinline__ float ex2_ftz(float x) {
 // Scores are fp32; p = 2^(s - m) with a running maximum m; the row sum l and the output are rescaled by
 // 2^(m_old - m_new) per tile; p is rounded to bf16 for the value product and the output is o / l.
 //
-// The key and value tiles, [64 keys][64 columns] of the head, are copied by cp.async (zero-filled past the last key) into two buffers:
-// tile t + 1 is on its way while tile t is computed, and there is one barrier a tile. Both are row-major with 128-byte rows, the
-// 16-byte chunk c of row r stored at chunk c ^ (r & 7): a warp's cp.async writes (4 rows x 8 chunks) and ldmatrix's reads (8 rows of one
-// chunk column) each touch 32 different banks. K's fragments (the B operand of S = Q K^T) come from ldmatrix as stored, V's (the B
-// operand of O += P V, which wants the keys along its k) from ldmatrix.trans: the registers are the ones the former 32-bit shared loads
-// of a transposed copy of V gave, so every product and its order are unchanged.
-__global__ void __launch_bounds__(kAThreads) k_attn(const bf16* q, int ldq, const bf16* k, int ldk, const bf16* v, int ldv, bf16* o, int ldo, int n) {
+// K and V tiles [64 keys][64 columns] are copied by cp.async into two buffers, swizzled like the GEMM
+// stages. K's fragments come from ldmatrix, V's (keys along k) from ldmatrix.trans; tile t + 1 loads
+// while tile t is computed.
+__global__ void __launch_bounds__(kAThreads) k_attn(const bf16* q, int ldq, const bf16* k, int ldk, const bf16* v, int ldv, bf16* o, int ldo, int nq, int n) {
   __shared__ __align__(128) uint8_t tiles[2][2][kAK * 128];  // [buffer][0: K, 1: V]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   pdl_wait();  // q, k and v are the output of the kernel before (programmatic dependent launch; a no-op in a plain launch)
@@ -382,10 +379,10 @@ __global__ void __launch_bounds__(kAThreads) k_attn(const bf16* q, int ldq, cons
 #pragma unroll
   for (int ks_ = 0; ks_ < 4; ks_++) {
     const int c = head * 64 + ks_ * 16 + 2 * t;
-    qa[ks_][0] = r0 < n ? *reinterpret_cast<const uint32_t*>(q + (size_t)r0 * ldq + c) : 0u;
-    qa[ks_][1] = r1 < n ? *reinterpret_cast<const uint32_t*>(q + (size_t)r1 * ldq + c) : 0u;
-    qa[ks_][2] = r0 < n ? *reinterpret_cast<const uint32_t*>(q + (size_t)r0 * ldq + c + 8) : 0u;
-    qa[ks_][3] = r1 < n ? *reinterpret_cast<const uint32_t*>(q + (size_t)r1 * ldq + c + 8) : 0u;
+    qa[ks_][0] = r0 < nq ? *reinterpret_cast<const uint32_t*>(q + (size_t)r0 * ldq + c) : 0u;
+    qa[ks_][1] = r1 < nq ? *reinterpret_cast<const uint32_t*>(q + (size_t)r1 * ldq + c) : 0u;
+    qa[ks_][2] = r0 < nq ? *reinterpret_cast<const uint32_t*>(q + (size_t)r0 * ldq + c + 8) : 0u;
+    qa[ks_][3] = r1 < nq ? *reinterpret_cast<const uint32_t*>(q + (size_t)r1 * ldq + c + 8) : 0u;
   }
   float oacc[8][4];
 #pragma unroll
@@ -516,8 +513,8 @@ __global__ void __launch_bounds__(kAThreads) k_attn(const bf16* q, int ldq, cons
 #pragma unroll
   for (int d = 0; d < 8; d++) {
     const int c = head * 64 + d * 8 + 2 * t;
-    if (r0 < n) *reinterpret_cast<uint32_t*>(o + (size_t)r0 * ldo + c) = pack2(oacc[d][0] / l0, oacc[d][1] / l0);
-    if (r1 < n) *reinterpret_cast<uint32_t*>(o + (size_t)r1 * ldo + c) = pack2(oacc[d][2] / l1, oacc[d][3] / l1);
+    if (r0 < nq) *reinterpret_cast<uint32_t*>(o + (size_t)r0 * ldo + c) = pack2(oacc[d][0] / l0, oacc[d][1] / l0);
+    if (r1 < nq) *reinterpret_cast<uint32_t*>(o + (size_t)r1 * ldo + c) = pack2(oacc[d][2] / l1, oacc[d][3] / l1);
   }
 }
 
@@ -698,13 +695,13 @@ __device__ __forceinline__ uint64_t mix64(uint64_t x) {
 }
 
 // A block covers 16 rows; the partial is a sum of per-element mixes, so no order matters.
-__global__ void k_digest(View x, int rows, int cols, uint64_t* part) {
+__global__ void k_digest(View x, int rows, int cols, uint64_t* part, int row0) {
   uint64_t h = 0;
   for (int e = threadIdx.x; e < 16 * cols; e += blockDim.x) {
     const int r = blockIdx.x * 16 + e / cols, c = e % cols;
     if (r >= rows) break;
     const uint16_t v = *reinterpret_cast<const uint16_t*>(at(x, r, c));
-    h += mix64(((uint64_t)r * cols + c) * 0x9E3779B97F4A7C15ull ^ v);
+    h += mix64(((uint64_t)(row0 + r) * cols + c) * 0x9E3779B97F4A7C15ull ^ v);
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) h += __shfl_xor_sync(0xffffffffu, h, off);
@@ -806,7 +803,12 @@ void gemm_swiglu(const View& a, const bf16* w, const OutView& out, int M, int wi
 
 void attention(const bf16* q, int ldq, const bf16* k, int ldk, const bf16* v, int ldv, bf16* o, int ldo, int n,
                int heads, cudaStream_t st) {
-  launch_dep(k_attn, dim3((n + kAQ - 1) / kAQ, heads), dim3(kAThreads), 0, st, q, ldq, k, ldk, v, ldv, o, ldo, n);
+  attention_rows(q, ldq, k, ldk, v, ldv, o, ldo, n, n, heads, st);
+}
+
+void attention_rows(const bf16* q, int ldq, const bf16* k, int ldk, const bf16* v, int ldv, bf16* o, int ldo, int nq, int n, int heads,
+                    cudaStream_t st) {
+  launch_dep(k_attn, dim3((nq + kAQ - 1) / kAQ, heads), dim3(kAThreads), 0, st, q, ldq, k, ldk, v, ldv, o, ldo, nq, n);
 }
 
 void rope_table(int nh, int nw, const float* inv_freq16, float* cos, float* sin, bool swap_axes, cudaStream_t st) {
@@ -877,7 +879,7 @@ void span_rows_cols(const View& g, const bf16* start, const bf16* newline, const
 
 void digest_to(const View& x, int rows, int cols, uint64_t* scratch_dev, uint64_t* out_dev, cudaStream_t st) {
   const int nb = (rows + 15) / 16;
-  k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev);
+  k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev, 0);
   CUDA_CHECK(cudaGetLastError());
   k_digest_sum<<<1, 256, 0, st>>>(scratch_dev, nb, out_dev);
   CUDA_CHECK(cudaGetLastError());
@@ -885,9 +887,11 @@ void digest_to(const View& x, int rows, int cols, uint64_t* scratch_dev, uint64_
 
 size_t digest_scratch_bytes(int rows) { return (size_t)((rows + 15) / 16) * 8; }
 
-uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st) {
+uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st) { return digest_rows(x, 0, rows, cols, scratch_dev, st); }
+
+uint64_t digest_rows(const View& x, int row0, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st) {
   const int nb = (rows + 15) / 16;
-  k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev);
+  k_digest<<<nb, 256, 0, st>>>(x, rows, cols, scratch_dev, row0);
   CUDA_CHECK(cudaGetLastError());
   std::vector<uint64_t> h(nb);
   // the stream first, then the copy: a copy into pageable memory queued behind the encoder's run waits for it inside the driver,

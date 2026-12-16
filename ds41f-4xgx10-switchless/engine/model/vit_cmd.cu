@@ -23,7 +23,9 @@
 #include <iterator>
 
 #include "comm/grid_blocks.h"
+#include "common/stream_prio.h"
 #include "model/impl.h"
+#include "vision/vit_chunk.h"
 #include "vision/vit_layout.h"
 #include "vision/vit_overlap.h"
 #include "vision/vit_rank.h"
@@ -32,8 +34,32 @@ namespace model {
 
 using namespace detail;
 
+namespace {
+// DSGB10_VIT_GATHER=today: one chunk and the ring's own piece (test control); main's start-up vote carries it
+bool vit_gather_today() {
+  static const bool today = [] {
+    const char* e = std::getenv("DSGB10_VIT_GATHER");
+    return e && std::strcmp(e, "today") == 0;
+  }();
+  return today;
+}
+
+}  // namespace
+
 #ifdef DSGB10_TEST_FAULTS
 namespace {
+// DSGB10_VIT_FAIL=rank:R,at:green: rank R has no green context; the ring-wide vote must refuse the start.
+bool vit_start_fault(int rank) {
+  static bool fired = false;
+  const char* env = std::getenv("DSGB10_VIT_FAIL");
+  int r = -1;
+  char w[16] = {};
+  if (fired || !env || std::sscanf(env, "rank:%d,at:%15s", &r, w) != 2 || r != rank || std::strcmp(w, "green") != 0) return false;
+  fired = true;
+  std::printf("rank %d: vision fault injected at green\n", rank);
+  return true;
+}
+
 bool vit_vote_fault(int rank) {
   static bool fired = false;
   const char* env = std::getenv("DSGB10_VIT_FAIL");
@@ -70,12 +96,18 @@ int Model::vision_unit(int key, const VitUnitImage* im, int n, const uint8_t* co
 
 // An image in place, on the model's stream and the ring: what was queued beside decode goes first (one image in the work area at a time)
 int Model::Impl::vit_run(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels) {
+  if (vit.w && b0 == 0 && b1 == (int)vit.w->blocks.size() && vit_one_as_unit(nh, nw)) {
+    const Model::VitUnitImage im{span, row0, nh, nw};
+    const uint8_t* px = pixels;
+    int bad = -1;
+    return vit_unit(key, &im, 1, &px, &bad);
+  }
   vit_drain(0);
   return vit_run_on(key, span, row0, nh, nw, b0, b1, pixels, st, ch, host_ring, nullptr);
 }
 
 int Model::Impl::vit_run_on(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels, cudaStream_t s,
-                            const comm::DevChannel& c, comm::Ring* hr, const std::vector<Vit::RowDst>* dst) {
+                            const comm::DevChannel& c, comm::Ring* hr, const std::vector<Vit::RowDst>* dst, cudaStream_t gs) {
   Vit& V = vit;
   if (!V.w || !V.area) die("model: an image command on rank %d, which holds no image encoder work area", rank);
   const vit::Grid g = vit::make_grid(nh, nw);
@@ -124,9 +156,18 @@ int Model::Impl::vit_run_on(int key, int span, int row0, int nh, int nw, int b0,
   // the all-gather's blocks all resident at once (its grid barrier): beside decode at most one an SM of the green context, in place
   // the whole GPU's 16. The count only splits the copy: the bytes are the same
   const int gblocks = comm::grid_blocks(dst ? V.bsms : 1 << 30);
+  const uint32_t piece = vit::gather_defaults(n, 1, vit_gather_today()).piece;
   while (run.step(&gp)) {
     const comm::AgSeg seg{static_cast<const char*>(gp.buf) + (size_t)rank * gp.block_bytes, gp.buf, gp.block_bytes};
-    comm::allgather_multi(c, &seg, 1, s, gblocks);
+    if (gs) {
+      CUDA_CHECK(cudaEventRecord(V.bfork, s));
+      CUDA_CHECK(cudaStreamWaitEvent(gs, V.bfork, 0));
+      comm::allgather_multi(c, &seg, 1, gs, gblocks, piece);
+      CUDA_CHECK(cudaEventRecord(V.bjoin, gs));
+      CUDA_CHECK(cudaStreamWaitEvent(s, V.bjoin, 0));
+    } else {
+      comm::allgather_multi(c, &seg, 1, s, gblocks, piece);
+    }
   }
   bool ok = true;
   if (b1 == nb) {
@@ -208,7 +249,7 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   if (!V.w || !V.area) die("model: an image unit on rank %d, which holds no image encoder work area", rank);
   if (V.area_bytes < Model::vision_area_bytes()) die("model: an image unit on rank %d, whose work area holds %llu bytes of the %llu two images need", rank,
                                                      (unsigned long long)V.area_bytes, (unsigned long long)Model::vision_area_bytes());
-  if (n < 2 || n > Model::kVitUnitMax) die("model: an image unit of %d images (2 to %d)", n, Model::kVitUnitMax);
+  if (n < 1 || n > Model::kVitUnitMax) die("model: an image unit of %d images (1 to %d)", n, Model::kVitUnitMax);
   // in place the store is read here; beside decode it was read when the unit was queued (the worker reads nothing of it)
   const imgrows::Ledger::Rows* fr = env.dst ? nullptr : core->img_find(key);
   if (!env.dst && !fr) die("model: an image unit of flight %d, which holds no rows", key);
@@ -234,16 +275,23 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   if (std::getenv("DSGB10_VIT_POISON")) CUDA_CHECK(cudaMemsetAsync(V.area, 0xFF, Model::kVitAreas * stride, env.base));  // every stale read shows
 #endif
   std::vector<vit::OverlapImage> imgs((size_t)n);
+  std::vector<uint32_t> pieces((size_t)n, 0);
   for (int i = 0; i < n; ++i) {
     vit::RankRunConfig c;
     c.w = V.w, c.rank = rank, c.grid = grids[(size_t)i];
     c.pixels_staged = rank == 0;  // on_image_enter writes block 0 of the slot's pixel slot
-    c.quarter_span = true;        // every rank: the gathers' count must match (130 an image)
+    c.quarter_span = true;
     c.g1_sum = sums + i;
+    const vit::GatherDefaults gd = vit::gather_defaults(grids[(size_t)i].patches(), std::min(n, 2), vit_gather_today());
+    c.chunks = gd.chunks;
+    pieces[(size_t)i] = gd.piece;
     imgs[(size_t)i].runs.push_back(c);
   }
   vit::OverlapSetup su;
   su.compute[0] = env.vs0, su.compute[1] = env.vs1, su.comm = env.comm;
+  su.in_flight = n >= 2 ? 2 : 1;
+  // beside decode the worker queues at most two blocks of gathers ahead of the GPU; in place there is none.
+  su.launch_window = env.dst && !vit_gather_today() ? vit::launch_window_gathers(imgs[0].runs[0].chunks) : 0;
   su.work[0] = {area[0]}, su.work[1] = {area[1]};
   uint8_t* const stage[2] = {V.stage, V.stage1};
   cudaEvent_t const stage_ev[2] = {env.stage0, env.stage1};
@@ -275,9 +323,9 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
   CUDA_CHECK(cudaStreamWaitEvent(env.comm, env.fork, 0));
   vit::run_overlapped(
       imgs,
-      [&](int, int, const vit::GatherPoint* gp, int, cudaStream_t cs) {
+      [&](int image, int, const vit::GatherPoint* gp, int, cudaStream_t cs) {
         const comm::AgSeg seg{static_cast<const char*>(gp[0].buf) + (size_t)rank * gp[0].block_bytes, gp[0].buf, gp[0].block_bytes};
-        comm::allgather_multi(*env.ch, &seg, 1, cs, env.gather_blocks);
+        comm::allgather_multi(*env.ch, &seg, 1, cs, env.gather_blocks, pieces[(size_t)image]);
       },
       su);
   CUDA_CHECK(cudaEventRecord(env.join, env.comm));  // the run is joined into vcomm (run_overlapped); st follows it
@@ -348,12 +396,32 @@ int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, cons
     }                                                                                       \
   } while (0)
 
+bool Model::vision_gather_today() { return vit_gather_today(); }
+
+namespace {
+// The encoder's streams are at the least priority, decode's main stream one above (common/stream_prio.h).
+int vit_encoder_priority() {
+  static const int prio = [] {
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    return streamprio::stream_prios(lo, hi).encoder;
+  }();
+  return prio;
+}
+}  // namespace
+
+// Whether a lone whole image runs as a unit of one in row chunks (from the grid alone: every rank agrees).
+bool Model::Impl::vit_one_as_unit(int nh, int nw) const {
+  return !vit_gather_today() && vit.w && vit::gather_defaults(vit::make_grid(nh, nw).patches(), 1).chunks > 1;
+}
+
 bool Model::vision_beside_start(int sms, comm::Ring& ring) {
   Impl& I = *d_;
   const int rank = I.rank;
+#ifdef DSGB10_TEST_FAULTS
+  if (vit_start_fault(rank)) return false;
+#endif
   if (!I.vit.w || sms <= 0) return false;
-  int lo = 0, hi = 0;
-  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));  // lo: the least priority (the greatest number)
   VIT_CU_CHECK(cuInit(0));
   CUdevice dev;
   VIT_CU_CHECK(cuDeviceGet(&dev, I.vit.device));
@@ -367,17 +435,41 @@ bool Model::vision_beside_start(int sms, comm::Ring& ring) {
   CUgreenCtx g;
   VIT_CU_CHECK(cuGreenCtxCreate(&g, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM));
   I.vit.bgreen = (void*)g;
-  CUstream cs;
-  VIT_CU_CHECK(cuGreenCtxStreamCreate(&cs, g, CU_STREAM_NON_BLOCKING, lo));
-  I.vit.bst = (cudaStream_t)cs;
+  // The encoder's compute runs in the primary context at the least priority; decode's main stream is above.
+  // DSGB10_VIT_COMPUTE=green puts it in the green context (control, fallback). Its gathers stay in the green
+  // context either way, at most one block an SM.
+  const char* ce = std::getenv("DSGB10_VIT_COMPUTE");
+  if (ce && std::strcmp(ce, "green") != 0 && std::strcmp(ce, "primary") != 0) {
+    std::printf("rank %d: image encoder beside decode: DSGB10_VIT_COMPUTE=%s: green or primary\n", rank, ce);
+    return false;
+  }
+  I.vit.bcompute_green = ce && std::strcmp(ce, "green") == 0;
   CUcontext ctx;
   VIT_CU_CHECK(cuCtxFromGreenCtx(&ctx, g));
   I.vit.bctx = ctx;
-  cudaStream_t* us[3] = {&I.vit.bvs[0], &I.vit.bvs[1], &I.vit.bcomm};  // a unit's two compute streams and its comm stream, in the green context too
-  for (cudaStream_t* x : us) {
+  if (I.vit.bcompute_green) {
+    CUstream cs;
+    VIT_CU_CHECK(cuGreenCtxStreamCreate(&cs, g, CU_STREAM_NON_BLOCKING, vit_encoder_priority()));
+    I.vit.bst = (cudaStream_t)cs;
+    cudaStream_t* us[2] = {&I.vit.bvs[0], &I.vit.bvs[1]};
+    for (cudaStream_t* x : us) {
+      CUstream c;
+      VIT_CU_CHECK(cuGreenCtxStreamCreate(&c, g, CU_STREAM_NON_BLOCKING, vit_encoder_priority()));
+      *x = (cudaStream_t)c;
+    }
+  } else {
+    CUDA_CHECK(cudaSetDevice(I.vit.device));
+    for (cudaStream_t* x : {&I.vit.bst, &I.vit.bvs[0], &I.vit.bvs[1]}) {
+      if (const cudaError_t e = cudaStreamCreateWithPriority(x, cudaStreamNonBlocking, vit_encoder_priority()); e != cudaSuccess) {
+        std::printf("rank %d: image encoder beside decode: cudaStreamCreateWithPriority: %s\n", rank, cudaGetErrorString(e));
+        return false;
+      }
+    }
+  }
+  {
     CUstream c;
-    VIT_CU_CHECK(cuGreenCtxStreamCreate(&c, g, CU_STREAM_NON_BLOCKING, lo));
-    *x = (cudaStream_t)c;
+    VIT_CU_CHECK(cuGreenCtxStreamCreate(&c, g, CU_STREAM_NON_BLOCKING, vit_encoder_priority()));
+    I.vit.bcomm = (cudaStream_t)c;
   }
   I.vit.bctx = ctx, I.vit.bch = ring.dev(), I.vit.bring = &ring, I.vit.bsms = (int)part.sm.smCount;
   // the main streams' grid-barrier collectives take at most the SMs the encoder's gathers leave, from here on and for good: their
@@ -389,13 +481,19 @@ bool Model::vision_beside_start(int sms, comm::Ring& ring) {
   // every main collective takes this ceiling, launched now or captured into a step graph; a graph captured before now goes
   comm::set_main_grid_beside(I.vit.bcap);
   I.graphs_drop();
+  if (!I.vit.bcompute_green) {  // every kernel the encoder launches, loaded now: a lazy load beside decode's spinning collectives deadlocks
+    vit::load_kernels();
+    comm::load_kernels();
+  }
   I.vit.bth = std::thread([&I] { I.vit_beside_loop(); });
   {  // its kernels are loaded in its context before anything decodes (vit_beside_loop)
     std::unique_lock<std::mutex> l(I.vit.mu);
     I.vit.cv.wait(l, [&] { return I.vit.bready; });
   }
-  std::printf("rank %d: image encoder beside decode: a green context of %u SMs (of %u; asked %d), its stream at the lowest priority, "
-              "its own ring; the main collectives at most %d blocks from here on\n", rank, part.sm.smCount, all.sm.smCount, sms, I.vit.bcap);
+  std::printf("rank %d: image encoder beside decode: %s, its gathers in a green context of %u SMs (of %u; asked %d), its streams at the least priority (decode's main stream is one above), "
+              "its own ring; the main collectives at most %d blocks from here on\n", rank,
+              I.vit.bcompute_green ? "its compute in the green context too (DSGB10_VIT_COMPUTE=green)" : "its compute in the primary context on every SM",
+              part.sm.smCount, all.sm.smCount, sms, I.vit.bcap);
   return true;
 }
 
@@ -621,7 +719,8 @@ void Model::Impl::vit_drain(int key) {
 
 void Model::Impl::vit_beside_loop() {
   CUDA_CHECK(cudaSetDevice(vit.device));
-  if (cuCtxSetCurrent(static_cast<CUcontext>(vit.bctx)) != CUDA_SUCCESS) die("model: rank %d: the image encoder's green context could not be made current", rank);
+  // the primary context stays current: launches on bcomm stay on the green context's SMs whatever is current
+  if (vit.bcompute_green && cuCtxSetCurrent(static_cast<CUcontext>(vit.bctx)) != CUDA_SUCCESS) die("model: rank %d: the image encoder's green context could not be made current", rank);
   // every kernel this thread launches, loaded in its context now, while nothing runs: CUDA loads a kernel lazily at its first launch and
   // the load waits for the running kernels, which beside decode include collectives that spin for the other ranks, whose next step this
   // rank's main thread cannot launch while the load holds the driver's lock (a deadlock at the first image). A memset too
@@ -678,7 +777,8 @@ void Model::Impl::vit_beside_loop() {
 #endif
     const int n = j.unit.empty() ? 1 : (int)j.unit.size();
     int stt;
-    if (n >= 2) {  // a unit: two in flight in the green context, its gathers at most one block an SM of it
+    const bool unit1 = n == 1 && vit_one_as_unit(j.nh, j.nw);
+    if (n >= 2 || unit1) {
       UnitEnv e;
       e.base = vit.bst, e.vs0 = vit.bvs[0], e.vs1 = vit.bvs[1], e.comm = vit.bcomm;
       e.fork = vit.bfork, e.join = vit.bjoin, e.stage0 = vit.bstage_ev[0], e.stage1 = vit.bstage_ev[1];
@@ -687,10 +787,18 @@ void Model::Impl::vit_beside_loop() {
       std::vector<const uint8_t*> px;
       for (const auto& p : j.upx) px.push_back(p.data());
       int bad = -1;
-      stt = vit_unit_on(j.key, j.unit.data(), n, px.empty() ? nullptr : px.data(), &bad, e);
+      if (unit1) {
+        const Model::VitUnitImage im1{j.span, j.row0, j.nh, j.nw};
+        const std::vector<std::vector<Vit::RowDst>> ud1{j.dst};
+        const uint8_t* px1 = j.px.empty() ? nullptr : j.px.data();
+        e.dst = &ud1;
+        stt = vit_unit_on(j.key, &im1, 1, &px1, &bad, e);
+      } else {
+        stt = vit_unit_on(j.key, j.unit.data(), n, px.empty() ? nullptr : px.data(), &bad, e);
+      }
     } else {
       stt = vit_run_on(j.key, j.span, j.row0, j.nh, j.nw, 0, (int)vit.w->blocks.size(), j.px.empty() ? nullptr : j.px.data(), vit.bst, vit.bch,
-                       vit.bring, &j.dst);
+                       vit.bring, &j.dst, vit.bcompute_green ? nullptr : vit.bcomm);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     {

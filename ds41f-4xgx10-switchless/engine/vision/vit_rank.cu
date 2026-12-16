@@ -18,6 +18,19 @@ size_t align256(size_t b) { return (b + 255) & ~size_t(255); }
 
 size_t pixel_block_bytes(int patches) { return ((size_t)patches * kPatchK + 15) & ~size_t(15); }
 
+size_t land_bytes(int patches) { return Land(patches).total; }
+
+namespace {
+struct Gathered {
+  bf16 *x, *big, *y;
+};
+Gathered gathered(const RankRunConfig& c, const Split& L, int n) {
+  if (!c.land) return {ptr<bf16>(c.work, L.x), ptr<bf16>(c.work, L.big), ptr<bf16>(c.work, L.y)};
+  const Land A(n);
+  return {ptr<bf16>(c.land, A.x), ptr<bf16>(c.land, A.big), ptr<bf16>(c.land, A.y)};
+}
+}  // namespace
+
 size_t rank_work_bytes(int patches, int merged) {
   return Split(patches, merged).total + align256(kRanks * pixel_block_bytes(patches));
 }
@@ -38,9 +51,9 @@ void write_span_rows_quarter(const DevWeights& w, void* work, const Grid& g, int
                  first, count, rank * AQ, AQ, dst, st);
 }
 
-int RankRun::gather_count(int b0, int b1, int nblocks, bool quarter_span) {
+int RankRun::gather_count(int b0, int b1, int nblocks, bool quarter_span, int chunks) {
   if (b1 < 0) b1 = nblocks;
-  return (b0 == 0 ? 1 : 0) + 4 * (b1 - b0) + (b1 == nblocks ? (quarter_span ? 1 : 2) : 0);
+  return (b0 == 0 ? 1 : 0) + 4 * chunks * (b1 - b0) + (b1 == nblocks ? (quarter_span ? 1 : 2) : 0);
 }
 
 RankRun::RankRun(const RankRunConfig& c) : c_(c) {
@@ -52,9 +65,8 @@ RankRun::RankRun(const RankRunConfig& c) : c_(c) {
   b1_ = c_.b1 < 0 ? nblocks_ : c_.b1;
   if (c_.b0 < 0 || c_.b0 >= b1_ || b1_ > nblocks_) die("RankRun: blocks [%d, %d) of %d", c_.b0, b1_, nblocks_);
   if (c_.b0 == 0 && c_.rank == 0 && !c_.pixels && !c_.pixels_staged) die("RankRun: rank 0 needs the image's pixels to begin at block 0");
-  bi_ = c_.b0;
-  stage_ = c_.b0 == 0 ? kPix : kO;
-  embed_pending_ = c_.b0 == 0;
+  plan_ = chunk_plan(n_, c.chunks, c.wave_split);
+  steps_ = chunk_schedule(plan_, m_, c_.b0, b1_, nblocks_, c_.quarter_span);
 }
 
 void RankRun::flush_trace() {
@@ -62,110 +74,126 @@ void RankRun::flush_trace() {
   trace_pending_ = false;
   const Split L(n_, m_);
   CUDA_CHECK(cudaStreamSynchronize(c_.st));  // x is complete after the gather the digest follows
-  c_.trace->push_back(digest(blocks_view(ptr<bf16>(c_.work, L.x), n_, Q), n_, kDim, ptr<uint64_t>(c_.work, L.dig), c_.st));
+  uint64_t sum = 0;
+  for (int c = 0; c < plan_.chunks(); c++)
+    sum += digest_rows(blocks_view(gathered(c_, L, n_).x + slab_elems(plan_, c, Q), plan_.rows(c), Q), plan_.start[(size_t)c], plan_.rows(c), kDim,
+                       ptr<uint64_t>(c_.work, L.dig), c_.st);
+  c_.trace->push_back(sum);
 }
 
-bool RankRun::step(GatherPoint* g) {
-  flush_trace();
+// One compute unit of the schedule: the kernels of stage A, B, C, D or E of one chunk, the embedding, the
+// final norm, a merger or the tail.
+void RankRun::run_unit(const Unit& u) {
   const Split L(n_, m_);
   void* const work = c_.work;
   const int i = c_.rank, n = n_, m = m_;
   const DevWeights& w = *c_.w;
   const Grid& gr = c_.grid;
   cudaStream_t st = c_.st;
-  bf16 *X = ptr<bf16>(work, L.x), *XN = ptr<bf16>(work, L.xn), *QKV = ptr<bf16>(work, L.qkv),
-       *BIG = ptr<bf16>(work, L.big), *Y = ptr<bf16>(work, L.y), *PATCH = ptr<bf16>(work, L.patch),
-       *UNF = ptr<bf16>(work, L.unf), *G1 = ptr<bf16>(work, L.g1), *G2 = ptr<bf16>(work, L.g2);
+  const Gathered gt = gathered(c_, L, n_);
+  bf16 *X = gt.x, *XN = ptr<bf16>(work, L.xn), *QKV = ptr<bf16>(work, L.qkv), *BIG = gt.big,
+       *Y = gt.y, *PATCH = ptr<bf16>(work, L.patch), *UNF = ptr<bf16>(work, L.unf), *G1 = ptr<bf16>(work, L.g1),
+       *G2 = ptr<bf16>(work, L.g2);
   float *COS = ptr<float>(work, L.cos), *SIN = ptr<float>(work, L.sin);
   uint8_t* const PIX = ptr<uint8_t>(work, L.total);
-  const size_t xb = (size_t)n * Q;  // elements of one x block
+  const int c = u.chunk, r0 = plan_.start[(size_t)c], rows = plan_.rows(c);
+  bf16* const xs = X + slab_elems(plan_, c, Q);
+  bf16* const os = Y + slab_elems(plan_, c, Q);
+  bf16* const hs = BIG + slab_elems(plan_, c, MQ);
+  bf16* const xown = xs + (size_t)i * rows * Q;
   const int variant =
       c_.wrong == Wrong::UnfoldWindow ? 1 : c_.wrong == Wrong::UnfoldOrder ? 2 : c_.wrong == Wrong::PadGrey ? 3 : 0;
-  auto issue = [&](void* buf, size_t elems, const char* what) {
-    *g = {buf, elems * 2, what};
-    issued_++;
-    return true;
-  };
-
-  switch (stage_) {
-    case kPix: {
-      // every rank zeroes its own block; rank 0 writes the padded image into block 0; the gather brings block 0 to all
-      const size_t pb = pixel_block_bytes(n);
-      if (!(i == 0 && (c_.pixels_staged || c_.pixels == PIX))) {  // else the caller wrote block 0 (RankRunConfig::pixels)
-        CUDA_CHECK(cudaMemsetAsync(PIX + (size_t)i * pb, 0, pb, st));
-        if (i == 0) CUDA_CHECK(cudaMemcpyAsync(PIX, c_.pixels, (size_t)n * kPatchK, cudaMemcpyDeviceToDevice, st));
-      }
-      stage_ = kO;
-      *g = {PIX, pb, "pixels"};
-      issued_++;
-      return true;
+  switch (u.kind) {
+    case UnitKind::Embed:
+      if (c == 0) patchify(PIX, gr.nh, gr.nw, w.table, PATCH, st);
+      gemm(rows_view(PATCH + (size_t)r0 * kPatchKPad, kPatchKPad), w.patch_w, w.patch_b, blocks_out(xs, rows, Q), rows, kDim, kPatchKPad, st);
+      if (c == 0) rope_table(gr.nh, gr.nw, inv_freq_host(), COS, SIN, c_.wrong == Wrong::RopeAxes, st);
+      break;
+    case UnitKind::A: {
+      const DevBlock& b = w.blocks[(size_t)u.block];
+      rmsnorm(blocks_view(xs, rows, Q), b.norm1, XN + (size_t)r0 * kDim, rows, st);
+      gemm_rope(rows_view(XN + (size_t)r0 * kDim, kDim), b.wqkv, b.bqkv, rows_out(QKV + (size_t)r0 * 3 * Q, 3 * Q), rows, 3 * Q, kDim, 2 * Q,
+                COS + (size_t)r0 * 32, SIN + (size_t)r0 * 32, st);
+      break;
     }
-    case kO: {
-      if (embed_pending_) {
-        patchify(PIX, gr.nh, gr.nw, w.table, PATCH, st);
-        gemm(rows_view(PATCH, kPatchKPad), w.patch_w, w.patch_b, blocks_out(X, n, Q), n, kDim, kPatchKPad, st);
-        rope_table(gr.nh, gr.nw, inv_freq_host(), COS, SIN, c_.wrong == Wrong::RopeAxes, st);
-        embed_pending_ = false;
-      }
-      const DevBlock& b = w.blocks[bi_];
-      rmsnorm(blocks_view(X, n, Q), b.norm1, XN, n, st);
-      gemm_rope(rows_view(XN, kDim), b.wqkv, b.bqkv, rows_out(QKV, 3 * Q), n, 3 * Q, kDim, 2 * Q, COS, SIN, st);
-      attention(QKV, 3 * Q, QKV + Q, 3 * Q, QKV + 2 * Q, 3 * Q, BIG + i * xb, Q, n, kHeads / kRanks, st);
-      stage_ = kX1;
-      return issue(BIG, xb, "o");
+    case UnitKind::B:
+      attention_rows(QKV + (size_t)r0 * 3 * Q, 3 * Q, QKV + Q, 3 * Q, QKV + 2 * Q, 3 * Q, os + (size_t)i * rows * Q, Q, rows, n, kHeads / kRanks, st);
+      break;
+    case UnitKind::C: {
+      const DevBlock& b = w.blocks[(size_t)u.block];
+      gemm_add(blocks_view(os, rows, Q), b.wo, b.bo, xown, Q, rows_out(xown, Q), rows, Q, kDim, st);
+      break;
     }
-    case kX1: {
-      const DevBlock& b = w.blocks[bi_];
-      gemm_add(blocks_view(BIG, n, Q), b.wo, b.bo, X + i * xb, Q, rows_out(X + i * xb, Q), n, Q, kDim, st);
-      stage_ = kH;
-      return issue(X, xb, "x1");
+    case UnitKind::D: {
+      const DevBlock& b = w.blocks[(size_t)u.block];
+      rmsnorm(blocks_view(xs, rows, Q), b.norm2, XN + (size_t)r0 * kDim, rows, st);
+      gemm_swiglu(rows_view(XN + (size_t)r0 * kDim, kDim), b.w1, rows_out(hs + (size_t)i * rows * MQ, MQ), rows, MQ, kDim, st);
+      break;
     }
-    case kH: {
-      const DevBlock& b = w.blocks[bi_];
-      rmsnorm(blocks_view(X, n, Q), b.norm2, XN, n, st);
-      gemm_swiglu(rows_view(XN, kDim), b.w1, rows_out(BIG + i * (size_t)n * MQ, MQ), n, MQ, kDim, st);
-      stage_ = kX2;
-      return issue(BIG, (size_t)n * MQ, "h");
+    case UnitKind::E: {
+      const DevBlock& b = w.blocks[(size_t)u.block];
+      gemm_add(blocks_view(hs, rows, MQ), b.w2, nullptr, xown, Q, rows_out(xown, Q), rows, Q, kInter, st);
+      break;
     }
-    case kX2: {
-      const DevBlock& b = w.blocks[bi_];
-      gemm_add(blocks_view(BIG, n, MQ), b.w2, nullptr, X + i * xb, Q, rows_out(X + i * xb, Q), n, Q, kInter, st);
-      trace_pending_ = c_.trace != nullptr;
-      bi_++;
-      stage_ = bi_ < b1_ ? kO : b1_ == nblocks_ ? kG1 : kEnd;
-      return issue(X, xb, "x2");
-    }
-    case kG1: {
-      rmsnorm(blocks_view(X, n, Q), w.norm, XN, n, st);
+    case UnitKind::Norm: rmsnorm(blocks_view(xs, rows, Q), w.norm, XN + (size_t)r0 * kDim, rows, st); break;
+    case UnitKind::G1: {
       unfold3(XN, gr.nh, gr.nw, UNF, variant, st);
       bf16* own = G1 + i * (size_t)m * AQ;
       gemm(rows_view(UNF, kMergeIn), w.a1w, w.a1b, rows_out(own, AQ), m, AQ, kMergeIn, st);
       gelu(own, AQ, own, AQ, m, AQ, st);
-      stage_ = kG2;
-      return issue(G1, (size_t)m * AQ, "g");
+      break;
     }
-    case kG2: {
+    case UnitKind::G2:
       if (c_.g1_sum) digest_to(blocks_view(G1, m, AQ), m, kLm, ptr<uint64_t>(work, L.dig), c_.g1_sum, st);  // G1 landed
       gemm(blocks_view(G1, m, AQ), w.a2w, w.a2b, rows_out(G2 + i * (size_t)m * AQ, AQ), m, AQ, kLm, st);
-      if (c_.quarter_span) {  // no gather: this rank's quarter of every span row, from its own block
-        if (c_.span)
-          span_rows_cols(rows_view(G2 + i * (size_t)m * AQ, AQ), w.start, w.newline, w.end, gr.lh, gr.lw, 0, gr.rows(), i * AQ,
-                         AQ, c_.span, st);
-        stage_ = kEnd;
-        return false;
-      }
-      stage_ = kTail;
-      return issue(G2, (size_t)m * AQ, "aligner");
-    }
-    case kTail: {
-      if (c_.span)
-        span_rows(blocks_view(G2, m, AQ), w.start, w.newline, w.end, gr.lh, gr.lw, 0, gr.rows(), c_.span, st);
-      stage_ = kEnd;
-      return false;
-    }
-    case kEnd: return false;
+      if (c_.quarter_span && c_.span)
+        span_rows_cols(rows_view(G2 + i * (size_t)m * AQ, AQ), w.start, w.newline, w.end, gr.lh, gr.lw, 0, gr.rows(), i * AQ, AQ, c_.span, st);
+      break;
+    case UnitKind::Tail:
+      if (c_.span) span_rows(blocks_view(G2, m, AQ), w.start, w.newline, w.end, gr.lh, gr.lw, 0, gr.rows(), c_.span, st);
+      break;
   }
-  return false;
+}
+
+bool RankRun::step(GatherPoint* g, const WaitFn& wait) {
+  flush_trace();
+  if (next_ >= steps_.size()) return false;
+  const Step& s = steps_[next_++];
+  const Split L(n_, m_);
+  const bool waits = wait && c_.wrong != Wrong::ChunkNoWait;
+  if (s.has_gather && std::string(s.gather.what) == "pixels") {
+    uint8_t* const PIX = ptr<uint8_t>(c_.work, L.total);
+    const size_t pb = pixel_block_bytes(n_);
+    if (!(c_.rank == 0 && (c_.pixels_staged || c_.pixels == PIX))) {
+      CUDA_CHECK(cudaMemsetAsync(PIX + (size_t)c_.rank * pb, 0, pb, c_.st));
+      if (c_.rank == 0) CUDA_CHECK(cudaMemcpyAsync(PIX, c_.pixels, (size_t)n_ * kPatchK, cudaMemcpyDeviceToDevice, c_.st));
+    }
+    *g = {PIX, pb, "pixels", issued_, 0};
+    issued_++;
+    return true;
+  }
+  for (const Unit& u : s.units) {
+    if (waits)
+      for (int idx : u.waits) wait(idx);
+    run_unit(u);
+  }
+  if (!s.has_gather) return false;
+  const Gather& q = s.gather;
+  int c = q.chunk;
+  if (c_.wrong == Wrong::ChunkOrder && c_.rank == 1 && q.phase == Phase::O && std::string(q.what) == "o" && q.block == 0 && plan_.chunks() == 2) c = 1 - c;
+  void* buf = nullptr;
+  size_t bytes = 0;
+  const std::string what = q.what;
+  const Gathered gt = gathered(c_, L, n_);
+  if (what == "o") buf = gt.y + slab_elems(plan_, c, Q), bytes = block_elems(plan_, c, Q) * 2;
+  else if (what == "x1" || what == "x2") buf = gt.x + slab_elems(plan_, c, Q), bytes = block_elems(plan_, c, Q) * 2;
+  else if (what == "h") buf = gt.big + slab_elems(plan_, c, MQ), bytes = block_elems(plan_, c, MQ) * 2;
+  else if (what == "g") buf = ptr<bf16>(c_.work, L.g1), bytes = (size_t)m_ * AQ * 2;
+  else buf = ptr<bf16>(c_.work, L.g2), bytes = (size_t)m_ * AQ * 2;  // "aligner"
+  if (what == "x2" && q.chunk == plan_.chunks() - 1) trace_pending_ = c_.trace != nullptr;
+  *g = {buf, bytes, q.what, issued_, q.chunk};
+  issued_++;
+  return true;
 }
 
 void RankRun::poison_all_but_state(void* work, const Grid& g, cudaStream_t st) {
@@ -185,6 +213,8 @@ void run_lockstep(const DevWeights* w, const Image& img, void* const works[kRank
     c.pixels = r == 0 ? img.pixels : nullptr;
     c.span = spans ? spans[r] : nullptr;
     c.wrong = wrong, c.st = st, c.b0 = opts.b0, c.b1 = opts.b1, c.quarter_span = opts.quarter_span;
+    c.chunks = opts.chunks, c.wave_split = opts.wave_split;
+    c.land = opts.lands ? opts.lands[r] : nullptr;
     c.trace = r == 0 ? opts.trace : nullptr;
     runs.emplace_back(c);
   }
@@ -205,7 +235,7 @@ void run_lockstep(const DevWeights* w, const Image& img, void* const works[kRank
       for (int dst = 0; dst < kRanks; dst++)
         if (dst != src)
           CUDA_CHECK(cudaMemcpyAsync((char*)gp[dst].buf + src * bb, (char*)gp[src].buf + src * bb, bb,
-                                     cudaMemcpyDeviceToDevice, st));
+                                     cudaMemcpyDefault, st));
   }
   if (opts.gathers) *opts.gathers = runs[0].gathers_issued();
   CUDA_CHECK(cudaStreamSynchronize(st));

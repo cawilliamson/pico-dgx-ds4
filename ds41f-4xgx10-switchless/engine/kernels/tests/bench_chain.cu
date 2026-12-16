@@ -12,7 +12,6 @@
 //   bench_chain [--rows R (1..64; past 16: --experts U, variants wide/wmoe/wdense/hgemm)] [--experts U] [--routes FILE [--windows N]] [--scales L] [--head NPY]
 //               [--rounds N] [--variants a,b,...] [--ar-us 14] [--arf-us 18] [--ag-us 18] [--mix-us 49.5]
 //               [--prefer-shared (cudaFuncCachePreferShared, device-wide)]
-//               [--beside-vit N [--beside-sms S] [--beside-images K]]
 //
 // --beside-vit N: the image encoder's work beside the decode steps. A thread runs a rank's share
 // of the encoder's 32 blocks (its GEMMs, 4-head attention, norms, rope, swiglu, adds, at N patches, deterministic data) image after image on
@@ -49,14 +48,17 @@
 
 #include "attn/attn.h"
 #include "common/check.h"
+#include "common/stream_prio.h"
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
 #include "kernels/tests/dsw_read.h"
+#include "kernels/tests/ctx_probe.h"
 #include "kernels/tests/npy.h"
 #include "vision/vit.h"
 #include <atomic>
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <chrono>
 #include <thread>
 
 namespace dsk {  // kernel names as kprof.py shortens them (dsk::<unnamed>::)
@@ -214,6 +216,9 @@ struct Opts {
   std::string routes, head;
   std::vector<std::string> variants = {"base"};
   int beside_n = 0, beside_sms = 0, beside_images = 8;  // --beside-vit N, --beside-sms S, --beside-images K
+  bool beside_hi = false, beside_copy = false, probes = false;
+  int beside_copy_us = -1, chain_sms = 0;
+  bool chain_above = false;
 };
 
 // ---- the encoder beside the steps (--beside-vit) ----
@@ -225,14 +230,15 @@ struct Opts {
 
 // A stream of the lowest priority, in a green context of `sms` SMs (> 0) or on the whole GPU (0). *ctx: the green context's own context
 // (made current in the thread that allocates and launches the encoder's work; nullptr: the primary one).
-cudaStream_t beside_stream(int sms, CUcontext* ctx) {
+cudaStream_t beside_stream(int sms, CUcontext* ctx, bool want_hi = false) {
   *ctx = nullptr;
   int lo = 0, hi = 0;
   CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));  // lo: the least priority (the greatest number)
+  const int prio = want_hi ? hi : lo;
   if (sms <= 0) {
     cudaStream_t s;
-    CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, lo));
-    std::printf("beside: the encoder on a lowest-priority stream sharing every SM (the control)\n");
+    CUDA_CHECK(cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, prio));
+    std::printf("beside: the encoder on a %s-priority stream sharing every SM (the control)\n", want_hi ? "highest" : "lowest");
     return s;
   }
   int d = 0;
@@ -248,9 +254,9 @@ cudaStream_t beside_stream(int sms, CUcontext* ctx) {
   CUgreenCtx g;
   CU_CHECK(cuGreenCtxCreate(&g, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM));
   CUstream cs;
-  CU_CHECK(cuGreenCtxStreamCreate(&cs, g, CU_STREAM_NON_BLOCKING, lo));
+  CU_CHECK(cuGreenCtxStreamCreate(&cs, g, CU_STREAM_NON_BLOCKING, prio));
   CU_CHECK(cuCtxFromGreenCtx(ctx, g));
-  std::printf("beside: the encoder in a green context of %u SMs (of %u; asked %d), lowest priority\n", part.sm.smCount, all.sm.smCount, sms);
+  std::printf("beside: the encoder in a green context of %u SMs (of %u; asked %d), %s priority\n", part.sm.smCount, all.sm.smCount, sms, want_hi ? "highest" : "lowest");
   return (cudaStream_t)cs;
 }
 
@@ -297,6 +303,29 @@ struct VitWork {
       vit::gemm(vit::rows_view(g, 704), w2, b2, vit::rows_out(nrm, 256), n, 256, 704, st);
       vit::add(x, 1024, nrm, 256, x, 1024, n, 256, st);
     }
+  }
+};
+
+struct CopyWork {
+  int n;
+  size_t cap;
+  char *a = nullptr, *b = nullptr;
+  int gap_us;
+  CopyWork(int n_, int gap) : n(n_), cap((size_t)n_ * 704 * 2), gap_us(gap < 0 ? std::max(1, (int)(520.0 * n_ / 5476.0)) : gap) {
+    CUDA_CHECK(cudaMalloc(&a, cap * 8));
+    CUDA_CHECK(cudaMalloc(&b, cap * 8));
+    CUDA_CHECK(cudaMemset(a, 1, cap * 8));
+    CUDA_CHECK(cudaMemset(b, 0, cap * 8));
+  }
+  void image(cudaStream_t st) {
+    static const int cb[4] = {256, 256, 704, 256};
+    for (int blk = 0; blk < 32; ++blk)
+      for (int ph = 0; ph < 4; ++ph) {
+        const size_t bytes = (size_t)n * cb[ph] * 2;
+        for (int c = 0; c < 8; ++c) CUDA_CHECK(cudaMemcpyAsync(b + (size_t)c * cap, a + (size_t)((c + 3) % 8) * cap, bytes, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+      }
   }
 };
 
@@ -931,7 +960,22 @@ void run(const Opts& o) {
   std::vector<Var> vars;
   for (auto& n : o.variants) vars.push_back(make_var(n));
   cudaStream_t st;
-  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  if (o.chain_sms > 0) {
+    CUstream gs;
+    CUcontext gctx = nullptr;
+    unsigned got = 0;
+    if (!ctxprobe::green_stream(o.chain_sms, &gs, &gctx, &got)) die("bench_chain: --chain-sms %d: no green context", o.chain_sms);
+    st = (cudaStream_t)gs;
+    std::printf("chain: the decode chain's stream is in a green context of %u SMs (asked %d)\n", got, o.chain_sms);
+  } else {
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    const streamprio::Prios sp = streamprio::stream_prios(lo, hi);
+    if (o.chain_above && !sp.above()) die("bench_chain: --chain-prio above: the device's priority range [%d, %d] has no level above the encoder's", lo, hi);
+    CUDA_CHECK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, o.chain_above ? sp.main : sp.encoder));
+    std::printf("chain: the decode chain's main stream at priority %d (%s the encoder's %d; the range is [%d, %d], the side streams %d)\n", o.chain_above ? sp.main : sp.encoder,
+                o.chain_above ? "ABOVE" : "a TIE with", sp.encoder, lo, hi, hi);
+  }
   std::vector<cudaGraphExec_t> ex;
   for (auto& v : vars) {
     step(v, st);  // eager once: kernels set their attributes outside capture
@@ -977,25 +1021,30 @@ void run(const Opts& o) {
     const uint64_t logits_again = replay_last();
     // the encoder's thread: its context current (the green one), its buffers, K images alone, then images until the steps are done
     CUcontext vctx = nullptr;
-    cudaStream_t vs = beside_stream(o.beside_sms, &vctx);
+    cudaStream_t vs = beside_stream(o.beside_sms, &vctx, o.beside_hi);
     std::atomic<int> phase{0};  // 0 alone, 1 alone done, 2 beside, 3 stop
     std::vector<float> img_alone, img_beside;
     uint64_t vit_alone = 0, vit_beside = 0;
     std::thread th([&] {
       if (vctx) CU_CHECK(cuCtxSetCurrent(vctx));
-      VitWork vw(o.beside_n);
+      VitWork vw(o.beside_copy ? 1 : o.beside_n);
+      CopyWork cw(o.beside_n, o.beside_copy_us);
+      auto do_image = [&](cudaStream_t s_) {
+        if (o.beside_copy) cw.image(s_);
+        else vw.image(s_);
+      };
       cudaEvent_t ta, tb;
       CUDA_CHECK(cudaEventCreate(&ta));
       CUDA_CHECK(cudaEventCreate(&tb));
       auto one = [&](std::vector<float>& into) {
         CUDA_CHECK(cudaEventRecord(ta, vs));
-        vw.image(vs);
+        do_image(vs);
         CUDA_CHECK(cudaEventRecord(tb, vs));
         CUDA_CHECK(cudaEventSynchronize(tb));
         float ms;
         CUDA_CHECK(cudaEventElapsedTime(&ms, ta, tb));
         into.push_back(ms);
-        return fnv_dev(vw.x, (size_t)o.beside_n * 1024 * 2);
+        return o.beside_copy ? (uint64_t)0 : fnv_dev(vw.x, (size_t)o.beside_n * 1024 * 2);
       };
       std::vector<float> warm;
       for (int i = 0; i < 2; ++i) one(warm);
@@ -1023,11 +1072,15 @@ void run(const Opts& o) {
     th.join();
     auto med = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : (double)v[v.size() / 2]; };
     auto mean = [](const std::vector<float>& v) { double m = 0; for (float x : v) m += x / v.size(); return m; };
+    auto pct = [](std::vector<float> v, double q) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : (double)v[std::min(v.size() - 1, (size_t)(q * (double)v.size()))]; };
     const double sa = med(ts.back()), sb = med(tb_steps);
     std::printf("beside %d patches, %s: step median alone %.3f ms, beside %.3f ms (%+.1f %%); mean alone %.3f, beside %.3f; an image alone %.1f ms, "
                 "beside %.1f ms (x%.2f, %zu images during the steps)\n",
-                o.beside_n, o.beside_sms > 0 ? "green context" : "shared", sa, sb, 100.0 * (sb / sa - 1.0), mean(ts.back()), mean(tb_steps),
+                o.beside_n, (std::string(o.beside_copy ? "the gathers' copies alone, " : "") + (o.beside_sms > 0 ? "green context" : "shared") + (o.beside_hi ? ", highest priority" : ", lowest priority") +
+                             (o.chain_sms > 0 ? ", the chain in " + std::to_string(o.chain_sms) + " SMs" : std::string())).c_str(), sa, sb, 100.0 * (sb / sa - 1.0), mean(ts.back()), mean(tb_steps),
                 med(img_alone), med(img_beside), med(img_beside) / std::max(1e-9, med(img_alone)), img_beside.size());
+    std::printf("beside tail: step max alone %.3f ms, beside %.3f ms; 95th percentile alone %.3f, beside %.3f; the chain's main stream %s\n", pct(ts.back(), 1.0), pct(tb_steps, 1.0),
+                pct(ts.back(), 0.95), pct(tb_steps, 0.95), o.chain_above ? "ABOVE the encoder (the engine's now)" : "a TIE with the encoder (the engine's before the stream priorities were set)");
     std::printf("beside bits: the chain repeats itself %s; its logits beside %s (alone %016llx, beside %016llx); the encoder's output %s "
                 "(alone %016llx, beside %016llx)\n",
                 logits_again == logits_alone ? "(EQUAL)" : "(DIFFER: the logits check says nothing)",
@@ -1079,6 +1132,16 @@ int main(int argc, char** argv) {
     else if (a == "--beside-vit") o.beside_n = std::atoi(next());
     else if (a == "--beside-sms") o.beside_sms = std::atoi(next());
     else if (a == "--beside-images") o.beside_images = std::atoi(next());
+    else if (a == "--beside-prio") o.beside_hi = std::string(next()) == "hi";
+    else if (a == "--beside-copy") o.beside_copy = true;
+    else if (a == "--beside-copy-us") o.beside_copy_us = std::atoi(next());
+    else if (a == "--chain-sms") o.chain_sms = std::atoi(next());
+    else if (a == "--chain-prio") {
+      const std::string v = next();
+      if (v != "tie" && v != "above") die("--chain-prio tie|above");
+      o.chain_above = v == "above";
+    }
+    else if (a == "--probes") o.probes = true;
     else if (a == "--variants") {
       o.variants.clear();
       std::string s = next();
@@ -1090,6 +1153,7 @@ int main(int argc, char** argv) {
       }
     } else die("bench_chain: unknown argument %s", a.c_str());
   }
+  if (o.probes) return ctxprobe::run_ctx_probes();
   if (o.rows < 1 || o.rows > kMR) die("bench_chain: rows %d (1..%d)", o.rows, kMR);
   if (o.windows < 1 || (!o.routes.empty() && o.experts)) die("bench_chain: --windows %d, or --routes with --experts", o.windows);
   run(o);

@@ -53,6 +53,11 @@ void gemm_rope(const View& a, const bf16* w, const bf16* bias, const OutView& ou
 // gemm() then swiglu(). width a multiple of 32.
 void gemm_swiglu(const View& a, const bf16* w, const OutView& out, int M, int width, int K, cudaStream_t st);
 
+// The same for the query rows [0, nq) of q (and o) only: q, o already offset, k and v the whole n rows; a
+// row's bytes do not depend on which rows share the launch.
+void attention_rows(const bf16* q, int ldq, const bf16* k, int ldk, const bf16* v, int ldv, bf16* o, int ldo, int nq, int n, int heads,
+                    cudaStream_t st);
+
 // Programmatic dependent launch of k_gemm, k_attn and k_rmsnorm (default on; bench_vit --pdl 0 turns it off).
 void set_pdl(bool on);
 
@@ -104,6 +109,9 @@ void span_rows_cols(const View& g, const bf16* start, const bf16* newline, const
 // 64-bit digest of a [rows][cols] view: the sum over elements of a mix of (row, column, value), so equal
 // contents give equal digests whatever the layout. Blocks of 16 rows each write a partial; sum them on the host.
 uint64_t digest(const View& x, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st);
+// The digest of `rows` rows of a larger matrix starting at
+// its row `row0`; the sum over row chunks is the whole's.
+uint64_t digest_rows(const View& x, int row0, int rows, int cols, uint64_t* scratch_dev, cudaStream_t st);
 size_t digest_scratch_bytes(int rows);
 // The same digest left on the device, with no stream sync: the partials (scratch_dev, digest_scratch_bytes(rows)) and then
 // their sum into *out_dev (integer adds: the value is digest()'s, whatever the order).
@@ -138,6 +146,8 @@ enum class Wrong {
   QkvOrder,       // q, k, v segments in the order k, q, v on every rank, block 3
   GateUp,         // gate and up halves exchanged in block 9
   Delimiters,     // newline and end delimiters exchanged
+  ChunkOrder,
+  ChunkNoWait,
 };
 const char* name_of(Wrong w);
 const std::vector<Wrong>& all_wrong();
