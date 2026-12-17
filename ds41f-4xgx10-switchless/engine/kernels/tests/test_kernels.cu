@@ -1,6 +1,7 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe]
+// moe_sh4 builds random inputs (with a derived bound) when the folder has no moe_x.npy.
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -1621,6 +1622,180 @@ static void test_oea_moe() {
   for (const uint8_t* p : {mw.w1, mw.s1, mw.w3, mw.s3, mw.w2, mw.s2, mw.sh_w1, mw.sh_s1, mw.sh_w3, mw.sh_s3, mw.sh_w2, mw.sh_s2})
     cudaFree(const_cast<uint8_t*>(p));
   cudaFree(dq), cudaFree(dqs), cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(y), cudaFree(di), cudaFree(ws);
+}
+
+// Random inputs of the reference layer's shapes and encodings (tests/gen_ref.py's moe_* files: 12 routed experts as e2m1 bytes under
+// ue8m0 scales, the FP8 shared expert under its 32 x 32 block scales, 8 bf16 rows, 6 distinct picks per row with weights summing to 1.5),
+// for the folders that do not have the files. Every value is a function of a seed and its index (the host model behind test_moe_sh4's
+// bound reads the same ones). Shared expert: e4m3 of 4 N(0, 1) under block scales 2^-9..2^-7 (w2: 2^-8..2^-6); rows: N(0, 1); routed
+// experts: any byte (any pair of nibbles is a pair of e2m1 values) under scales 2^-8 and 2^-7 (w2: 2^-7 and 2^-6).
+static uint64_t mix64(uint64_t z) {  // splitmix64's finaliser
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+static uint64_t rnd64(uint64_t seed, uint64_t i) { return mix64(seed + i * 0x9E3779B97F4A7C15ull); }
+static double rnd_unit(uint64_t seed, uint64_t i) { return (double)(rnd64(seed, i) >> 11) * 0x1p-53; }  // [0, 1)
+static double rnd_gauss(uint64_t seed, uint64_t i) {  // N(0, 1): Box-Muller from the counters 2 i and 2 i + 1
+  const double u1 = ((double)(rnd64(seed, 2 * i) >> 11) + 1) * 0x1p-53, u2 = rnd_unit(seed, 2 * i + 1);
+  return std::sqrt(-2 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+}
+struct MoeRef {
+  Npy x, sel, rw, w1, s1, w3, s3, w2, s2, shw1, shs1, shw3, shs3, shw2, shs2;
+  bool random = false;
+};
+static Npy npy_zeros(const char* descr, std::vector<size_t> shape, size_t elem) {
+  Npy n;
+  n.descr = descr, n.shape = shape;
+  n.data.assign(n.count() * elem, 0);
+  return n;
+}
+static MoeRef moe_ref_random() {
+  constexpr int E0 = 12, I = 576, D = 5120;
+  MoeRef r;
+  r.random = true;
+  r.x = npy_zeros("<u2", {8, D}, 2);
+  for (size_t i = 0; i < r.x.count(); ++i) {
+    const float f = (float)rnd_gauss(107, i);
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    reinterpret_cast<uint16_t*>(r.x.data.data())[i] = (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);  // bf16, to nearest even
+  }
+  r.w1 = npy_zeros("|u1", {E0, I, D / 2}, 1), r.s1 = npy_zeros("|u1", {E0, I, D / 32}, 1);
+  r.w3 = npy_zeros("|u1", {E0, I, D / 2}, 1), r.s3 = npy_zeros("|u1", {E0, I, D / 32}, 1);
+  r.w2 = npy_zeros("|u1", {E0, D, I / 2}, 1), r.s2 = npy_zeros("|u1", {E0, D, I / 32}, 1);
+  auto routed = [&](Npy& w, Npy& s, int e, uint64_t seed, int sb) {  // expert e's slice: any bytes, scales sb and sb + 1
+    const size_t nw = w.data.size() / E0, ns = s.data.size() / E0;
+    for (size_t i = 0; i < nw; ++i) w.data[e * nw + i] = (uint8_t)(rnd64(seed, i) >> 32);
+    for (size_t i = 0; i < ns; ++i) s.data[e * ns + i] = (uint8_t)(sb + rnd64(seed + 1, i) % 2);
+  };
+  for (int e = 0; e < E0; ++e) {
+    const uint64_t seed = 1000 + 10 * e;
+    routed(r.w1, r.s1, e, seed + 1, 119), routed(r.w3, r.s3, e, seed + 3, 119), routed(r.w2, r.s2, e, seed + 5, 120);
+  }
+  auto shared = [&](Npy& w, Npy& s, int N, int K, uint64_t seed, int sb) {  // [N][K] e4m3 of 4 N(0, 1); [N/32][K/32] scales sb .. sb + 2
+    w = npy_zeros("|u1", {(size_t)N, (size_t)K}, 1), s = npy_zeros("|u1", {(size_t)N / 32, (size_t)K / 32}, 1);
+    for (size_t i = 0; i < w.data.size(); ++i) w.data[i] = (uint8_t)__nv_cvt_float_to_fp8((float)(4 * rnd_gauss(seed, i)), __NV_SATFINITE, __NV_E4M3);
+    for (size_t i = 0; i < s.data.size(); ++i) s.data[i] = (uint8_t)(sb + rnd64(seed + 1, i) % 3);
+  };
+  shared(r.shw1, r.shs1, I, D, 101, 118), shared(r.shw3, r.shs3, I, D, 103, 118), shared(r.shw2, r.shs2, D, I, 105, 119);
+  r.sel = npy_zeros("<i4", {8, 6}, 4), r.rw = npy_zeros("<f4", {8, 6}, 4);
+  for (int row = 0; row < 8; ++row) {  // 6 of the 12 experts (a shuffle's first six), weights 0.05 + U(0, 1) scaled to sum 1.5
+    int p[E0];
+    for (int i = 0; i < E0; ++i) p[i] = i;
+    for (int i = E0 - 1; i > 0; --i) std::swap(p[i], p[rnd64(2000, row * 16 + i) % (i + 1)]);
+    double u[6], sum = 0;
+    for (int k = 0; k < 6; ++k) u[k] = 0.05 + rnd_unit(3000, row * 6 + k), sum += u[k];
+    for (int k = 0; k < 6; ++k) {
+      reinterpret_cast<int*>(r.sel.data.data())[row * 6 + k] = p[k];
+      reinterpret_cast<float*>(r.rw.data.data())[row * 6 + k] = (float)(u[k] / sum * 1.5);
+    }
+  }
+  return r;
+}
+// The reference files where the folder has them, else the random inputs above.
+static MoeRef moe_ref_inputs() {
+  FILE* f = fopen((g_dir + "/moe_x.npy").c_str(), "rb");
+  if (!f) return moe_ref_random();
+  fclose(f);
+  MoeRef r;
+  r.x = L("moe_x"), r.sel = L("moe_sel"), r.rw = L("moe_rw");
+  r.w1 = L("moe_w1"), r.s1 = L("moe_s1"), r.w3 = L("moe_w3"), r.s3 = L("moe_s3"), r.w2 = L("moe_w2"), r.s2 = L("moe_s2");
+  r.shw1 = L("moe_shw1"), r.shs1 = L("moe_shs1"), r.shw3 = L("moe_shw3"), r.shs3 = L("moe_shs3");
+  r.shw2 = L("moe_shw2"), r.shs2 = L("moe_shs2");
+  return r;
+}
+
+// The shared expert as MXFP4 (dsk::MoeSh4, DSGB10_DRAFT_FP4 bit 1) in the 9..16-row kernels: made from the FP8 shared expert, it must give
+// what the FP8 one gives up to the 4-bit rounding of its weights, with every other term of the sum untouched. Rows 8..15 of the input are
+// rows 7..0, so at 16 rows a row and its twin must agree bit for bit. With the reference files the bound on the rms difference is 0.35 (an
+// unrelated sum, from a layout fault, differs by 1 or more); with the random inputs it is derived:
+//   y = W2 h, h = silu(a) b, a = W1 x, b = W3 x; here a and b are N(0, 1.5^2) (the clamps at 10 are 6 sigma out). Each W becomes W + dW
+//   with dW independent of x, so the errors of the sums over K add as independent terms:
+//     rel^2 = E|dy|^2 / E|y|^2 = G e1^2 + e3^2 + e2^2 + 2 q^2
+//   e_i = |dW_i| / |W_i|, the conversion's relative rms error on Gaussian groups of 32 (scale 2^e0 or 2^(e0-1), whichever leaves the smaller
+//   squared error, e2m1 rounding): 0.117 in a host model of that rule over these matrices (3 x 2.9 M values; the same on 5 other seeds to
+//   0.0001). G = sigma_a^2 E[silu'(a)^2] / E[silu(a)^2] = 1.07 at sigma_a = 1.5 (dh = silu'(a) b da + silu(a) db). q = 0.027: the relative
+//   rms of h's rounding to e4m3, once in each arm. Together rel = 0.209. The host model of the whole expert (bf16 and e4m3 steps and clamps
+//   included) gives 0.201..0.218 on 6 draws of the weights, a spread of 0.005; the bound is 1.2 x 0.209, more than 8 times that spread. The
+//   routed experts only add to |y| (their cross term has mean 0), so the rows with them stay under the same bound.
+static void test_moe_sh4() {
+  const MoeRef R = moe_ref_inputs();
+  const Npy &x = R.x, &sel = R.sel, &rw = R.rw, &w1 = R.w1, &s1 = R.s1, &w3 = R.w3, &s3 = R.s3, &w2 = R.w2, &s2 = R.s2;
+  const Npy &shw1 = R.shw1, &shs1 = R.shs1, &shw3 = R.shw3, &shs3 = R.shs3, &shw2 = R.shw2, &shs2 = R.shs2;
+  const int E0 = w1.shape[0], I = w1.shape[1], D = x.shape[1];
+  constexpr double kEw = 0.117, kG = 1.07, kQ = 0.027;
+  const double predicted = std::sqrt((kG + 2) * kEw * kEw + 2 * kQ * kQ);
+  const double bound = R.random ? 1.2 * predicted : 0.35;
+  printf("9..16 rows: the shared expert as MXFP4 against the FP8 one (%d %s experts)\n", E0, R.random ? "random" : "reference");
+  if (R.random) printf("  random inputs (no moe_x.npy in %s): expected rms difference %.3f, bound %.3f\n", g_dir.c_str(), predicted, bound);
+  if (x.shape[0] != 8 || I != 576 || D != 5120) {
+    printf("  moe reference: %d x %d rows, I=%d, expected 8 x 5120, 576\n", (int)x.shape[0], D, I);
+    ++g_fail;
+    return;
+  }
+  auto tile4 = [&](const Npy& w, const Npy& s, int N, int K, const uint8_t*& wt, const uint8_t*& st) {
+    uint8_t *dw = dev(w), *ds = dev(s), *t = dev_alloc<uint8_t>(w.data.size()), *ts = dev_alloc<uint8_t>(s.data.size());
+    dsk::tile_fp4(dw, ds, t, ts, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw), cudaFree(ds);
+    wt = t, st = ts;
+  };
+  dsk::MoeWeights mw{};
+  tile4(w1, s1, E0 * I, D, mw.w1, mw.s1);
+  tile4(w3, s3, E0 * I, D, mw.w3, mw.s3);
+  tile4(w2, s2, E0 * D, I, mw.w2, mw.s2);
+  mw.sh_w1 = tiled_fp8(shw1, I, D), mw.sh_s1 = dev(shs1);
+  mw.sh_w3 = tiled_fp8(shw3, I, D), mw.sh_s3 = dev(shs3);
+  mw.sh_w2 = tiled_fp8(shw2, D, I), mw.sh_s2 = dev(shs2);
+  dsk::MoeSh4 q4;
+  auto mk4 = [&](const uint8_t* w8, const uint8_t* s8, int N, int K, const uint8_t*& w4, const uint8_t*& s4) {
+    uint8_t *a = dev_alloc<uint8_t>((size_t)N * K / 2), *b = dev_alloc<uint8_t>((size_t)N * K / 32);
+    dsk::quant_fp8_to_mxf4_l3(w8, s8, a, b, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    w4 = a, s4 = b;
+  };
+  mk4(mw.sh_w1, mw.sh_s1, I, D, q4.w1, q4.s1);
+  mk4(mw.sh_w3, mw.sh_s3, I, D, q4.w3, q4.s3);
+  mk4(mw.sh_w2, mw.sh_s2, D, I, q4.w2, q4.s2);
+
+  auto* dx = reinterpret_cast<__nv_bfloat16*>(dev_rows16(x.as<uint16_t>(), D));
+  uint8_t *dq = dev_alloc<uint8_t>((size_t)16 * D), *dqs = dev_alloc<uint8_t>((size_t)16 * D / 32);
+  dsk::act_quant(dx, 16, D, dq, dqs, 0);
+  uint8_t* ws = dev_alloc<uint8_t>(dsk::moe_workspace_bytes());
+  float *y8 = dev_alloc<float>((size_t)16 * D), *y4 = dev_alloc<float>((size_t)16 * D);
+  int* didx = dev_alloc<int>(96);
+  float* dwts = dev_alloc<float>(96);
+  std::vector<int> hi(96);
+  std::vector<float> hw(96), hz(96, 0.f);
+  for (int r = 0; r < 16; ++r)
+    for (int k = 0; k < 6; ++k) hi[r * 6 + k] = sel.as<int>()[src8(r) * 6 + k], hw[r * 6 + k] = rw.as<float>()[src8(r) * 6 + k];
+  CUDA_CHECK(cudaMemcpy(didx, hi.data(), 96 * 4, cudaMemcpyHostToDevice));
+  for (int zero = 0; zero < 2; ++zero) {  // routed weights zero (the shared expert alone), then the reference's
+    CUDA_CHECK(cudaMemcpy(dwts, (zero ? hz : hw).data(), 96 * 4, cudaMemcpyHostToDevice));
+    for (int m : {9, 10, 12, 15, 16}) {
+      dsk::MoeCfg cfg;
+      CUDA_CHECK(cudaMemset(y8, 0xFF, (size_t)16 * D * 4));
+      dsk::moe(dq, dqs, m, didx, dwts, mw, ws, y8, cfg, 0);
+      cfg.sh4 = &q4;
+      CUDA_CHECK(cudaMemset(y4, 0xFF, (size_t)16 * D * 4));
+      dsk::moe(dq, dqs, m, didx, dwts, mw, ws, y4, cfg, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const auto h8 = host(y8, (size_t)m * D), h4 = host(y4, (size_t)m * D);
+      double dd = 0, nn = 0;
+      for (size_t i = 0; i < h8.size(); ++i) dd += (double)(h4[i] - h8[i]) * (h4[i] - h8[i]), nn += (double)h8[i] * h8[i];
+      const double rel = std::sqrt(dd / std::max(nn, 1e-300));
+      size_t twin = 0;
+      if (m == 16)
+        for (int r = 8; r < 16; ++r)
+          for (int c = 0; c < D; ++c) twin += memcmp(&h4[(size_t)r * D + c], &h4[(size_t)(15 - r) * D + c], 4) != 0;
+      const bool ok = rel < bound && rel > 0 && twin == 0;  // a difference of 0 means the 4-bit copy was never read
+      g_fail += !ok;
+      printf("  %-14s M=%2d  %s  rms difference %.3g (bound %.3g) of the FP8 shared expert's output%s\n", zero ? "shared only" : "with routed", m,
+             ok ? "ok  " : "FAIL", rel, bound, m == 16 ? (twin ? ", twin rows DIFFER" : ", twin rows equal") : "");
+    }
+  }
+  cudaFree(dx), cudaFree(dq), cudaFree(dqs), cudaFree(ws), cudaFree(y8), cudaFree(y4), cudaFree(didx), cudaFree(dwts);
 }
 
 // The MoE at 9..16 rows: the reference layer's experts (12) and a synthetic pool of 128 (random MXFP4
@@ -4354,6 +4529,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "oea") test_oea_moe();
   if (only.empty() || only == "rows16") test_rows16_gemv();
   if (only.empty() || only == "rows16" || only == "rows16moe") test_rows16_moe();
+  if (only.empty() || only == "rows16" || only == "rows16moe" || only == "moe_sh4") test_moe_sh4();
   if (only.empty() || only == "prefill" || only == "p_fp8") test_prefill_fp8();
   if (only.empty() || only == "prefill" || only == "p_fp8" || only == "p_small") g_fail += small_gemms::run(false);
   if (only.empty() || only == "prefill" || only == "p_16") test_prefill_16();

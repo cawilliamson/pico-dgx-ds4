@@ -17,6 +17,7 @@
 #include <ctime>
 
 #include "model/copy_dev.h"
+#include "dspark/draft_rule.h"
 #include "model/exact_rule.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
@@ -1079,6 +1080,35 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       ++n;
     }
     if (rank == 0) std::printf("DSPARK_SIM=%s: %d tensors rounded in place\n", sim, n);
+  }
+  // DSGB10_DRAFT_FP4=BITS: the drafter's wq_b (8), wo_a (4), wo_b (2) and shared experts (1) again as MXFP4, made from the FP8 weights, for the batch passes of 2
+  // or 3 sessions (dspark.cu draft_batch). The FP8 weights stay: one-session passes, the wide pass and the certified head read them.
+  // The copies are taken here, with the other copies of the draft module, before the store is sized.
+  if (const int fp4 = dspark::rule::draft_fp4(getenv("DSGB10_DRAFT_FP4")); fp4 > 0) {
+    size_t bytes = 0;
+    auto mk4 = [&](const uint8_t* w8, const uint8_t* s8, int n, int k, const uint8_t*& w4, const uint8_t*& s4) {
+      uint8_t* q = dalloc<uint8_t>((size_t)n * k / 2);
+      uint8_t* sc = dalloc<uint8_t>((size_t)n * k / 32);
+      sync();
+      dsk::quant_fp8_to_mxf4_l3(w8, s8, q, sc, n, k, st);
+      w4 = q, s4 = sc;
+      sp.whole.push_back(q), sp.whole.push_back(sc);
+      bytes += (size_t)n * k / 2 + (size_t)n * k / 32;
+    };
+    for (dspark::BlockW& b : dw.b) {
+      if (fp4 & dspark::rule::kFp4WqB) mk4(b.wq_b, b.wq_b_s, 8192, dspark::kQLora, b.wq_b_4, b.wq_b_4s);
+      if (fp4 & dspark::rule::kFp4WoA) mk4(b.wo_a, b.wo_a_s, 2048, 4096, b.wo_a_4, b.wo_a_4s);
+      if (fp4 & dspark::rule::kFp4WoB) mk4(b.wo_b, b.wo_b_s, kDim, 2048, b.wo_b_4, b.wo_b_4s);
+      if (fp4 & dspark::rule::kFp4Shared) {  // w1 and w3 [576][5120], w2 [5120][576]: the routed experts' shapes
+        mk4(b.moe.sh_w1, b.moe.sh_s1, 576, kDim, b.moe_sh4.w1, b.moe_sh4.s1);
+        mk4(b.moe.sh_w3, b.moe.sh_s3, 576, kDim, b.moe_sh4.w3, b.moe_sh4.s3);
+        mk4(b.moe.sh_w2, b.moe.sh_s2, kDim, 576, b.moe_sh4.w2, b.moe_sh4.s2);
+      }
+    }
+    sync();
+    if (rank == 0)
+      std::printf("draft body as MXFP4 (DSGB10_DRAFT_FP4=%d): %.1f MiB a Spark beside the FP8 weights, read by batch passes of 2 or 3 sessions\n", fp4,
+                  bytes / 1048576.0);
   }
   sync();
   cudaFree(hc_tmp);

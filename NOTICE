@@ -30,6 +30,11 @@ with its licence:
   `tools/ablit/make_ablit.py` from the abliteration edit `abliteration-edit.npz` of the Hugging Face repository
   mrfakename/DeepSeek-V4.1-Flash-1214-abliterated (MIT) and from the checkpoint's shared-expert weights
   (DeepSeek-V4.1-Flash-1214, MIT, Copyright (c) 2023 DeepSeek).
+- `ds41f-4xgx10-switchless/engine/kernels/gemv_fp4.cu` (`gemm_fp4w_f32_p`, the MXFP4 head for many rows at once;
+  `quant_fp8_to_mxf4_l3`, `gemv_mxf4`, `gemv_mxf4_woa`, the draft model's weights as MXFP4), `engine/kernels/moe.cu`
+  (the shared expert's 4-bit copy in the 9..16-row kernels) and `engine/dspark/dspark.cu` (the splits rule `pass_splits`,
+  the 4-bit body of a batch pass): the work of bonellisystems (author michaeldeblok), adapted from the repository
+  shan-krish/pico-dgx-ds4 that carries it, commits ae83a334 and 7ab9b68 (MIT, the same LICENSE as this tree).
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.

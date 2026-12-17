@@ -55,6 +55,9 @@ inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCf
 // One block's tensors on this rank (docs/layout.md: names, cuts and tile layouts).
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
+  // DSGB10_DRAFT_FP4: wq_b, wo_a and wo_b again as e2m1 (dsk::quant_fp8_to_mxf4_l3's layout), read by a batch pass of 2 or 3 sessions
+  const uint8_t *wq_b_4 = nullptr, *wq_b_4s = nullptr, *wo_a_4 = nullptr, *wo_a_4s = nullptr, *wo_b_4 = nullptr, *wo_b_4s = nullptr;
+  dsk::MoeSh4 moe_sh4;  // and the shared expert's three matrices (read by the 9..16-row MoE kernels: dsk.h MoeSh4)
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;                               // [16]: this rank's heads
   const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream

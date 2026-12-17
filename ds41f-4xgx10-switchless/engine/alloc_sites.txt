@@ -172,6 +172,8 @@ Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dal
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 32)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint8_t>((size_t)dspark::kVocabRank * dspark::kMarkov)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint8_t>((size_t)dspark::kVocabRank * dspark::kMarkov / 1024)
+Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint8_t>((size_t)n * k / 2)
+Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint8_t>((size_t)n * k / 32)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	halloc<uint16_t>((size_t)ops::kOutSlots * kMaxSessRows * dspark::kMainK)
 Fixed	draft module buffers and graphs	model/spec.cu	Model::Impl::bind_spec	1	dalloc<ops::SpecState>(ops::kMaxSess)

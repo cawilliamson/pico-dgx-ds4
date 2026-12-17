@@ -13,6 +13,11 @@
 //  H8  DSGB10_NARROW_MOE: off when unset, empty or 0; 2..16 and each plus 32 are values; 1, 17..33, 49 and up, signs and text are refused
 //  H9  wide_disagree: four ranks alike agree; one rank of another build limit, another DSGB10_WIDE in force, or another DSGB10_WIDE_PRICE
 //      ratio is named (rank and both values). Its RED: built with -DPICO_OLD_RULES (no comparison) H9 fails
+//  H10 DSGB10_DRAFT_HEAD4_BATCH (dspark/draft_rule.h): unset, empty and 0 are off; 1..160 are values and return themselves; 161 and up,
+//      signs, spaces and text are refused; env_error names a value outside the range with its text
+//  H11 DSGB10_DRAFT_SPLITS: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
+//  H12 DSGB10_DRAFT_FP4: unset, empty and 0 are none; 1..15 are values (a sum of 1, 2, 4 and 8); 16 and up, signs and text are refused;
+//      env_error names a value outside them with its text
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -240,6 +245,65 @@ int main() {
     a[1].env[2] = 0, a[0].env[2] = env_text_hash("1");  // set on rank 0, unset on rank 1
     check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "unset on that rank") && std::strstr(msg, "rank 1"),
           "H9 env red: a setting rank 0 has and another rank lacks says that rank lacks it");
+  }
+
+  // H10 DSGB10_DRAFT_HEAD4_BATCH
+  {
+    using dspark::rule::head4_batch;
+    using dspark::rule::kMaxPassRows;
+    check(head4_batch(nullptr) == 0 && head4_batch("") == 0 && head4_batch("0") == 0, "H10 unset, empty and 0 are off");
+    int bad = 0;
+    for (int v = 1; v <= kMaxPassRows; ++v) bad += head4_batch(std::to_string(v).c_str()) != v;
+    check(bad == 0, "H10 every row count 1..160 is a value", bad);
+    for (const char* t : {"161", "1000", "-1", "+8", " 8", "8 ", "08x", "x", "0x10", "8.5", "99999999999999999999"})
+      check(head4_batch(t) == -1, t);
+    check(kMaxPassRows == 5 * 32, "H10 the most rows are 5 a session for 32 sessions");
+    const char* old = std::getenv("DSGB10_DRAFT_HEAD4_BATCH");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_DRAFT_HEAD4_BATCH", "161", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_DRAFT_HEAD4_BATCH=161") && std::strstr(msg, "1..160"), "H10 env_error names it");
+    setenv("DSGB10_DRAFT_HEAD4_BATCH", "16", 1);
+    check(env_error(msg, sizeof msg) == 0, "H10 env_error: 16 is good");
+    if (old) setenv("DSGB10_DRAFT_HEAD4_BATCH", keep.c_str(), 1);
+    else unsetenv("DSGB10_DRAFT_HEAD4_BATCH");
+  }
+
+  // H11 DSGB10_DRAFT_SPLITS
+  {
+    using dspark::rule::draft_splits;
+    check(draft_splits(nullptr) == 0 && draft_splits("") == 0 && draft_splits("0") == 0 && draft_splits("1") == 1, "H11 unset, empty, 0 and 1");
+    for (const char* t : {"2", "10", "01x", "-1", "+1", " 1", "1 ", "on", "true"}) check(draft_splits(t) == -1, t);
+    check(dspark::rule::kOneSplitRows == 48, "H11 one split from 48 rows");
+    const char* old = std::getenv("DSGB10_DRAFT_SPLITS");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_DRAFT_SPLITS", "2", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_DRAFT_SPLITS=2"), "H11 env_error names it");
+    setenv("DSGB10_DRAFT_SPLITS", "1", 1);
+    check(env_error(msg, sizeof msg) == 0, "H11 env_error: 1 is good");
+    if (old) setenv("DSGB10_DRAFT_SPLITS", keep.c_str(), 1);
+    else unsetenv("DSGB10_DRAFT_SPLITS");
+  }
+
+  // H12 DSGB10_DRAFT_FP4
+  {
+    using dspark::rule::draft_fp4;
+    check(draft_fp4(nullptr) == 0 && draft_fp4("") == 0 && draft_fp4("0") == 0, "H12 unset, empty and 0 are none");
+    for (int v = 0; v <= 20; ++v) {
+      const bool ok = v <= 15;
+      check(draft_fp4(std::to_string(v).c_str()) == (ok ? v : -1), "H12 the sums of 1, 2, 4 and 8 are values, nothing else", v);
+    }
+    for (const char* t : {"-2", "+2", " 2", "2 ", "02x", "x", "0x4", "1e1", "99999999999999999999"}) check(draft_fp4(t) == -1, t);
+    const char* old = std::getenv("DSGB10_DRAFT_FP4");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_DRAFT_FP4", "16", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_DRAFT_FP4=16"), "H12 env_error names it");
+    setenv("DSGB10_DRAFT_FP4", "15", 1);
+    check(env_error(msg, sizeof msg) == 0, "H12 env_error: 15 is good");
+    if (old) setenv("DSGB10_DRAFT_FP4", keep.c_str(), 1);
+    else unsetenv("DSGB10_DRAFT_FP4");
   }
 
   // the controls: the wrong rules must fail the checks above

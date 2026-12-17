@@ -64,6 +64,8 @@ struct Params {
   int oea_row0 = 0;
   // moe_rows' up kernel: which tasks this launch runs, 1 the routed experts', 2 the shared expert's (3 both)
   int part = 3;
+  // the shared expert's 4-bit copy (MoeCfg::sh4): last, so that no other member moves
+  MoeSh4 sh4{};
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -668,9 +670,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 // the epilogue one warp per row, or two rows per warp when there are fewer warps. Tensor cores only.
 // srowm: the scale row this lane gives the MMAs (row g + 8's for odd lanes), slive whether it is live.
 // CS: the routed scales from their 1-bit code, as in k_moe_up. SEL: the routed steps' form (act16, mma16; DSK_SEL16).
-template <int NT, int WK, int KU, bool CS = false, bool SEL = false>
+template <int NT, int WK, int KU, bool CS = false, bool SEL = false, bool SH4 = false>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) {
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
+  static_assert(!(SH4 && CS), "the shared expert's 4-bit copy has no scale code");
   constexpr int RB = kMaxRows, WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
   __shared__ Union<RB> U;
   __shared__ float red[WK][RB][64];
@@ -729,7 +732,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  bool pre = !SH4 && task < kJB;  // the first task is the shared expert's: its weights need nothing upstream (SH4: it reads 4-bit weights, as a routed one)
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -751,7 +754,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
-    if (sh) {
+    if (sh && !SH4) {
       if (!pre) {
         setup8(jb);
         load8(c8a, s8a, p0);
@@ -764,12 +767,19 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
         comp8(c8b, s8b, p + KH);
       }
     } else {
-      const int e = U.id[u];
+      const int e = SH4 && sh ? 0 : U.id[u];
       const uint8_t* w4[NT];
       const uint8_t* sr4[NT];
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
+        if constexpr (SH4) {  // the shared expert: the routed experts' tiles of its own copy
+          if (sh) {
+            w4[i] = (ti < 2 ? a.sh4.w1 : a.sh4.w3) + (size_t)tile * (kP1 * 512) + lane * 16;
+            sr4[i] = (ti < 2 ? a.sh4.s1 : a.sh4.s3) + (size_t)tile * (kP1 * 32) + g * 4;
+            continue;
+          }
+        }
         w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
         sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
       }
@@ -1098,10 +1108,11 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
 // per thread) in unit order, i.e. in expert-id order with the shared expert last: k_moe_down's fold,
 // so the same bits, without keeping every unit's outputs (97 experts x 16 rows would not fit). CS: w2's
 // scales from their 1-bit code, as in k_moe_down.
-template <int W, int R, bool CS = false>
+template <int W, int R, bool CS = false, bool SH4 = false>
 __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   constexpr int RB = kMaxRows, kOut = (RB * 16 * R + 32 * W - 1) / (32 * W);  // outputs per thread
   static_assert(W % R == 0, "a round holds whole experts");
+  static_assert(!(SH4 && CS), "the shared expert's 4-bit copy has no scale code");
   __shared__ __nv_bfloat16 outs[2][W][RB][16];  // a round's outputs: [its units][row][the unit's tile's columns]
   __shared__ Union<RB> U;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -1109,7 +1120,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2, slive = odd ? live2 : live;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
+  const int nr = U.n * R, nunits = nr + (SH4 ? R : 2 * R), nround = (nunits + W - 1) / W;  // SH4: the shared expert's tiles are units like a routed one's
   __shared__ uint32_t sfl[CS ? RB * kTopK * R : 1];  // CS: k_moe_down's flags
   if constexpr (CS) {
 #pragma unroll 1
@@ -1126,6 +1137,12 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       const uint8_t* sr = a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32) + g * 4;
 #pragma unroll
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
+    } else if constexpr (SH4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.sh4.w2 + (size_t)tile * (kP2 * 512) + lane * 16;
+      const uint8_t* sr = a.sh4.s2 + (size_t)tile * (kP2 * 32) + g * 4;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1138,13 +1155,13 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   // unit q's outputs (bf16) into o [row][column of its tile]
   auto comp = [&](const uint4 (&b)[kP2], const uint32_t (&s)[kP2], int q, __nv_bfloat16 (&o)[RB][16]) {
     float c[2][4] = {};
-    const bool sh = q >= nr;
+    const bool sh = q >= nr, sh8 = sh && !SH4;  // sh8: the FP8 shared expert, in halves of 8 rows
     const int slot = sh ? RB * kTopK : q / R;
-    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh8 ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     const uint8_t* arow = base + (size_t)(live ? g : 0) * kInter;
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
-    if (!sh) {
+    if (!sh8) {
 #pragma unroll
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2], av2[2];
@@ -1164,14 +1181,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         mma8h(c[0], av, av2, sfa, b[p], s[p], lo);
       }
     }
-    const int col = sh ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;  // the shared expert: one 8-row half per unit
+    const int col = sh8 ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;  // the FP8 shared expert: one 8-row half per unit
     if (live) {
       o[g][col] = __float2bfloat16_rn(c[0][0]), o[g][col + 1] = __float2bfloat16_rn(c[0][1]);
-      if (!sh) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
+      if (!sh8) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
     }
     if (live2) {
       o[g + 8][col] = __float2bfloat16_rn(c[0][2]), o[g + 8][col + 1] = __float2bfloat16_rn(c[0][3]);
-      if (!sh) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
+      if (!sh8) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
     }
   };
   auto load_cs = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int q) {
@@ -1246,7 +1263,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         if (q >= nr) break;
         if (U.rows[q / R] >> m & 1) x += __bfloat162float(ob[jj][m][c16]);
       }
-      const int js = nr + 2 * tile + (c16 >> 3) - k * W;
+      const int js = nr + (SH4 ? tile : 2 * tile + (c16 >> 3)) - k * W;
       if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
       v[j] = x;
     }
@@ -2637,6 +2654,17 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true>;
     else return k_moe_up_r16<NT, WK, KU, true, SEL>;
   }();
+  if constexpr (RB != kLowRows && NT == 2 && WK == 4 && KU == 2 && !SEL) {  // the engine's 9..16-row kernel, with the shared expert's 4-bit copy
+    if (p.sh4.w1 && p.sh4.w3 && !(p.w.c1.code && p.w.c3.code)) {
+      constexpr auto kernel4 = k_moe_up_r16<NT, WK, KU, false, SEL, true>;
+      static const int resident4 = resident_ctas(kernel4, threads, 0);
+      const int tasks = kJB * (1 + kTopK * p.M);
+      int grid4 = cfg.up_grid > 0 ? cfg.up_grid : resident4;
+      grid4 = grid4 < tasks ? grid4 : tasks;
+      launch_pdl(kernel4, dim3(grid4), dim3(threads), 0, st, cfg.pdl, p);
+      return;
+    }
+  }
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
   static const int resident = resident_ctas(kernel, threads, 0);
   static const int resident_cs = resident_ctas(kernel_cs, threads, 0);
@@ -2671,6 +2699,12 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
       if constexpr (kCs) return k_moe_down_r16<W, R, true>;
       else return k_moe_down_r16<W, R>;
     }();
+    if constexpr (kCs) {  // the engine's, with the shared expert's 4-bit copy
+      if (p.sh4.w2 && !p.w.c2.code) {
+        launch_pdl(k_moe_down_r16<W, R, false, true>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
+        return;
+      }
+    }
     launch_pdl(kCs && p.w.c2.code ? kernel_cs : k_moe_down_r16<W, R>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl,
                p);
   }
@@ -2807,6 +2841,7 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, idx, wts, M, w, hq, hq + moe_hs_offset(M), y};
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
+  if (cfg.sh4) p.sh4 = *cfg.sh4;
   run_moe(p, cfg, st);
 }
 

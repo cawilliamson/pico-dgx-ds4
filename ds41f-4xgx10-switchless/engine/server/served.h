@@ -66,6 +66,8 @@ inline constexpr Env kEnv[] = {
     {"DSK_DOWN128", "7"},
     // the store: every pair a move copies is summed on the device; a pair that differs stops the rank (model/state.cu)
     {"DSGB10_MOVE_CHECK", "1"},
+    // batch draft passes: the 4-bit head read once for all sessions, and one attention split per row (only drafts change)
+    {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_DRAFT_SPLITS", "1"},
 };
 #else
 inline constexpr Flag kFlags[1] = {{nullptr, nullptr, false}};

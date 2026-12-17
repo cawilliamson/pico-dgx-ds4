@@ -264,6 +264,12 @@ pico-dgx-ds4's `a40eeb8` by Pico.
 **Drafts chosen with the sampler's noise.** For sampled requests without a seed. Off by default: no speed difference was measured.
 - Settings: `DSGB10_GSAMPLE=1`, `DSGB10_GCOUPLE=0.8`.
 
+**Batch draft passes read less.** A draft pass of several sessions reads the 4-bit head once for all of them, and a pass of 48 rows or
+more attends in one split a row. The kernels are bonellisystems' (shan-krish/pico-dgx-ds4, `ae83a334`, `7ab9b68`).
+- Settings: `DSGB10_DRAFT_HEAD4_BATCH` (160; `0` turns it off), `DSGB10_DRAFT_SPLITS` (`1`; `0` turns it off); `DSGB10_DRAFT_FP4`
+  (off: 4-bit copies of the drafter's dense weights).
+- Measured: TG +0.3 to +1.0 % at 16 to 32 users. Only drafts change.
+
 ## Images and video
 
 [`docs/vision.md`](docs/vision.md), [`docs/media.md`](docs/media.md)

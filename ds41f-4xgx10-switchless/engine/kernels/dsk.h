@@ -272,6 +272,21 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// The same weights for any number of rows M >= 1 at once (read once: tiles of up to 192 rows), with N a multiple of 64 and K a multiple of 128:
+// each row's outputs are gemv_fp4w_f32's with wk 1 (one warp over K) in the same order, whatever the other rows are.
+void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                     cudaStream_t st);
+// The drafter's dense weights as MXFP4, for its batch passes (DSGB10_DRAFT_FP4; the work of bonellisystems, author michaeldeblok,
+// adapted from shan-krish/pico-dgx-ds4 commit 7ab9b68, MIT). quant_fp8_to_mxf4_l3: e4m3 W8 [N/8][K/64][8 rows][64 B] with ue8m0 S8 [N/32][K/32] (32x32 blocks) -> e2m1 W4
+// [N/16][K/64][32 lanes][16 B] with ue8m0 S4 [N/16][K/64][8][4] (tile_fp4's layout), each group of 32 along K under the scale
+// of the two nearest above its largest value that leaves the smaller squared error. N is a multiple of 16 and K of 64.
+// gemv_mxf4: xq / xs from act_quant, M <= kMaxRows rows, bf16 out; gemv_mxf4_woa: the block-diagonal wo_a (cfg: rows_cta 32), its
+// output quantized to e4m3 in oq / os.
+void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uint8_t* S4, int N, int K, cudaStream_t st);
+void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+               __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                   int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
@@ -345,6 +360,13 @@ struct MoeWeights {
   ScaleCode c1{}, c3{}, c2{};
 };
 
+// The shared expert's weights again as MXFP4, in the routed experts' tile layout (quant_fp8_to_mxf4_l3: w1 and w3 [576][5120],
+// w2 [5120][576]); read by the 9..16-row kernels moe_up_r16 <2, 4, 2> and moe_down_r16 <8, 4> (MoeCfg up16 4, down16 2) of weights
+// without the scale code, in place of the FP8 shared expert. From the same commit.
+struct MoeSh4 {
+  const uint8_t *w1 = nullptr, *s1 = nullptr, *w3 = nullptr, *s3 = nullptr, *w2 = nullptr, *s2 = nullptr;
+};
+
 struct MoeCfg {
   int up = 0, down = 4;  // kernel variants (moe.cu); up 6..9 do the routed dot products on CUDA cores
   int up_grid = 0;       // CTAs of the persistent first kernel; 0 = all that fit
@@ -359,6 +381,7 @@ struct MoeCfg {
                              // (k_moe_down_t16; DSK_DOWN16=1 puts it in 2's place), 6 its test control, 8 the
                              // same asking for three steps' activations at a time (DSK_DOWN16=3). up16 5: 4 with
                              // selector MMAs and 16-bit scale loads (DSK_SEL16=1 puts it in 4's place)
+  const MoeSh4* sh4 = nullptr;  // given: the shared expert's 4-bit copy where a kernel above reads it (otherwise the FP8 one); last, so that {up, down, ..} still reads
 };
 
 // down16 2, 5 or 8, on the scale code: the blocks of it that fit an SM, its registers a thread, its shared bytes a block, its stack bytes a thread

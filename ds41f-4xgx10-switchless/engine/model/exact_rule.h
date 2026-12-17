@@ -20,6 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dspark/draft_rule.h"
+
 namespace model::exact {
 
 // A whole decimal number, no sign, no trailing text. false: not one.
@@ -130,6 +132,11 @@ inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S", 
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
                                             "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
+// Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH, DSGB10_DRAFT_FP4 and DSGB10_DRAFT_SPLITS (dspark/draft_rule.h). They change only the numbers a
+// rank computes for its own share (its vocabulary slice's logits, its heads' attention, its share of the weights), and every rank takes the drafts and the
+// confidences from collectives (the argmax over the ranks' candidates, the all-gather of the logits' records, the all-reduces of
+// the layers' outputs), so ranks that differ still draft alike, make the same collective calls and verify the same rows. Set them
+// with --setenv on every rank nonetheless, because ranks that differ draft from a mix.
 inline uint32_t fnv32(const void* p, size_t n, uint32_t h = 2166136261u) {
   const unsigned char* b = (const unsigned char*)p;
   for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 16777619u;
@@ -209,6 +216,13 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   return env_error(norm, wide, mt, gq, r16, nullptr, msg, n);
 }
 inline int env_error(char* msg, size_t n) {
+  if (dspark::rule::draft_fp4(std::getenv("DSGB10_DRAFT_FP4")) < 0)
+    return std::snprintf(msg, n, "DSGB10_DRAFT_FP4=%s: 0, or a sum of 1 (shared experts), 2 (wo_b), 4 (wo_a) and 8 (wq_b)", std::getenv("DSGB10_DRAFT_FP4")), 1;
+  if (dspark::rule::draft_splits(std::getenv("DSGB10_DRAFT_SPLITS")) < 0)
+    return std::snprintf(msg, n, "DSGB10_DRAFT_SPLITS=%s: 0 or 1", std::getenv("DSGB10_DRAFT_SPLITS")), 1;
+  if (dspark::rule::head4_batch(std::getenv("DSGB10_DRAFT_HEAD4_BATCH")) < 0)
+    return std::snprintf(msg, n, "DSGB10_DRAFT_HEAD4_BATCH=%s: 0, or 1..%d (the most rows of a draft pass)",
+                         std::getenv("DSGB10_DRAFT_HEAD4_BATCH"), dspark::rule::kMaxPassRows), 1;
   if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;
