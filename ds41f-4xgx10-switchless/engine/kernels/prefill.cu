@@ -2318,6 +2318,8 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
 }
 
 void prefill_tuning(const PrefillTuning& t) { g_tune = t; }
+int prefill_rs_blocks() { return g_tune.rs; }
+int prefill_comb_blocks() { return g_tune.comb; }
 
 namespace {
 std::string g_pf_file, g_pf_text = "\x01";
@@ -2326,7 +2328,7 @@ int g_pf_rank = -1;
 void pf_apply(const std::string& text) {
   if (text == g_pf_text) return;
   g_pf_text = text;
-  int hc = 0, gate = 0, sh = 0, down = 0;
+  int hc = 0, gate = 0, sh = 0, down = 0, rs = 8, comb = 32, hcr = 32;
   size_t i = 0;
   while (i < text.size()) {
     size_t j = text.find(',', i);
@@ -2343,12 +2345,19 @@ void pf_apply(const std::string& text) {
     else if (name == "sh") sh = v >= 0 ? v : 256;
     else if (name == "small") gate = sh = v >= 0 ? v : 256;
     else if (name == "down") down = v >= 0 ? v : 4096;
-    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down)", tok.c_str());
+    else if (name == "rs") rs = v;
+    else if (name == "comb") comb = v;
+    else if (name == "hcr") hcr = v;
+    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, rs, comb, hcr)", tok.c_str());
   }
   if (hc > 512) die("DSGB10_PF_TUNE: hc=%d (at most 512 rows a rank)", hc);
-  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down;
+  // every block of an exchange's kernel waits for the others, so all of them must run at once: at most one per SM
+  if (rs < 1 || rs > 48 || comb < 1 || comb > 48) die("DSGB10_PF_TUNE: rs=%d comb=%d (1 to 48 blocks)", rs, comb);
+  if (hcr != 4 && hcr != 8 && hcr != 16 && hcr != 32) die("DSGB10_PF_TUNE: hcr=%d (4, 8, 16 or 32 rows)", hcr);
+  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.rs = rs, g_tune.comb = comb;
   hc_boundary_split(hc, 0);
-  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d\n", g_pf_rank, hc, gate, sh, down);
+  hc_boundary_tuning(hcr);
+  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d rs %d comb %d hcr %d\n", g_pf_rank, hc, gate, sh, down, rs, comb, hcr);
 }
 }  // namespace
 

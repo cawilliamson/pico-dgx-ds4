@@ -37,7 +37,7 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   burst rule, every prompt that waits beside decoding sessions shares one budget a gap: the gap less the edge of the run that follows
   and the time already spent on prompts, counted as the silence of the session longest without a token among those that can run (one
   parked on the SSD or waiting for the pool is not counted; a prompt read whole joins with its first token). A prompt that fits what is left is read whole, back to
-  back with the others; one that does not is read as far as a piece fits (with `DSGB10_PIECE_FINE=1` the smallest is 128 rows), its
+  back with the others; one that does not is read as far as a piece fits, its
   last piece with its replay; when nothing more fits, the decoders run for the run's edge and the budget is whole again. The prompt with
   the fewest rows left is read first (ties: the earlier arrival), and one that 8 later prompts were read before keeps its place from
   then on (a pass is counted whenever a prompt begins before one that arrived earlier, a long prompt's too, so the fewest-first begin
@@ -95,9 +95,7 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
   for one). `--interleave-rows N` fixes it instead. When not even 1,024 rows fit (slow decode steps: the decoders' wait beyond the
   piece past about 430 ms), no piece keeps the gap: the engine logs "no piece of a long prompt keeps the gap" when that begins and
   "pieces keep the gap again" when a piece fits with 5 % of the gap to spare (so an edge near the threshold does not repeat the line), and reads 1,024 rows, so the prompt keeps its pace and the decoders wait the piece and that
-  edge. Started with `--setenv DSGB10_PIECE_FINE=1` (the start line says so), the piece is then the largest multiple of 128 rows that
-  does keep the gap, and the pieces still end on every multiple of 1,024: the gap is kept and the prompt reads slower; 1,024 rows
-  only when not even 128 fit.
+  edge.
 - **The last piece carries the replay.** A prompt's last piece also runs the decoder's replay over its last 128 rows and the head, in
   the same command: about 89 ms beyond its rows (measured with nobody decoding; learned from the last pieces read beside decoders).
   Beside decoders the piece that would end the prompt is cut so that the last piece and its replay fit the gap (its rows are free:

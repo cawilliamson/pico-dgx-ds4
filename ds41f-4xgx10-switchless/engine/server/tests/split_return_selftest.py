@@ -560,7 +560,7 @@ if os.path.exists(B10):
     ob = open(B10, errors='replace').read()
     report('exchrow', 'def exchange_turn(' not in ob and 'giveback_violations' not in ob and 'within 1 s of the CANCEL' not in ob and 'can begin' not in ob, 'control: the file as it was has none of them (RED)')
 # three journal counts in every row (one helper), and a2n's three steps before its fillers
-JT = ('serve: BUG: every flight waits for an extension (3 flights)\n'
+JT = ('serve: every flight waits for an extension (3 flights)\n'
       'serve: every request in flight waits for the pool (4 paused, 0 waiting for a slot): nothing can be imaged: they wait for a request to end\n'
       'serve: every request in flight waits for the pool (4 paused, 0 waiting for a slot): the imager makes room (0 image jobs queued, 2 conversations to image)\n'
       'serve: req 5 grows: its reservation reaches 12000 positions (was 8000)\n'
@@ -667,7 +667,7 @@ _run = os.path.join(os.path.dirname(os.path.abspath(FILE)), 'split_test.py.earli
 if os.path.exists(_run):
     report('extwait', not ext_waits_for_last(open(_run, errors='replace').read()), 'control: the earlier version reads the premise at once (RED)')
 # row ext's journal checks: the engine's lines of one standstill with a park, each count read in its place
-BUG_W = 'serve: BUG: every flight waits for an extension (4 flights)'
+BUG_W = 'serve: every flight waits for an extension (4 flights)'
 ENDS_W = 'serve: req 8 ends at 8858 tokens (length): every request that holds memory waits to grow and nothing can be freed (4 requests, 688 numbers in the pool)'
 PARK_W = 'serve: req 8 parked at 364301 tokens, 8858 of them its reply: every request that holds memory waits to grow; its conversation (110 numbers) is on the SSD'
 GOES_W = 'serve: req 8 goes on from the SSD at 364301 tokens, 8858 of them its reply (parked 41.3 s)'

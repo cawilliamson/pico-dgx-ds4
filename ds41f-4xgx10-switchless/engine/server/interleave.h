@@ -23,8 +23,6 @@ struct Settings {
   int burst_max_ms = 1000;   // --interleave-burst-max-ms: one decode window at most
   int rows = 0;              // --interleave-rows: a fixed piece size while others decode (0: from the gap)
   int prefill_rows = 8192;   // --prefill-rows: the buffers, and the piece size when nobody decodes
-  // DSGB10_PIECE_FINE, see docs/options.md
-  bool fine = false;
   // DSGB10_BURST_GAP, see docs/options.md
   int burst_gap = 0;
   // DSGB10_RUN_EDGE, see docs/options.md
@@ -168,11 +166,11 @@ inline int fit_rows(const Settings& st, const Cost& c, double step_ms, bool fine
 inline int piece_rows(const Settings& st, const Cost& c, double step_ms, bool decoders) {
   if (!decoders) return st.prefill_rows;
   if (st.rows > 0) return std::max(kAlign, std::min(st.rows / kAlign * kAlign, st.prefill_rows));
-  const int f = fit_rows(st, c, step_ms, st.fine);
+  const int f = fit_rows(st, c, step_ms, false);
   return f > 0 ? f : kAlign;
 }
 // Whether a piece keeps the gap at this edge.
-inline bool piece_fits(const Settings& st, const Cost& c, double step_ms) { return fit_rows(st, c, step_ms, st.fine) > 0; }
+inline bool piece_fits(const Settings& st, const Cost& c, double step_ms) { return fit_rows(st, c, step_ms, false) > 0; }
 // The "no piece keeps the gap" log line clears only when a piece fits with kGapLineMargin to spare.
 constexpr double kGapLineMargin = 0.05;
 inline bool gap_state(bool was_fitting, const Settings& st, const Cost& c, double step_ms) {
@@ -766,7 +764,6 @@ inline bool control_taken(const char* name, const char* value) {
   const std::string n = name;
   if (n == "DSGB10_BURST_GAP") return v >= 0 && v <= 2;
   if (n == "DSGB10_RUN_EDGE") return v >= 0 && v <= 3;
-  if (n == "DSGB10_PIECE_FINE") return v == 0 || v == 1;
   return true;
 }
 
@@ -842,7 +839,7 @@ inline Unit burst_unit(const Settings& st, const Cost& c, int pos, int n, bool c
 #endif
   if (c.piece_ms(left) + (ced ? c.last_extra_ms() : 0.0) <= room_ms(st, edge_ms, spent_ms)) return {left, true};
   const double beyond = edge_ms + spent_ms;
-  int R = fit_rows(st, c, beyond, st.fine);
+  int R = fit_rows(st, c, beyond, false);
   if (R == 0) {
 #ifdef PICO_SPENT_FIRST
     if (spent_ms > 0) return {};

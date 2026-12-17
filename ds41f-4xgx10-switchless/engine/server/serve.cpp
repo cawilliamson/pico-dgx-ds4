@@ -924,10 +924,10 @@ class Server {
   };
   Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
       : m_(m), ring_(ring), wd_(wd), o_(o), keep_age_s_(o.keep_age_s), extend_(o.extend), io_(io), budget_(budget), slot_(m.slots(), 0), il_(o.interleave) {
-    // DSGB10_PIECE_FINE, DSGB10_BURST_GAP, DSGB10_RUN_EDGE: see docs/options.md; the start prints what runs.
-    for (const char* name : {"DSGB10_BURST_GAP", "DSGB10_RUN_EDGE", "DSGB10_PIECE_FINE"})
+    // DSGB10_BURST_GAP and DSGB10_RUN_EDGE are described in docs/options.md; the start prints what runs.
+    for (const char* name : {"DSGB10_BURST_GAP", "DSGB10_RUN_EDGE"})
       if (const char* e = std::getenv(name); e && *e && !il::control_taken(name, e))
-        std::printf("serve: %s=%s is not a value it takes (DSGB10_BURST_GAP: 0, 1 or 2; DSGB10_RUN_EDGE: 0, 1, 2 or 3; DSGB10_PIECE_FINE: 0 or 1): the default runs\n", name, e);
+        std::printf("serve: %s=%s is not a value it takes (DSGB10_BURST_GAP: 0, 1 or 2; DSGB10_RUN_EDGE: 0, 1, 2 or 3): the default runs\n", name, e);
     il::start_controls(il_, std::getenv("DSGB10_BURST_GAP"), std::getenv("DSGB10_RUN_EDGE"));
     if (il_.burst_gap == 1 || il_.burst_gap == 2)
       std::printf("serve: DSGB10_BURST_GAP=%d: prompts beside decoders share one budget a gap (the time spent since the decoders' last run counted), "
@@ -941,11 +941,6 @@ class Server {
                   il_.window_counted ? " the decoders' window between a reader's units is a count of steps, the run ending by itself (as paused)" : "");
     else
       std::printf("serve: DSGB10_RUN_EDGE=0: the edge charged is a full step, the decoders' window a time (a test control)\n");
-    if (const char* e = std::getenv("DSGB10_PIECE_FINE"); e && il::control_taken("DSGB10_PIECE_FINE", e) && std::atoi(e) == 1) {
-      il_.fine = true;
-      std::printf("serve: DSGB10_PIECE_FINE=1: when no 1,024-row piece of a long prompt keeps the gap beside decoders, its pieces are the "
-                  "largest multiple of 128 rows that does (the gap kept, the prompt slower)\n");
-    }
     if (o.kv_split || o.imager) {  // the marks, in numbers: the room off keeps between requests (max(256 MiB, 1/16 of the pool)) is the high mark
       const size_t cap = m.state_ceiling(), room = std::max<size_t>(256ull << 20, cap / 16);
       const model::Model::PoolStats ps = m.pool_stats();
@@ -2677,8 +2672,7 @@ class Server {
           if (fits) std::printf("serve: a long prompt's pieces keep the gap again (the decoders' wait beyond a piece %.0f ms)\n", sz);
           else
             std::printf("serve: no piece of a long prompt keeps the gap of %d ms beside decoders (the wait beyond a piece %.0f ms): pieces of %d rows, "
-                        "the decoders wait about %.0f ms%s\n", sr.gap_ms, sz, il::piece_rows(sr, il_cost_, sz, dec), il_cost_.piece_ms(il::piece_rows(sr, il_cost_, sz, dec)) + sz,
-                        sr.fine ? "" : " (DSGB10_PIECE_FINE=1 sizes smaller pieces when one of 128 rows or more fits)");
+                        "the decoders wait about %.0f ms\n", sr.gap_ms, sz, il::piece_rows(sr, il_cost_, sz, dec), il_cost_.piece_ms(il::piece_rows(sr, il_cost_, sz, dec)) + sz);
         }
         // an image request's piece is sized so its image rows cost no more than a text piece (il::piece_rows_img)
         const auto img_of = [&](int rows) { return img_rows_in(P.f, r.pos, rows); };
@@ -4930,7 +4924,7 @@ class Server {
     // (--slice 0, whose flights are never paused, cannot break it; the served setting can)
 #ifdef PICO_OLD_RULES
     if (fl.empty() && ext_waits > 0 && (size_t)ext_waits == rot_.size() && ++ext_stall_ == 2)
-      std::printf("serve: BUG: every flight waits for an extension (%d flights)\n", ext_waits);
+      std::printf("serve: every flight waits for an extension (%d flights)\n", ext_waits);
     if (!fl.empty() || ext_waits == 0) ext_stall_ = 0;
     if (fl.empty() && start_waits && pfq_.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));  // nothing else flies: the pool is asked again shortly
 #else
@@ -4943,7 +4937,7 @@ class Server {
         if (ext_since_ == 0) ext_since_ = tn;
         if (!ext_noted_ && tn - ext_since_ >= 2.0) {
           ext_noted_ = true;
-          std::printf("serve: BUG: every flight waits for an extension (%d flights)\n", ext_waits);
+          std::printf("serve: every flight waits for an extension (%d flights)\n", ext_waits);
         }
         if (reclaim::ext_end_due(tn - ext_since_, tn - ext_end_last_)) {  // one waiter is parked on the SSD: its conversation leaves the pool, nothing is ended
           std::vector<int> held;

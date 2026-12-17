@@ -235,9 +235,6 @@ int main() {
   eq(il::piece_rows(st, c, 25.77, true), 2048, "gap 300: 2154 -> 2048");
   st.gap_ms = 150;
   eq(il::piece_rows(st, c, 25.77, true), 1024, "gap 150: 1,024 rows do not fit (170 ms + 25.77): the default reads 1,024 (the floor)");
-  st.fine = true;
-  eq(il::piece_rows(st, c, 25.77, true), 512, "red: and with fine pieces 524 fit -> 512, a multiple of 128 (1,024 by the old floor)");
-  st.fine = false;
   st.gap_ms = 5000;
   eq(il::piece_rows(st, c, 25.77, true), 8192, "a long gap: capped by prefill_rows");
   st.gap_ms = 600;
@@ -732,48 +729,16 @@ int main() {
           "with the encoder beside decode an image request of whole_rows or less is a brief reader (its pieces sized with the run's edge, as text's)");
   }
   {
-    il::Settings s0;
-    s0.fine = true;
-    const il::Settings sd;
+    const il::Settings s0, sd;
     const il::Cost c0;
-    check(!sd.fine, "the default is the 1,024 floor (fine pieces only with DSGB10_PIECE_FINE=1)");
     eq(il::piece_rows(sd, c0, 450.0, true), 1024, "the default at an edge of 450 ms: 1,024 rows, over the gap");
     check(!il::piece_fits(sd, c0, 450.0) && il::piece_fits(sd, c0, 420.0), "and the server is told no piece fits there (it logs it), but one does at 420 ms");
     eq(il::piece_rows(s0, c0, 420.0, true), 1024, "an edge of 420 ms: 1,024 rows still fit (170.2 + 420 ms)");
-    eq(il::piece_rows(s0, c0, 450.0, true), 768, "red: fine, an edge of 450 ms: (600-450-76)/0.092 = 804 -> 768 rows");
-    check(il::piece_fits(s0, c0, 450.0) && c0.piece_ms(768) + 450.0 <= s0.gap_ms && c0.piece_ms(1024) + 450.0 > s0.gap_ms,
-          "768 rows and that edge fit the gap; 1,024 rows are 20 ms over it");
-    eq(il::piece_rows(s0, c0, 500.0, true), 256, "red: fine, an edge of 500 ms: 260 -> 256 rows");
-    eq(il::piece_rows(s0, c0, 515.0, true), 1024, "an edge of 515 ms: not even 128 rows fit (87.8 + 515 ms): no piece keeps the gap, 1,024 rows are read");
-    check(!il::piece_fits(s0, c0, 515.0), "(the smallest piece is over the gap there: the server logs it)");
     eq(il::piece_rows(s0, c0, 700.0, true), 1024, "an edge past the gap: 1,024 rows");
     {
       il::Settings fx = s0;
       fx.rows = 2048;
       eq(il::piece_rows(fx, c0, 500.0, true), 2048, "a fixed piece size is kept as set");
-    }
-    const auto longest = [&](double edge, int n, int* pieces) {
-      double worst = 0;
-      int pos = 0;
-      *pieces = 0;
-      while (pos < n) {
-        const int R = il::adjust_piece(il::piece_rows(s0, c0, edge, true), pos, n, false, s0.prefill_rows);
-        worst = std::max(worst, c0.piece_ms(R) + edge);
-        pos += R, ++*pieces;
-      }
-      return worst;
-    };
-    int np = 0;
-    const double w480 = longest(480.0, 10000, &np);
-    std::printf("     an edge of 480 ms, 10,000 rows: %d pieces, the decoders' longest silence %.0f ms (gap %d)\n", np, w480, s0.gap_ms);
-    check(w480 <= s0.gap_ms, "red: at an edge of 480 ms every piece's silence fits the gap (650 ms by the old floor)");
-    {
-      int pos = 0, on_multiple = 0, n = 0;
-      while (pos < 10000) {
-        pos += il::adjust_piece(il::piece_rows(s0, c0, 480.0, true), pos, 10000, false, s0.prefill_rows);
-        on_multiple += pos % il::kAlign == 0, ++n;
-      }
-      check(on_multiple == 10000 / il::kAlign && n > on_multiple, "the smaller pieces still end on every multiple of 1,024 (where the window snapshots sit)");
     }
     check(!il::one_piece(s0, c0, 800, false, 192.0, 480.0), "red: an 800-row turn at that edge is read in pieces (384 rows fit, the floor read it whole)");
     check(il::one_piece(s0, c0, 50, false, 230.0, il::Edge{530.0}.value(230.0)) && !il::one_piece(s0, c0, 1000, false, 230.0, il::Edge{530.0}.value(230.0), c0.last_extra_ms()),
@@ -831,10 +796,8 @@ int main() {
     check(il::read_whole(s0, 4500, il::whole_read_ms(c0, 4500, true, false), e1) && !il::read_whole(s0, 4500, il::whole_read_ms(c0, 4500, true, false, c0.last_extra_ms()), e1),
           "red: the gap rule counts the replay: 4,500 rows fit the gap alone (490 + 64 ms) and not with it (643 ms)");
     eq(il::last_piece_rows(s0, c0, 425.0, true), il::kReplay, "red: at an edge of 425 ms no last piece fits with its replay: kReplay rows, not 1,024 (the default)");
-    il::Settings sfn;
-    sfn.fine = true;
-    eq(il::last_piece_rows(sfn, c0, 425.0, true), il::kReplay, "red: the same with fine pieces");
-    for (const il::Settings& sx : {s0, sfn}) {
+    {
+      const il::Settings& sx = s0;
       double over = 0, at = 0;
       for (double edge = 380.0; edge <= 560.0; edge += 1.0)
         for (const int n : {1000, 20000}) {
@@ -852,7 +815,7 @@ int main() {
           const double bound = std::max<double>(sx.gap_ms, c0.piece_ms(il::kReplay) + c0.replay_ms + edge) + c0.k * c0.per_row_ms * il::kFine;
           if (worst - bound > over) over = worst - bound, at = edge;
         }
-      check(over < 0.5, (std::string("red: ") + (sx.fine ? "fine" : "default") + ": a CED turn's silence is never over the gap or the least last piece's (" +
+      check(over < 0.5, (std::string("red: a CED turn's silence is never over the gap or the least last piece's (") +
                             std::to_string((int)over) + " ms over at an edge of " + std::to_string((int)at) + " ms)").c_str());
     }
     il::Cost o = c0;
@@ -872,10 +835,7 @@ int main() {
     check(a.rows == 2000 && a.last, "a 2,000-row prompt with nothing spent is read whole (76 + 184 + 89 = 349 ms with its replay)");
     const double spent_a = c0.piece_ms(2000) + c0.last_extra_ms();
     const il::Unit b = il::burst_unit(sb, c0, 0, 2000, true, e4, spent_a, true);
-    check(b.rows == 0, "red: a second one in the same gap is not whole and gets no piece without fine pieces (the decoders run)");
-    il::Settings sbf = sb;
-    sbf.fine = true;
-    eq(il::burst_unit(sbf, c0, 0, 2000, true, e4, spent_a, true).rows, 512, "red: with fine pieces it gets the 512 rows that fit what is left");
+    check(b.rows == 0, "red: a second one in the same gap is not whole and gets no piece (the decoders run)");
     eq(il::burst_unit(sb, c0, 0, 22700, true, e4, 0.0, false).rows, 4096, "red: a 22,700-row prompt with nothing spent: a piece of 4,096 rows");
     struct Burst {
       std::vector<double> first;
@@ -955,12 +915,9 @@ int main() {
     }
     check(il::burst_pick({{100, 0, 0, true}, {100, 1, 0, true}, {100, 2, 0, true}, {50, 3, 0, false}}) != 3,
           "an unbegun prompt waits while three are begun (each holds a line)");
-    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 0.0, false).rows, 384, "red: fine pieces, an edge of 480 ms, nothing spent: 384 rows");
-    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 100.0, true).rows, 0, "red: with 100 ms of the budget's units spent: none, the decoders run");
-    eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 0.0, false).rows, 1024, "red: without fine pieces: 1,024 rows with nothing spent");
+    eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 0.0, false).rows, 1024, "red: 1,024 rows with nothing spent");
     eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 1.0, true).rows, 0, "red: and none once a unit of the budget ran in this gap");
     eq(il::burst_unit(sb, c0, 0, 20000, true, 480.0, 3.0, false).rows, 1024, "red: an edge of 480 ms, 3 ms spent, nothing budgeted since the run: 1,024 rows");
-    eq(il::burst_unit(sbf, c0, 0, 20000, true, 480.0, 3.0, false).rows, 384, "red: the same with fine pieces: 384 rows");
     check(il::short_turn_whole(false, 3.0) && !il::short_turn_whole(true, 3.0),
           "red: a turn too short to cut is read whole where no piece fits when nothing of the budget ran, 3 ms spent or not; not once one did");
     {
@@ -1133,7 +1090,7 @@ int main() {
     check(il::gap_state(false, sd, c0, 390.0), "it leaves the state once a piece fits with 5 % of the gap to spare (390 ms)");
     check(il::control_taken("DSGB10_BURST_GAP", "1") && il::control_taken("DSGB10_BURST_GAP", "2") && !il::control_taken("DSGB10_BURST_GAP", "3") &&
               !il::control_taken("DSGB10_BURST_GAP", "on") && !il::control_taken("DSGB10_RUN_EDGE", "4") && il::control_taken("DSGB10_RUN_EDGE", "3") &&
-              !il::control_taken("DSGB10_PIECE_FINE", "2") && !il::control_taken("DSGB10_BURST_GAP", "1x"),
+              !il::control_taken("DSGB10_BURST_GAP", "1x"),
           "a control's value it does not take is named (the start prints it, and the default runs)");
     {
       il::Settings d;

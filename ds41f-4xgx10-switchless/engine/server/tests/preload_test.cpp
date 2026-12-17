@@ -617,13 +617,8 @@ int main() {
     check(kept != std::string::npos && pub != std::string::npos && loop != std::string::npos && kept < pub && pub < loop,
           "the server lists its held sessions once the kept ones are loaded, before it serves");
   }
-  {  // the slow-step rule's control
+  {  // the "no piece keeps the gap" line is wired
     const std::string sv = read("server/serve.cpp");
-    const size_t ctor = sv.find("il_(o.interleave) {"), fine = sv.find("std::getenv(\"DSGB10_PIECE_FINE\")");
-    check(ctor != std::string::npos && fine != std::string::npos && fine > ctor && fine < ctor + 4000 &&
-              sv.find("serve: DSGB10_PIECE_FINE=1:") != std::string::npos,
-          "DSGB10_PIECE_FINE is read at the server's start and printed there");
-    check(sv.find("#ifdef DSGB10_TEST_FAULTS", ctor) > fine, "and it is in every build (the owner's choice is measured on the served binary)");
     check(sv.find("il::gap_state(piece_fits_, sr, il_cost_, sz)") != std::string::npos && sv.find("serve: no piece of a long prompt keeps the gap") != std::string::npos &&
               sv.find("serve: a long prompt's pieces keep the gap again") != std::string::npos,
           "the server logs when no piece keeps the gap, and when pieces keep it again");

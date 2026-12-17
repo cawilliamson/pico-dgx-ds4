@@ -374,7 +374,7 @@ struct StatsFrame {
   uint64_t extend;                  // the context past 1,048,576 tokens (CONFIG extend): 0 off, 1 on
   uint64_t ctx_limit;               // the longest context a request may use: the start window, 1,048,576 with extend 0
   uint64_t ranks;                   // the Sparks the engine runs on: each holds the same pool and the same disk tier
-  uint64_t image_numbers;           // numbers the running requests' image rows hold now (each 204 rows; they are not in pool_held's conversations)
+  uint64_t image_numbers;           // numbers the running requests' image rows hold now (each 819 rows; they are not in pool_held's conversations)
   // the Engram row cache, a borrower of the pool's memory (rank 0's; the cache's contents differ by rank, its size does not)
   uint64_t engram_cache_bytes;      // the cache's slots now, bytes (the display reservation's included)
   uint64_t engram_groups;           // groups of the pool its block holds

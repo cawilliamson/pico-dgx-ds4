@@ -481,7 +481,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                              {p.rs->cscf + (size_t)r0 * kHead, p.rs->cscf, (size_t)Q * kHead * 4}};
   if (rows) {  // the queries stay here; the rest travels while this rank's rows make theirs
     cs_after(p, st, 0);
-    comm::allgather_multi(ch, ag + 1, 1 + ncomp, p.cs, kRsBlocks);
+    comm::allgather_multi(ch, ag + 1, 1 + ncomp, p.cs, dsk::prefill_rs_blocks());
     rowattn::queries(rw, w.q_norm, n, Q, p.rs->qa + (size_t)r0 * kQLora, p.rs->qr + (size_t)r0 * kQLora, p.rs->qq + (size_t)r0 * kQLora,
                      p.rs->qs + (size_t)r0 * (kQLora / 32), p.rs->q, st);
     rs_join(p, st, 0);
@@ -535,7 +535,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     cs_after(p, st, 0);
     const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
                                 {p.rs->os, kOPart / 32, p.rs->osa, kOPart / 32, kOPart / 32}};
-    comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
+    comm::alltoall_rows(ch, oa, 2, Q, p.cs, dsk::prefill_rs_blocks());
     auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
       const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                             p.rs->part + (size_t)k * Q * kDim, kDim};
@@ -596,9 +596,9 @@ void Model::Impl::ffn_p(int L, int M) {
     cs_after(p, st, c);
     if (fuses)
       comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
-                                    kRsBlocks);
+                                    dsk::prefill_rs_blocks());
     else
-      dsk::moe_combine_rs(ch, p.rs->moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.rs->sub, kDim, p.cs, kCombRsBlocks);
+      dsk::moe_combine_rs(ch, p.rs->moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.rs->sub, kDim, p.cs, dsk::prefill_comb_blocks());
   }
   rs_join(p, st, 1);
   // the abliteration's shared-expert share: every rank's dot products of every row (each rank holds its 576 of the

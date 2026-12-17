@@ -144,7 +144,7 @@ first.
 
 **Pieces sized to the gap.** A piece is sized from the decode step time measured at the current number of users, and a prompt's last piece
 includes the decoder's replay. A lone prompt that would not fit the gap is read in at least two pieces.
-- Settings: `--interleave-whole-rows` (32,768); `DSGB10_PIECE_FINE=1` allows pieces under 1,024 rows (a test control, off by default).
+- Setting: `--interleave-whole-rows` (32,768).
 - Measured: 27K new tokens beside 4 sessions: the sessions' longest wait 0.66 s instead of 2.43 s.
 
 **Prompts that arrive together share one gap.** They were read back to back, so decoding sessions waited up to 2.95 s for eight prompts of 8K

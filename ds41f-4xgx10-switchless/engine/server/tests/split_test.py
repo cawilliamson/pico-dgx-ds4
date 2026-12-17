@@ -691,13 +691,13 @@ BATCH_FULL = re.compile(r'^serve: batch of (\d+): (\d+) steps in ([\d.]+) ms, ([
 MISS_LINE = re.compile(r'^serve: req \d+: a run was ended for its start and it waits again', re.M)
 
 
-EXT_BUG = re.compile(r'serve: BUG: every flight waits for an extension')
+EXT_BUG = re.compile(r'serve: every flight waits for an extension')
 STALL_NOTHING = re.compile(r'serve: every request in flight waits for the pool [^\n]*nothing can be imaged')
 GROWS_LINE = re.compile(r'serve: req \d+ grows: its reservation reaches')
 
 
 def journal_counts(text):
-    """(BUG: every flight waits for an extension, `every request in flight waits for the pool ... nothing can be imaged`, `grows: its reservation reaches`) over a row's span.
+    """(every flight waits for an extension, `every request in flight waits for the pool ... nothing can be imaged`, `grows: its reservation reaches`) over a row's span.
     The first two must be 0; the third is the premise that the row stays outside the standstill rule (not 0 is printed for the reader, not a failure)."""
     return len(EXT_BUG.findall(text)), len(STALL_NOTHING.findall(text)), len(GROWS_LINE.findall(text))
 
@@ -707,7 +707,7 @@ def row_counts(text, label):
     b, n, g = journal_counts(text)
     print('  %s: journal counts: BUG every flight waits for an extension %d, `waits for the pool ... nothing can be imaged` %d, grows %d (premise: outside the standstill rule%s)' % (
         label, b, n, g, '' if not g else '; NOT 0: for the reader'))
-    check(b == 0, '%s: 0 lines `BUG: every flight waits for an extension` (%d)' % (label, b))
+    check(b == 0, '%s: 0 lines `every flight waits for an extension` (%d)' % (label, b))
     check(n == 0, '%s: 0 lines `every request in flight waits for the pool ... nothing can be imaged` (%d)' % (label, n))
     return b, n, g
 
@@ -959,7 +959,7 @@ def exchange_turn(a, d, log, sid, hist, T, ctrl, ctrl_tok_s, ctrl_batches, ctrl_
 
 
 EXT_LINE = re.compile(r'^serve: req (\d+) ends at (\d+) tokens \(length\): every request that holds memory waits to grow and nothing can be freed', re.M)
-EXT_BUG_LINE = re.compile(r'^serve: BUG: every flight waits for an extension', re.M)
+EXT_BUG_LINE = re.compile(r'^serve: every flight waits for an extension', re.M)
 
 
 # Row ext's sizing, from the engine's own code (each number with its source; engine tree = this repository's engine/):
@@ -1052,7 +1052,7 @@ GOES_ON_LINE = re.compile(r'^serve: req (\d+) goes on from the SSD at (\d+) toke
 def ext_counts(text, four, want_new=None):
     """Row ext's journal checks, in place of row_counts: one standstill is made on purpose, so each of its lines is read in its place.
     `text` is the log from the second turns' submit; `four` the ids of the four requests.
-    1 the standstill line (`BUG: every flight waits for an extension (4 flights)`) once at least; 2 NO line `ends at X tokens (length)` (the head's rule, RED there);
+    1 the standstill line (`every flight waits for an extension (4 flights)`) once at least; 2 NO line `ends at X tokens (length)` (the head's rule, RED there);
     3 at least one `parked` line and one `goes on from the SSD` line (else the standstill was not reached and the row is void: exit 2 from the caller);
     4 every parked request goes on: the `goes on` lines name the `parked` lines' requests, each after its own `parked` line; 5 nothing moved between the standstill line and the first `parked` line
     of the pass: no `grows:` and no `batch of` line."""
@@ -1151,7 +1151,7 @@ def cmd_ext(a, e, T, log):
     print('  premise output: the four second turns\' admission lines: %d lines' % len(adm))
     for ln in adm[:16]:
         print('    ' + ln[:200])
-    need(bool(EXT_BUG_LINE.search(seg)), 'premise: the standstill line `BUG: every flight waits for an extension` within 720 s of the submit')
+    need(bool(EXT_BUG_LINE.search(seg)), 'premise: the standstill line `every flight waits for an extension` within 720 s of the submit')
     need(not GAVE_BACK.findall(seg), 'premise: no `gives its` line between the second turns\' submit and the standstill line (%d)' % len(GAVE_BACK.findall(seg)))
     # every request to its end: the park and the return are the engine's own
     d.pump(time.time() + a.ext_wait, lambda: all('done' in d.watch[r] for r in rids))

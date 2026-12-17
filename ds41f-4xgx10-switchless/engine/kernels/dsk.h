@@ -514,11 +514,15 @@ struct PrefillTuning {
   int gate_m = 0;  // the router gate (gemm_bf16_p with N = 384) in 32x32 tiles for calls of up to gate_m rows
   int sh_m = 0;    // the shared expert's w1/w3 in 32x64 tiles for calls of up to sh_m rows
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
+  int rs = 8, comb = 32;  // blocks of the prompt's exchanges beside the kernels, and of the MoE's combine fused into its reduce-scatter (1 to 48)
 };
 void prefill_tuning(const PrefillTuning& t);
+int prefill_rs_blocks();
+int prefill_comb_blocks();
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
-// for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
+// for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096). rs=N, comb=N: PrefillTuning's blocks (8,
+// 32); hcr=R: the whole mHC boundary with R rows per block (4, 8, 16 or 32, the default).
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();

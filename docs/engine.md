@@ -157,7 +157,7 @@ is freed on a timer; memory goes back when a consumer asks.
 - A window is made from a plan (`Model::window_plan`): the sessions holding a chunk the window takes are detached when idle or
   paused, the pool gives back what is still short, then one command goes out. While a running request holds what the window
   needs, no command is sent: the request waits, retrying when a request ends or crosses and at least once a second.
-- When every request that holds memory waits to grow and nothing can be freed, the engine logs `serve: BUG: every flight waits
+- When every request that holds memory waits to grow and nothing can be freed, the engine logs `serve: every flight waits
   for an extension` and, once the standstill has lasted 2 seconds, parks the waiting request whose conversation holds the most chunks
   (`StoreCore::park`, one command on every rank: its turn saved, its pieces imaged, its end bookmark taken, its line let go, its
   conversation on the SSD); it comes back, oldest first, when no request on a line waited to grow in the last pass and the pool holds

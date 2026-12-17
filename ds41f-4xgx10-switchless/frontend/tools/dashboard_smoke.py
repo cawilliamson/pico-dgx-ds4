@@ -214,10 +214,10 @@ def main():
     html = raw.decode()
     check(st == 200 and resp.getheader("content-type", "").startswith("text/html") and "DSFRONT" in html and "/api/v1/" in html, "GET /dashboard is the page")
     # the ENGINE strip's tiles (label, value with its unit, a short qualifier) and NODE HEALTH's table (units in the column heads)
-    for label in ("'FIRST TOKEN'", "median · slowest", "'CONTEXT CACHE'", "'CAPACITY'", "'CONTEXTS'", "'SHARED PREFIXES'",
-                  "'SSD CACHE'", "'RESTORES'", "saved · avg wait", "'Enabled'", "'Disabled'",
-                  "2 ** 40)} TiB`", "rate('dec', 'DECODE'", "rate('pre', 'PREFILL'", "head.rates, head.el",
-                  "'Hot', '°C'", "'Wear', '%'", "'Clock', 'MHz'", "'Free / total', 'GiB'", "class: 'strip'", "class: 'ntab'"):
+    for label in ("'FIRST TOKEN'", "'TOKENS IN'", "'TOKENS OUT'", "'LONGEST PAUSE'", "'MAX CONTEXT'", "'CONVERSATIONS'", "'ENGRAM CACHE'",
+                  "'CACHE HITS'", "median · slowest", "'CONTEXT CACHE'", "'SSD CACHE'", "2 ** 40)} TiB`", "rate('dec', 'DECODE'",
+                  "rate('pre', 'PREFILL'", "head.rates, head.el", "'Hot', '°C'", "'Wear', '%'", "'Clock', 'MHz'", "'Free / total', 'GiB'",
+                  "class: 'strip'", "class: 'ntab'"):
         check(label in html, f"the page has {label}")
     # the page's script parses (a stray quote breaks every tile); needs node where the smoke runs
     js = html.split("<script>", 1)[1].split("</script>", 1)[0] if "<script>" in html else ""
@@ -252,7 +252,9 @@ def main():
           "POST settings as text/plain (what another site's form can send) is 415")
     check(http_("GET", "/v1/models", headers={"Authorization": None})[0] == 401, "/v1 needs the same key")
     st, s0 = get_json("/dashboard/api/v1/status")
-    check(st == 200 and s0["sessions"] is None, "no STATS were asked before the dashboard was first watched (sessions is null)")
+    # the front asks the engine for STATS from its start, every 10 s while nobody watches (the CACHE chart's history,
+    # dashboard.rs stats_due), every second while watched
+    check(st == 200 and s0["sessions"] is not None, "STATS are asked from the start, before the dashboard is first watched")
     s = wait_for(lambda: (lambda x: x if x["sessions"] else None)(get_json("/dashboard/api/v1/status")[1]), 5)
     check(bool(s), "STATS arrive once the dashboard is watched")
     s = s or s0
@@ -273,8 +275,7 @@ def main():
           and pool.get("free", -1) + pool.get("held", -1) == 8913, f"sessions carry the chunk pool: {pool}")
     check(all(k in conv for k in ("on_lines", "in_memory", "on_disk", "sharing")), f"sessions carry the conversations: {conv}")
     page = http_("GET", "/dashboard", headers={"Authorization": None})[1].decode()
-    for label in ("'CONTEXT CACHE'", "'CAPACITY'", "'CONTEXTS'", "'SHARED PREFIXES'", "`max context ${", "'in memory'",
-                  "on SSD only`", "sharing a prefix`", "the conversation memory (the chunk pool)"):
+    for label in ("'CONTEXT CACHE'", "'in memory'"):
         check(label in page, f"the ENGINE strip has {label}")
     check("vmeter" not in page, "the ENGINE strip draws no bar (its numbers say it)")
     check(all(k not in ss for k in ("slots", "slots_big", "positions", "store_cap_bytes", "store_used_bytes")),
@@ -283,7 +284,8 @@ def main():
     # ---- the live settings (interleaved prefill): read from STATS, changed with a CONFIG frame, refused out of range
     il = s.get("interleave")
     check(il == {"on": True, "whole_rows": 32768, "push_rows": 131072, "gap_ms": 600, "share": 40, "burst_max_ms": 1000,
-                 "reading": 0, "queued": 0, "ssd_gib": 256, "keep_days": 30, "extend": True, "engram_mib": 2032}, f"status.interleave: the engine's settings {il}")
+                 "reading": 0, "queued": 0, "ssd_gib": 256, "ssd_choices": [128, 256, 384, 512, 640, 768, 896, 1024], "keep_days": 30,
+                 "extend": True, "engram_mib": 2032, "lossy": False, "lossy_pending": False}, f"status.interleave: the engine's settings {il}")
     st, sv = get_json("/dashboard/api/v1/settings")
     check(st == 200 and sv == il, "GET settings is the same object")
     st, raw, _ = http_("POST", "/dashboard/api/v1/settings", {"share": 60, "gap_ms": 450})
@@ -303,10 +305,10 @@ def main():
     check(http_("POST", "/dashboard/api/v1/settings", {"engram_mib": -1})[0] == 400, "a negative size is refused (400)")
     st, raw, _ = http_("GET", "/dashboard", headers={"Authorization": None})
     page = raw.decode()
-    check(st == 200 and "EXTEND CONTEXT" in page and "'check'" in page and "checkbox" in page,
-          "the LONG PROMPTS AND SSD card has the Extend context checkbox")
-    for label in ("'LONG PROMPTS AND SSD'", "'SPLIT LONG PROMPTS'", "'TIME FOR OTHERS'", "'MAX PAUSE FOR OTHERS'",
-                  "'READ 2 AT ONCE UP TO'", "'NO SPLIT UP TO'", "'SSD CACHE SIZE'", "'FORGET UNUSED AFTER'", "'ENGRAM CACHE'", "'ENGRAM CACHE SIZE'"):
+    check(st == 200 and "headSwitch('extend', 'Allow 4M context'" in page and "Allow ${posFmt(win)} context" in page and "'EXTEND CONTEXT'" not in page,
+          "the header has the Allow 4M context switch, named by the engine's start window")
+    for label in ("'SPLIT LONG PROMPTS'", "'TIME FOR OTHERS'", "'MAX PAUSE FOR OTHERS'", "'NO SPLIT UP TO'", "'SSD CACHE SIZE'",
+                  "'FORGET UNUSED AFTER'", "'ENGRAM CACHE'", "'ENGRAM CACHE SIZE'"):
         check(label in page, f"the settings have the label {label}")
     st, raw, _ = http_("POST", "/dashboard/api/v1/settings", {"extend": False})
     got = wait_for(lambda: (lambda x: x if x and x["extend"] is False else None)(get_json("/dashboard/api/v1/settings")[1]), 3)
@@ -577,7 +579,8 @@ def fan_checks():
     st, raw, _ = http_("GET", "/dashboard", headers={"Authorization": None})
     page = raw.decode()
     check(st == 200 and "fansBox" in page and "'fans'" in page and "FANS" in page and "api('fans'" in page, "the page has the FANS box and reads the route")
-    check("'fan-1'" in page and "'fan-2'" in page and "'fan-profile'" in page, "and the node card has its FANS rows: fan 1, fan 2, the profile")
+    check("['fan-1', 'FANS'" in page and "['fan-2', 'FANS'" in page and "'fan-profile'" not in page,
+          "and the node table has its FANS rows, fan 1 and fan 2 (the profile is the FANS box's, one for all four)")
     check("gpu_clock" in page and "until the next engine start" in page and "GPU CLOCK" in page, "the page has the GPU clock dropdown and says how long it lasts")
     check("unlocked" not in page.lower(), "and no unlocked choice on the page")
     check("fan-floor" not in page and "fan-temp" not in page and "'Floor'" not in page and "'Hottest'" not in page,
@@ -588,7 +591,8 @@ def fan_checks():
     start(["serve", "--engine-socket", os.path.join(TMP, "none.sock"), "--tokenizer", TOK, "--listen", f"127.0.0.1:{p2}", "--model-name", NAME,
            "--api-key-file", keyfile], "serve-notool.log")
     p3 = free_port()
-    start(["serve", "--engine-socket", os.path.join(TMP, "none.sock"), "--tokenizer", TOK, "--listen", f"127.0.0.1:{p3}", "--model-name", NAME,
+    # its own socket path: a second front end on one engine socket is refused (the lock beside the socket, server.rs)
+    start(["serve", "--engine-socket", os.path.join(TMP, "none2.sock"), "--tokenizer", TOK, "--listen", f"127.0.0.1:{p3}", "--model-name", NAME,
            "--api-key-file", keyfile, "--fan-tool", FAN_TOOL], "serve-noengine.log")
     up = wait_for(lambda: http_("GET", "/health", port=p2)[0] in (200, 503) and http_("GET", "/health", port=p3)[0] in (200, 503), 20)
     check(bool(up), "two more dsfront started with no engine behind them")

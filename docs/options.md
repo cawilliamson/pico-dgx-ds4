@@ -236,7 +236,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_REUSE_EXACT` | 1 | off | A reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so a regenerate equals the first reply bit for bit. |
 | `DSGB10_CERT` | 1 | off | The certified LM head. Every rank. |
 | `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights a rank, taken from the store. |
-| `DSGB10_PF_TUNE` | hc,small,down | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows a rank, small-row passes, and the column-group down kernel from 4,096 rows. |
+| `DSGB10_PF_TUNE` | hc,small,down | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows a rank, small-row passes, and the column-group down kernel from 4,096 rows. Also `rs=N` (8) and `comb=N` (32), the blocks of the exchange kernels, and `hcr=R` (32), the rows a block of the whole hyper-connection kernel. `@FILE` reads the text from a file again whenever it changes. Same bits. |
 | `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring: the served settings put 2 in force when it is missing. |
 | `DSGB10_RING_RSBAL` | 1 | 0 | The prefill reduce-scatter spreads each neighbour's share over the card's two PCIe functions. Every rank. |
 | `DSGB10_MOVE_CHECK` | 1 | off | Each pair of chunks the store moves is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
@@ -296,7 +296,6 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_STEP_GROUPS=1\|2` | Force the groups a run of more than 16 entries steps in. |
 | `DSGB10_NO_AHEAD=1` | No step queued behind the running one. |
 | `DSGB10_PIECE_ONE_STEP=1` | Size a long prompt's pieces with one step (the older rule). |
-| `DSGB10_PIECE_FINE=1` | Where not even 1,024 rows keep the gap (slow decode steps), a long prompt's piece is the largest multiple of 128 rows that does; the pieces still end on every multiple of 1,024. |
 | `DSGB10_BURST_GAP=0\|1\|2` | `1` is the default. Prompts that wait beside decoding sessions share one budget a gap instead of the burst rule's whole reads: one that fits what is left is read whole, one that does not as far as a piece fits, the fewest rows first. `2` also keeps a burst's members out of the decode runs until their wait reaches `--wait-bound-ms`, which pauses their replies for up to that long. |
 | `DSGB10_RUN_EDGE=0\|1\|2\|3` | `3` (both bits) is the default, `0` neither. Bit 1: a unit of prompt work is charged the decoders' measured first step, plus the largest overrun of the last eight units, instead of a full step. Bit 2: the decoders' window between a reader's units is a count of steps the run ends itself, instead of milliseconds ended by the pause word. |
 | `DSGB10_REST_UNITS=N` | The budget of the copy at a request's end. |

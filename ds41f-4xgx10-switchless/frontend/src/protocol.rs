@@ -388,7 +388,7 @@ pub struct EngineStats {
     pub ctx_limit: u64,
     /// the Sparks (ranks) the engine runs on: each holds the same pool and the same disk tier
     pub ranks: u64,
-    /// numbers the running requests' image rows hold (204 rows each; not in `pool_held`)
+    /// numbers the running requests' image rows hold (819 rows each; not in `pool_held`)
     pub image_numbers: u64,
     /// the Engram row cache, a borrower of the pool's memory: its slots in bytes (the display reservation's included)
     pub engram_cache_bytes: u64,

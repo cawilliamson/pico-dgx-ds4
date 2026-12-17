@@ -36,8 +36,6 @@ constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY +
 // The MoE's down and combine run in column groups, and each group's reduce-scatter goes out on the
 // comm stream while the next group computes.
 constexpr int kColGroups = 4, kGroupCols = kDim / kColGroups;
-constexpr int kRsBlocks = 8;  // blocks of a column group's reduce-scatter (the rest of the GPU keeps computing)
-constexpr int kCombRsBlocks = 32;  // blocks of 256 threads of the MoE's combine fused into its reduce-scatter
 
 // Weights the sequence-parallel parts need whole: every rank's slices, gathered on the first prefill.
 struct PLayer {
