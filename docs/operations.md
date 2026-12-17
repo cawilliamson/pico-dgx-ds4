@@ -12,8 +12,8 @@ dashboard) and `pico-media` (the media worker).
 | To | Command | What happens |
 |---|---|---|
 | start everything | `systemctl --user start pico-media pico-engine pico-front` | `prepare` sets the GPU clock (`tools/gpu-clock`, in the `ds41f-4xgx10-switchless` folder), copies the engine, `fleet.conf`, `cfmlp_cml.bin` and `ablit.bin` to the workers, drops the page cache of every model file and then every Spark's clean cache, checks `MIN_AVAIL_GIB`, starts ranks 1-3; rank 0 loads; `ready` waits for its socket |
-| stop the engine | `systemctl --user stop pico-engine` | rank 0 ends the request in flight, writes the kept sessions (up to `KEEP_GIB`) and stops ranks 1-3; `reap` ends what is left on the workers. `pico-front` stays up and holds new requests for `HOLD_S`, then answers 503 with `Retry-After` |
-| restart the engine | `systemctl --user restart pico-engine` | a stop and a start; the kept sessions come back if the binary, the weights and the engine arguments are the same |
+| stop the engine | `systemctl --user stop pico-engine` | rank 0 ends the request in flight, writes every conversation to the SSD cache, syncs the files and stops ranks 1-3; `reap` ends what is left on the workers. `pico-front` stays up and holds new requests for `HOLD_S`, then answers 503 with `Retry-After` |
+| restart the engine | `systemctl --user restart pico-engine` | a stop and a start; the conversations come back from the SSD cache |
 | restart the front-end alone | `systemctl --user restart pico-front` | the engine is untouched; the session table (`run/front.table`) keeps the conversations |
 | status | `~/dsgb10/bin/pico-ctl.sh status`, `curl -s http://127.0.0.1:8000/health` | the units' state; `/health` answers `{"status": "ok"}` without the key and whole with it |
 | stop everything | `systemctl --user stop pico-front pico-engine pico-media` | |
@@ -49,7 +49,7 @@ memory taken and fails its start.
 **An upgrade with `deploy/setup.sh`** (the engine and the front-end stopped first: `systemctl --user stop pico-front pico-engine`;
 setup refuses otherwise) does steps 1-4 itself and restarts the media workers on the new image. Its settings step writes `pico.env`
 from the served defaults and keeps the previous file as `~/dsgb10/pico.env.before-setup` (it prints that line): your own changes
-(an engine argument such as `--pool-free-gib 3`, a `KEEP_GIB`, an added `--listen`) are not carried over. Put them back after setup
+(an engine argument such as `--pool-free-gib 3`, an added `--listen`) are not carried over. Put them back after setup
 ends, then restart the engine:
 
 ```bash
@@ -60,9 +60,12 @@ systemctl --user restart pico-engine
 
 What an upgrade changes for stored data:
 
-- **Kept sessions belong to the engine that wrote them.** A rebuilt engine binary, other weights or other engine arguments read none of
-  them: the conversations come back cold once, with correct output (`not a kept index` in the log is this, not damage). The
-  front-end's session table is kept across the front-end's restart and re-sends whole prompts when the engine reports `PREFIX_GONE`.
+- **The SSD cache survives an upgrade.** A rebuilt engine binary and other engine arguments keep every conversation. New files are made
+  only when a version number in the file's header was raised (the cache format or the model's results; a raised image-encoder number
+  drops only the conversations that hold images), when the file does not fit the start's `--disk-gib` or free space, or on `--cache-wipe`.
+  The cache does not look at the weights: after another checkpoint or abliteration file, start once with `--cache-wipe` in `ENGINE_ARGS`
+  and remove it afterwards. The front-end's session table is kept across the front-end's restart and re-sends whole prompts when the
+  engine reports `PREFIX_GONE`.
 - **Rank files have a version.** An engine refuses a file of another version; cut the files again with `dsw_convert` ([setup.md, 5.1](setup.md#5-the-files-each-spark-needs)),
   and the vision files with `dsw_convert --vision`. Engram shards and the hash map change only when the checkpoint does.
 - **A changed media worker** needs another image tag in `MEDIA_IMAGE` and `systemctl --user restart pico-media`.
@@ -81,9 +84,9 @@ cp ~/dsgb10/pico.env.prev ~/dsgb10/pico.env
 systemctl --user start pico-engine pico-front
 ```
 
-`prepare` copies rank 0's engine binary to the workers at every start, so rank 0's copy is the only one to restore. The kept
-sessions are read only if the binary that starts wrote them with the same settings. Rank files of another version need the engine
-that reads that version, or cutting again.
+`prepare` copies rank 0's engine binary to the workers at every start, so rank 0's copy is the only one to restore. The SSD cache
+files stay as they are: an older engine reads them unless a newer one raised a version number in their header, in which case it makes
+new files. Rank files of another version need the engine that reads that version, or cutting again.
 
 ## Logs
 
@@ -112,7 +115,7 @@ A crashed rank's log is the one to read first: rank 0 reports `socket read: peer
 | `serve: held numbers by kind: ...` (rank 0, once a minute when they changed; the same text ends every busy answer, `...; held numbers by kind: ...`) | where the pool's held chunks are: on lines of requests in flight, on idle lines, stored with an image and without, mapped ahead and unwritten, in bookmarks, in image rows, shared; then the same for the chunks at or above the lend zone; `N that nothing names` only when some are (an open quarter number, or a fault) | nothing; it says what a busy answer or a full pool is made of |
 | `serve: req N WAITS for <kind>: <reason>`, `serve: req N still waits (S s) for <kind>: <reason>` (`<kind>` is `window`, `pool`, `slot` or `parked`) | a request waits for memory: for a window, the pool, a line, or parked on the SSD; said when it begins, when the reason changes and every 30 s | nothing; the request goes on when there is room (`serve: req N waited S s for <kind>; it goes on`) and no wait ends it. A wait that lasts: read the reason, and the held chunks by kind |
 | `serve: BUG: a read-back the count paid for was refused` | a bookkeeping disagreement in the store | the engine carries on; keep the log and report it |
-| `not a kept index`, a start with empty sessions | the kept sessions were written by another binary, weights or arguments | expected after an upgrade |
+| `kept sessions: none, new cache files`, with `rank N: kept sessions: none reused (<reason>)` on the rank that refused its file | the start made new SSD cache files: a version number in a header was raised, a file did not fit the start's size, or `--cache-wipe` was given (that start says so on every rank) | expected after an upgrade that raised a version or after `--cache-wipe`; otherwise read the reason |
 | `PREFIX_GONE` (a DONE reason, engine to front-end) | the engine restarted or does not hold the prefix | the front-end sends the whole prompt once; nothing to do |
 | `DONE too-large` / HTTP 413 | a request frame over `--frame-stage-mib` (400), or a request whose images need more memory than the largest lease (`--lease-max-mib`) | send a smaller request or raise the cap (and `--pool-free-gib` follows) |
 | `the start is refused: images need --leases, the memory helper ...` | the start has `--vision-weights` with `--no-leases` or `--memlimit-socket off` | images need both (defaults of `--mode serve`); `systemctl --user status pico-memlimit` on each Spark |

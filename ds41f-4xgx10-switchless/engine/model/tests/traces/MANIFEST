@@ -1,33 +1,48 @@
 # The store's recorded traces (model/store_trace.h): recorded on the Sparks, one file per engine start:
-# rank 0's file of each start; base= paths made neutral (the replay makes its own). sha256 of each file:
-ae717174feac1845565ad0de9b347b2972db38470b936a1d3b9718f75f135bba  cancel.1.t1.gz
-e82d32e9305296df1f273dac160994e5ebec6bbcc4909d980d207787a1f77cba  crash_test.1.t1.gz
-49fde043247751686ab18f81c0ec4d0b4b34844f024012cdff6b4aaf08dccf1d  crash_test.2.t1.gz
-c21dd7a73fb0f77cf5ad0be466da557dc74ed672abc8ec712cbcfbce14f03700  disk.1.t1.gz
-1ed0babc0d1069c05e9a1d763f50b1d8926acdf7eae78e9415e3d73d9d5bfe7d  disk_full.1.t1.gz
-c32f1796c8815bcd9f07a26d267836c35d302d11095c7f2a0aa85d0856b4ff3b  disk_r1c.1.t1.gz
-86635495f22766df8a12d52545ef6e36d7336a16426545985981ea3faf130770  disk_tight.1.t1.gz
-bab8989b8eb518acb52cc817938970149f24f95e5e8c2c79c18e16cee5aaf1a4  engram_lend.1.t1.gz
-ebceeec3f34e8421e1a728ccffd4b51112cd006a434dbc7eba2d3b70dd0b765b  factor.1.t1.gz
-7e825259e29b358c8fc9def276dd75a073300acb7f83d3b187fae123257926ae  fork.1.t1.gz
-6989a39def18c206d7d55973c2297ffd357cf50eb529cc09ad57b2fa5f105a2a  image_link.1.t1.gz
-9235319558fc83318e506ef270d6509dc96599e4aa2740246821965e121c804b  image_link_pass.1.t1.gz
-c6c16b45808ea5016f51b85dc1cbf273ca9ba647e86eeccb1491178ecdd8448d  image_link_r1c.1.t1.gz
-131b378d87196aa89e079728e39d0870ef4f4365f10735b6305c45088c567a92  image_store.1.t1.gz
-1c121e3f82e978888f30afadbafe72a648b6a5b8d2ec27e9d4b542d202105393  kept_run.2.t1.gz
-aec12f632766d9fae52c769e5601c3ac332784af255d74498993a3eac7622124  kept_test.1.t1.gz
-f3683ecb65b8b2891b9e38ccc5f8b93c27ed51d2e663b53f9d4154d908b852b2  kept_test.2.t1.gz
-191068a03be9db8d95d4e03dd669c1b8e277ade96b13f63b1c2b2e2c77204820  lazy_window.1.t1.gz
-a70ba9acf505c789e4bb18305a57034d6486d383873698c7e99af70afae08aae  lazy_window_idle.1.t1.gz
-99b1a3ca840e3632d7c20d72281ad7a1360973c1cc5f20fc09d0db3e41e7b0fa  lines.1.t1.gz
-4edc5a62e9fcc9889585ae0e0ddc69f7993534df19f4bac73a299f86a5f1ca88  resume.1.t1.gz
-d5050c783de6a8ce6e2b10f3670495deb0a567490bb39ab70771a49703c0d49e  room.1.t1.gz
-babed96038c6e54f94ad497ccdb87e0e14fec77b9bfa6a2c1bad596528edfa0f  serve.1.t1.gz
-4d413fbf05f7278811b44f1f258c88c57aec14a8aa18e80796ccdc80ed0711a0  snap.1.t1.gz
-909cba532e31b4062bbe985ddd3c92b351abb7739e342fd655804ba9b97aaef1  squeeze.1.t1.gz
-3b9ec69ca7e26abc3f0aca5915e247a6bf669f69dba04f7b8d724e2bc78c4e1b  ssd.1.t1.gz
-20f698df25f24b015ebbdf1783a39acd332078b004722957ac39a6e9359d58c8  churn_images.1.t1.gz
-b4f457465be0012a4258d8f8f08dc3614f463e75c31101325adeb207b5163e4f  churn_rest0.1.t1.gz
-30c4a991ec75d369601c57428a23c61a3037118d2ddaa9de8c2ef1c80a9b2e99  crash_test.2.t1.index
-063f81e1eff5ea72e7c976e5205b9273c61510f0049c6608b7d62c1eb0a2109c  kept_run.2.t1.index
-decc0b2748f3f6a9664fda288aac2645af74371c60ae9fe68b96c5dfc128f1e4  kept_test.2.t1.index
+# rank 0's file of each start; base= paths are made neutral (the replay makes its own); sha256 of each file.
+# The entries, their answers and the returns are as the Sparks recorded them. Since the disk tier became blocks, the two digests of every D
+# line and the two kept indexes are the core's own: `store_core_test --rewrite IN OUT` follows a trace with the core, which must return what
+# was recorded, leave the allocator's free numbers and size as recorded and keep every invariant at every record, and only then writes the
+# D lines with its digests; `store_core_test --convert-index IN OUT` converts a kept index of the layout before block lists (an end bookmark's
+# image on the block after its first, as the old allocator always placed it) to the layout after.
+# The `o=` field of a D line is the digest of the store's state that does not know where on the file anything is (model/tests/blind_digest.h:
+# every image named by the order the state first mentions it in). The core as it was before the blocks (6bbdb18) made it on the traces as the
+# Sparks recorded them (model/tests/blind_old.sh); the core as it is must give it at every record before it writes its own digests, and does
+# at every replay: a change of the store's state that alters no return and no free number is a difference there.
+# The save numbers come with the block's head (model/block_head.h): the kept indexes are K7 (`store_core_test --convert-index7 IN OUT` gives each
+# image a number and the end bookmark's image its third block), and the end marker costs a command's budget three blocks where it cost two, and takes
+# three blocks of the file where it took two (the layout-free digest leaves out the bytes written and read for that). Two recordings reach a command
+# whose budget or file space is decided by the end marker's size: churn_images stops before its entry 10363, disk_full before its entry 2353 (and then 2347, below)
+# (`store_core_test --cut IN OUT N` keeps the records before N); the engine records them again in full.
+# The file's first block holds the header (two copies, file_header.h) and no image: the kept indexes are K8 (`store_core_test --convert-index8 IN
+# OUT` moves the image that lay on block 0 to the lowest block the index does not name), every digest is the core's again, and the file has one block
+# fewer for images: disk_full stops before its entry 2347, where its tier fills one image earlier than it did on the Sparks.
+# The start's scan is recorded as answers in the trace (scan_max_save, scan_max_handle, scan_failed, and scan_named for each image the index names: whether the scan found it as the
+# index says): the core takes them from the file and a replay takes them from the recording, so a recording whose start found an image missing replays equal. `store_core_test
+# --rewrite IN OUT` adds them to older recordings (every recording here starts clean and takes none; a start that reuses a file is not replayed, as its conversations are the file's, read when it opens); the
+# core was followed through every record first and the D lines are the core's.
+b0206da7fdd2c29172cc93c3fb0d981d8aca44542bdfd667c4a1c8e1265e42f1  cancel.1.t1.gz
+979bbfa4c72155e92a4f7d0cca46d0eb8a76b194ccaead284782c2fbeefcb8de  crash_test.1.t1.gz
+ce3efe6209dfdb150dbbeade099586f2b9acdf13e49c95652c43e0553851070c  disk.1.t1.gz
+267cda529f3c4da7510ea41ca825e6e60b6f6acdc25ab376722b77fca3f66009  disk_full.1.t1.gz
+7be9c98b34987005d81db9219cec2e537dc95fc00f670cee96185e51ad6c0d8e  disk_r1c.1.t1.gz
+6ed8c87c87068aa8b99693cbdd59093e5704c954680bfeed33d805dff176ca89  disk_tight.1.t1.gz
+864fa09e657132b877a5559c10b666201585fc2c3ab12b7e80cc767361abfbb9  engram_lend.1.t1.gz
+4d617583066dd7c0681615333afd039fb4063f2842248bbec01140e9745aee8c  factor.1.t1.gz
+3b1c33ee300b0dfcb8caa5ae4c1e9d39f1a6f66e5058acce56abf8f4f759e76e  fork.1.t1.gz
+1bf1e7e66bcfd19e0caa879532ee651690bbe675cfe9b5fc7214c77cefb221ec  image_link.1.t1.gz
+e637032c6fa474a27a7ea36adac255dfafa2bb2ae0288853f7895f1861257ade  image_link_pass.1.t1.gz
+e74798e776dde3ac180772b9aca4f09c798227636bc78e80d7a231ce73c0851f  image_link_r1c.1.t1.gz
+7175289e966bc1fe80c801bb68f41ced4b4fed9775409367cb45bd195c86abb7  image_store.1.t1.gz
+bbeaa748535611e7af94f0413a0b2ebea5de0cb17b0ce94dcd76fce64841d6dd  kept_test.1.t1.gz
+84189422d0983c1c6860f7ad78f674d60c3f32b5b2d474b000628bf87631018b  lazy_window.1.t1.gz
+3e10e9b4c141d0c2315ebe7eb24a6d3f3bbe33c9b220774318bfc3a614477501  lazy_window_idle.1.t1.gz
+12cf9c97871deb4ee43beb5f3f56762cf4cd28eb1795f9562679d8f0ac719871  lines.1.t1.gz
+6e69ec2f9055a5798a27433d9362242e3b2ba5594882180c7eca73d6a6b85417  resume.1.t1.gz
+a960a6d0bc3b1eb9ab96cdf3a13893e803433b0de80bb64ee671dc0d52166add  room.1.t1.gz
+11fd14e56a53259cee94eca48edafe1e88c8aa38d70b763046aee9c483e348ec  serve.1.t1.gz
+74314404b33052fde2e8dbeb7ca68d1eb52ee7ca125c2a0f5301a292ebcbc210  snap.1.t1.gz
+27e3e54a351a25065480d5009126e96d5f44f2db0aa073d3627cd262f9dc1f8b  squeeze.1.t1.gz
+f3f25c015469233fc6d3d5d877f8bf983d804a2c53977631d8d79dd3e7539fbb  ssd.1.t1.gz
+897246f407041767db4737aa0116673d2b88dc047538f6e461030e706b39df3b  churn_images.1.t1.gz
+c4da163a2c02e8628502f0be064b1edb559fc0fb40b32b1a4c5aef5d0392debb  churn_rest0.1.t1.gz

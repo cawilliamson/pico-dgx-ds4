@@ -12,7 +12,7 @@
 //   E n kind key=value ..        the n-th entry, with every argument a replay needs to make the same call
 //   A n name=value               an answer the device, the ring, the clock or the file system gave during it, in order asked
 //   R n value                    what the entry returned, when the caller acts on it
-//   D n d=<hex> w=<hex> out=a,b,c,d,e,f free=<n> numbers=<n> [zone=<n>] [ten=<id>:<groups>:<in flight>,..]
+//   D n d=<hex> w=<hex> out=a,b,c,d,e,f free=<n> numbers=<n> [zone=<n>] [ten=<id>:<groups>:<in flight>,..] [o=<hex>]
 //                                after it: the store's digest (Model::store_digest, unchanged), the wide digest, the six
 //                                values of the digest that belong to the windows and the lender (lent.groups, lent.owed,
 //                                lent.n0, el.cur_groups, el.phase, the allocator's size), the allocator's free numbers and size.
@@ -68,8 +68,6 @@ namespace model::store_trace {
   X(disk_resize, "bytes", "bytes")                                                                                       \
   X(kept_check, "base run_id max_age", "run_id")                                                                         \
   X(disk, "base bytes staging reuse run_id", "bytes")                                                                    \
-  X(keep, "gen", "gen")                                                                                                  \
-  X(checkpoint, "gen", "gen")                                                                                            \
   X(img_take, "key rows slot", "rows")                                                                                   \
   X(img_free, "key", "key")                                                                                              \
   X(evict_step, "h", "h")                                                                                                \
@@ -88,7 +86,7 @@ namespace model::store_trace {
   X(img_trim, "key below", "below")                                                                                      \
   X(park, "h slot E", "E")
 // The answers the store takes from outside itself, in the names the A lines carry.
-#define STORE_TRACE_ANSWERS(X) X(now) X(disk_open) X(agree_min) X(index_write) X(kept_gen)
+#define STORE_TRACE_ANSWERS(X) X(now) X(disk_open) X(agree_min) X(kept_gen) X(scan_max_save) X(scan_max_handle) X(scan_failed) X(scan_named)
 // KINDS-END
 
 enum class Kind : int {

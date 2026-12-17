@@ -12,7 +12,7 @@
 #          squeeze_test.py --n 300000 --agents 4
 #
 # ENGINE ARGS are added after the serving ones (a later flag wins) and must name a --disk-tag of their own, so a test never touches
-# the kept conversations of the serving tag. Kept sessions are off for the test (KEEP_GIB=0).
+# the conversations of the serving tag.
 # The test gets --socket and --tokens added: TOKENS names an int32 .npy of token ids (default ~/dsgb10/testdata/tokens.npy; most
 # tests need about 400K ids; golden/README.md says how to make one). Output: ~/dsgb10/logs/test-<name>.log; rank 0's log from the
 # engine's start: ~/dsgb10/logs/engine-<name>.log, for tests that read it.
@@ -93,7 +93,6 @@ trap held EXIT
 TENV=$P/pico.env.test
 cp -p "$P/pico.env.serving" "$TENV"
 sed -i -E "s#^(ENGINE_ARGS=.*)\$#\1 $ARGS#" "$TENV"
-sed -i -E "s/^KEEP_GIB=.*/KEEP_GIB=0/" "$TENV"
 grep -q -- "$ARGS" "$TENV" || { echo "engine-test: the test's settings were not added"; exit 2; }
 [ "${NOABLIT:-0}" != 1 ] || sed -i -E "s# --ablit [^ ]+##" "$TENV"
 if [ -n "${MAXCTX:-}" ]; then  # replaced where the settings carry one, else appended (a later flag wins)

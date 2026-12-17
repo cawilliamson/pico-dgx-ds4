@@ -1,5 +1,6 @@
-// The device's side of a cache piece's quarters (quarter_map.h): the quartering and its inverse, and the exact sums. Each kernel
-// moves or adds 4-byte units, one a thread, through the map in quarter_map.h; no kernel that computes a token is touched.
+// The device's side of a cache piece's quarters (quarter_map.h): the quartering and its inverse, and the exact sums. Each kernel moves or
+// adds 4-byte units, one per thread, through the map in quarter_map.h; no kernel that computes a token is touched. A disk block's head is
+// made by the writer thread (spill.h, block_head.h), not here.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -77,13 +78,6 @@ __global__ void k_piece_sums(Piece src, uint32_t written, unsigned long long* ou
   add_block(acc, out + v);
 }
 
-__global__ void k_trailer(const uint64_t* five, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece, uint32_t written, uint64_t* dst) {
-  if (threadIdx.x || blockIdx.x) return;
-  uint64_t w[10], q[4] = {five[0], five[1], five[2], five[3]};
-  trailer_words(q, five[4], rank, handle, list, piece, written, w);
-  for (int i = 0; i < 10; ++i) dst[i] = w[i];
-}
-
 unsigned blocks_for(size_t units) { return (unsigned)std::min<size_t>(kMaxBlocks, (units + kThreads - 1) / kThreads); }
 
 }  // namespace
@@ -110,13 +104,6 @@ void piece_sums(const Piece& src, int written, uint64_t* out, CUstream_st* st) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-void trailer_device(const uint64_t* five, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece, uint32_t written, uint8_t* dst,
-                    size_t zero, CUstream_st* st) {
-  if (zero) CUDA_CHECK(cudaMemsetAsync(dst, 0, zero, st));
-  k_trailer<<<1, 32, 0, st>>>(five, rank, handle, list, piece, written, (uint64_t*)dst);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 // the table: every kernel this file launches, by name, with the call that launches it once (the selftest names each `<<<` of this file in this body)
 int warm(const Piece& piece, const PieceOut& piece_out, uint8_t* quarter_dst, const uint8_t* quarters, uint64_t* five, uint64_t* five_st, CUstream_st* sg, CUstream_st* st) {
   int n = 0;
@@ -127,7 +114,6 @@ int warm(const Piece& piece, const PieceOut& piece_out, uint8_t* quarter_dst, co
   };
   one("k_quarter", [&] { quarter(piece, quarter_dst, 0, (int)kEntries, sg); });
   one("k_piece_sums", [&] { piece_sums(piece, (int)kEntries, five, sg); });
-  one("k_trailer", [&] { trailer_device(five, 0, 0, 0, 0, (uint32_t)kEntries, quarter_dst + kQuarterBytes, kTrailerBytes, sg); });
   one("k_sum_exact", [&] { sum_exact(quarter_dst, 4096, 0, five, sg); });
   one("k_unquarter", [&] { unquarter(quarters, piece_out, st); });
   piece_sums(piece, (int)kEntries, five_st, st);  // the read-back's sums on the model's stream (the same kernel, its own stream)

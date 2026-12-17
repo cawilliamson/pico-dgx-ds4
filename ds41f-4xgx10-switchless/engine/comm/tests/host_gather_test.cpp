@@ -95,7 +95,7 @@ int main() {
   {  // every site has an id of its own; two ranks in different sites (the same size, the worst case) die naming both sites
     bool distinct = true, named = true;
     const uint32_t ids[] = {comm::kCallFrame, comm::kCallPayload, comm::kCallAgree, comm::kCallRide, comm::kCallWatch, comm::kCallMain0, comm::kCallMain0 + 5,
-                            comm::kCallKeepIndex, comm::kCallCheckpointIndex, comm::kCallDiskRoom, comm::kCallUnspill, comm::kCallJoin, comm::kCallTenant0,
+                            comm::kCallDiskRoom, comm::kCallUnspill, comm::kCallJoin, comm::kCallScan, comm::kCallTenant0,
                             comm::kCallTenant0 + 2, comm::kCallVit, comm::kCallWindowMin, comm::kCallWindowMax};
     for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
       named = named && std::string(comm::host_call_name(ids[i])) != "other";

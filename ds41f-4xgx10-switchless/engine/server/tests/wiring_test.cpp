@@ -152,6 +152,32 @@ int main() {
           "W7 vit_cmd.cu holds three host all-gathers: the image vote and the unit's vote (kCallVit) and vision_beside_off's (kCallMain0 + 7), so no helper of the start holds a fourth (" +
               std::to_string(calls) + " found)");
   }
+  {  // W8
+    const std::string serve = read("server/serve.cpp"), cmd = read("server/cmd.cpp"), adm = read("server/admission_ops.h");
+    check(has(adm, "if (in.new_session) v.push_back({kStConv, in.s_h,") && has(serve, "ad.new_session = true;") && has(serve, "ad.s_h = S->h, ad.conv = h.session_id;"),
+          "W8 serve.cpp: a session made for a request is told its conversation (h.session_id, the key it is made under), with the attach");
+    const std::string kept = region(serve, "// every kept session's conversation is told to the store", "if (!v.empty()) state(v);");
+    check(has(kept, "const uint64_t conv = s.owner ? s.owner : id;") && has(kept, "kStConv, s.h,"), "W8 serve.cpp: each kept session is told its conversation (the owner when the entry is an alternate)");
+    check(has(cmd, "case kStConv: m.state_set_conv(o.h,"), "W8 cmd.cpp: the operation reaches the store on every rank");
+    check(has(serve, "s.install_zone_sources();\n  s.load_kept();"), "W8 serve.cpp: the zone's sources are given to the store before the kept sessions load");
+    check(has(serve, "if (zone_s_ && zone_gen_ == sess_gen_ && zone_h_ == h && zone_s_->h == h) return zone_s_;"), "W8 serve.cpp: the session is looked up once a pass (cached by handle and by the set of sessions)");
+    const std::string ids = member(serve, "bool zone_ids(int h, int pos, int count, std::vector<uint8_t>* out) {");
+    check(has(ids, "x->ids_out") && has(ids, "std::memcpy(out->data(), x->hist.data() + pos") && !has(ids, "idsfile::read"), "W8 serve.cpp: the ids are copied from memory; a session whose ids are out in their file gives none, and no file is read");
+    // the sessions are the server thread's alone: the front-end socket's threads (class Io) are the only threads serve.cpp starts, and they never touch the sessions
+    const std::string io = region(serve, "class Io {", "struct Session {");
+    std::string rest = serve;
+    if (!io.empty()) rest.erase(serve.find(io), io.size());
+    std::string io_code;  // the class without its comment lines
+    {
+      std::istringstream in(io);
+      for (std::string line; std::getline(in, line);) {
+        const size_t a = line.find_first_not_of(' ');
+        if (a == std::string::npos || line.compare(a, 2, "//") != 0) io_code += line + "\n";
+      }
+    }
+    check(!io.empty() && has(io, "std::thread([this] {") && !has(io_code, "sess_") && !has(io_code, "Session") && !has(io_code, "Server") && !has(rest, "std::thread(") && !has(rest, "std::async(") && !has(rest, "pthread_create("),
+          "W8 serve.cpp: the only threads are the front-end socket's (class Io), which names no session and no server: the sessions are the server thread's alone, so the store's callbacks read them with no lock");
+  }
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

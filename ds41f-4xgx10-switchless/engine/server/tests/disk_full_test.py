@@ -25,13 +25,13 @@ the path"), never 0. Exit 0: every step ran and every turn equals cold. Exit 1: 
 
 The arithmetic (the engine's constants: 8,192 entries a number, a number 2,916,352 B, a window bookmark 2 numbers, an end bookmark 3;
 a snapshot every --snap-every 4096 positions, thinned by serve.cpp keep_snap; on the disk tier every image is this Spark's quarter
-with its trailer, store_geom.h: a list piece 786,432 B (0.75 MiB), a window bookmark 786,432 B, the end bookmark 1,572,864 B):
+with its head, store_geom.h: a list piece 786,432 B (0.75 MiB), a window bookmark 786,432 B, the end bookmark 2,359,296 B, three blocks):
   --pool-tokens 250000 = 77 numbers (STATS says so), 214 MiB, the store's budget between requests 0.
   one conversation of 60,000 positions (60,024 with its response): lists 3 x 4 + 8 = 20 numbers (reservation 20); the cold prefill's
      bookmarks at 4,096 .. 57,344 = 14 and one at its prompt's end = 15 -> 30 numbers (a recorded run: several are refused for want of room,
      "no room for a bookmark of session N at 40960 / 45056 / 49152"); end bookmark 3: 20 + 30 + 3 = 53 numbers at the peak, within 77.
   what a conversation leaves on a rank's file is between its 20 lists (every bookmark refused) and its whole record (20 lists, 12 kept
-     bookmarks, the end): 20 x 0.75 = 15.0 MiB at the least, 15.0 + 9.0 + 1.5 = 25.5 MiB whole (measured: 25.5 MiB a rank).
+     bookmarks, the end): 20 x 0.75 = 15.0 MiB at the least, 15.0 + 9.0 + 2.25 = 26.25 MiB whole (measured with the end bookmark at two blocks, 1.5 MiB: 25.5 MiB a rank; to be measured again).
      --disk-gib 1 = 1,024 MiB = 68.3 conversations at 15.0 MiB, 40.2 at 25.5 MiB: the default of 72 conversations passes the file in
      every case; the run stops at the first drop (about the 41st).
 Engine settings (engine-test.sh takes them as one string):
@@ -56,10 +56,10 @@ from stats_test import stats  # noqa: E402
 S0 = 0x6469736b66756c00  # 'diskful'
 N = 60000
 EVERY = 4096
-# the images on a rank's file (model/store_geom.h): every image is this Spark's quarter and its trailer, 12 grains of 64 KiB
+# the images on a rank's file (model/store_geom.h): every image is this Spark's quarter and its head, 12 grains of 64 KiB
 DISK_PIECE = 786432       # a list piece (kQuarterDiskBytes)
 DISK_SNAP = 786432        # a window bookmark (kBookmarkImageBytes)
-DISK_END = 2 * 786432     # the end bookmark (kEndImageBytes)
+DISK_END = 3 * 786432     # the end bookmark: three blocks with the draft module's windows (two without)
 
 
 def sid(k):
@@ -118,7 +118,8 @@ def run(a):
             break
 
     print('2. the file filled: conversations were dropped for room')
-    need(peak * 10 >= s['disk_cap_bytes'] * 9, 'the file held %.0f MiB of its %.0f MiB at the most: the next image found no free space' % (
+    # the tier keeps free blocks in reserve: 5 % of the file, at least 2,048 blocks, at most a quarter of it (for a 1 GiB file, the quarter)
+    need(peak * 10 >= s['disk_cap_bytes'] * 7, 'the file held %.0f MiB of its %.0f MiB at the most: the next image found no free space' % (
         peak / 2**20, s['disk_cap_bytes'] / 2**20))
     need(bool(re.search(r'state: session \d+ dropped from the disk tier to make room', log.text())),
          'the log says "dropped from the disk tier to make room" (after %d conversations)' % made)
@@ -163,7 +164,7 @@ def run(a):
     kb = alive[-1] - S0
     mark = log.mark()
     s = stats(e)[2]
-    need(s['disk_used_bytes'] * 10 >= s['disk_cap_bytes'] * 7, 'the file is still near full: %.0f of %.0f MiB' % (s['disk_used_bytes'] / 2**20, s['disk_cap_bytes'] / 2**20))
+    need(s['disk_used_bytes'] * 10 >= s['disk_cap_bytes'] * 6, 'the file is still near full: %.0f of %.0f MiB' % (s['disk_used_bytes'] / 2**20, s['disk_cap_bytes'] / 2**20))
     q = 32768
     p = prompts[kb][:q] + T[151000:151400]
     f1 = turn(e, 'fork of C%d at %d' % (kb, q), sid(300), p, base=sid(kb))

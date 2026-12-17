@@ -44,12 +44,8 @@ struct ServeOptions {
   int kv_join_whole_ms = 250;      // a return estimated at most this long (or with nobody decoding) goes back to back; above it, units
   int grow_ahead = 131072;         // growth (the chunk pool): a response's reservation reaches this many positions past
                                    // where it is, and goes further at its next run (serve.cpp need_now)
-  // Kept sessions (docs/engine.md): a planned stop (SIGTERM) spills the sessions in device memory to the
-  // disk tier, the most recently used first, up to keep_bytes (0: nothing is kept), and writes every
-  // kept session's history to keep_index (beside the disk tier's files); the next start takes them back
-  // when the store reused that stop's files. Sessions unused for keep_age_s are not kept.
-  std::string keep_index;
-  size_t keep_bytes = 0;
+  // Kept sessions (docs/engine.md): a planned stop (SIGTERM) writes every conversation to the disk tier and syncs its file; the next start
+  // takes the conversations back from the file's blocks (load_kept) when the four files are fit to reuse. Nothing is trimmed.
   double keep_age_s = 30 * 86400.0;  // also while serving: an idle conversation unused this long is dropped
   // Extend context: on serves up to max_ctx, a YaRN factor per request, a conversation that outgrows its window read again
   // at the next factor; off serves the 1,048,576-token window only (as --max-ctx 1048576 does). Live: CONFIG extend.
@@ -74,8 +70,8 @@ struct ServeOptions {
   // to compute is read in pieces while others decode; interleave.on false: every prompt is prefilled whole
   il::Settings interleave;
   // The lines outside the store (docs/engine.md, "The store's size"): a frame larger than this many bytes is not read (the request ends with
-  // DONE kTooLarge, the socket stays up; 0: no cap beyond the protocol's); the server's token ids over ids_host_bytes go to files in
-  // ids_dir, least recently used idle conversation first, and come back with the conversation (empty ids_dir: they stay in memory);
+  // DONE kTooLarge, the socket stays up; 0 means no cap beyond the protocol's); the server's token ids over ids_host_bytes leave memory
+  // when they are in the disk tier's pieces, least recently used idle conversation first, and come back with the conversation;
   // the store's size, for STATS.
   uint64_t frame_stage_bytes = 0;
   uint64_t max_image_rows = 614400;  // the image rows one request may take (--max-image-rows): over it DONE kRefused; said in kCaps
@@ -84,8 +80,6 @@ struct ServeOptions {
   bool leases = false;
   uint64_t lease_max_bytes = 1434ull << 20;  // the largest lease (--lease-max-mib), said in Caps
   double pull_timeout_s = 120;       // a pulling request whose asked image has not come for this long ends in an error (--pull-timeout-s)
-  std::string ids_dir;
-  std::string ids_tag;  // this start's disk tag as it is in file names ("" or "." + the tag): ids_dir is idsfile::dir_for(disk_dir, ids_tag)
   uint64_t ids_host_bytes = 0;
   uint64_t store_numbers = 0;
 };

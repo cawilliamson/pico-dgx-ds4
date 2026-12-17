@@ -75,7 +75,7 @@ Paths are relative to `ds41f-4xgx10-switchless/` unless they start with `deploy/
 | `--encoder-mib N` | 1260 | 1260 | The encoder container's line outside the store (the container encoder only). |
 | `--encoder-now-mib N` | 0 | 0 | What the encoder container holds at the read. |
 | `--frame-stage-mib N` | 400 | 400 | The largest request frame. A larger frame is answered `too-large` unread. The line is twice this. |
-| `--ids-host-mib N` | 1024 | 1024 | Token ids kept in memory on rank 0. Past it, idle conversations' ids go to files under the disk directory. |
+| `--ids-host-mib N` | 1024 | 1024 | Token ids kept in memory on rank 0. Past it, the ids of idle conversations that are on the SSD leave memory; they are read back from the SSD pieces, each checked, before the conversation is used. |
 | `--grow-ahead N` | 131072 | 131072 | Positions of output a request reserves past where it is (at least 64; at most its `max_tokens`). |
 | `--copy-mib N` | 512 | 512 | Copy drafting's memory on every rank, counted by the store's sizing. |
 | `--lend-null-mib N` | 0 | 0 | The measured spread of available memory, the tolerance of the hand-over proof when above 256 MiB (tests). |
@@ -99,14 +99,18 @@ build other than 128 rows (`engine/server/lease.h`, `images_mode_ok` and `images
 
 | Option | Served | Bare | What it does |
 |---|---|---|---|
-| `--disk-gib G` | 512 | 32 | The SSD tier's size at most. Each rank offers its free space less 32 GiB; all take the smallest. 0: no tier. Live from the dashboard. |
+| `--disk-gib G` | 512 | 32 | The SSD tier's size at most. Each rank offers its free space less 32 GiB; all take the smallest. 0: no tier. A start that offers less than the existing cache files' size makes new files; the dashboard changes the size live. |
 | `--disk-dir DIR` | the fleet file's `RANK<r>_SPILL` | the same | The tier's directory. |
-| `--disk-tag T` | none (the units pass `service`) | none | Names the files `rank<r>.T.spill` and `.index`, so runs of another tag never touch them. At most 32 of a-z, 0-9, `_`, `-`. |
-| `--keep-gib G` | 64 | 0 | Sessions a planned stop (SIGTERM) keeps for the next start, most recently used first. 0 keeps none. |
-| `--keep-days D` | 30 | 30 | Drop a conversation unused this long. Live from the dashboard. |
-| `--ssd-flush-s S` | 30 | 30 | The least time between two crash checkpoints while idle. |
+| `--disk-tag T` | none (the units pass `service`) | none | Names the files `rank<r>.T.spill`, so runs of another tag never touch them. At most 32 of a-z, 0-9, `_`, `-`. |
+| `--keep-gib G` | none | none | Accepted and ignored; a start that is given it says so. The cache file is always kept whole, and a planned stop (SIGTERM) writes every conversation to it and syncs it. |
+| `--keep-days D` | 30 | 30 | Drop a conversation unused this long, while nothing runs (a start does not look at age). Live from the dashboard. |
+| `--ssd-flush-s S` | 30 | 30 | While nothing runs and the store's images changed, the conversations on idle lines are saved to the store, and so written to the SSD, at most this often (at least 1 s). |
+| `--ssd-sync-ms N` | 5000 | 5000 | The cache file is synced by a thread of its own every N ms when anything was written since the last sync. 0: the file is never synced by this thread (a planned stop still syncs it), and `--ssd-sync-mib` does nothing. What was written and synced survives a crash. |
+| `--ssd-sync-mib N` | 1024 | 1024 | The file is also synced as soon as N MiB were written since the last sync; at most half the free-block reserve, so a small file syncs more often. 0: no bound by size. |
+| `--ssd-reserve-pct P` | 5 | 5 | The tier keeps P percent (0 to 25) of its blocks free (at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first drops the least recently used conversation, so a freed block is written over only after a reserve of newer writes. Rank 0's value is every rank's. 0: none. |
+| `--cache-wipe` | off | off | One start with a new, empty cache file on all four ranks (a new file set); the start says so in one line. Remove it after that start, or every start empties the cache. Needed once after another checkpoint or abliteration file: the cache does not look at them. |
 | `--kv-split off\|tiered\|max` | tiered | off | `tiered` and `max` mark a conversation that is on no line and has no request in flight, so its pieces already on the SSD become free chunks with intact bytes. `off` marks nothing. `cache` is read as `max`. |
-| `--kv-split-budget P` | 16 | 16 | Pieces one idle imaging command writes (at least 2). |
+| `--kv-split-budget P` | 16 | 16 | Blocks one idle imaging command writes (at least 3: the end marker of a conversation is 3 blocks of the disk tier, 2 without the draft module's windows; a lower value is raised and the start says so). |
 | `--kv-split-after-s S` | 0 | 0 | The idle age before the idle engine images a conversation. |
 | `--kv-split-high N`, `--kv-split-low N` | the larger of 256 MiB and 1/16 of the store; half of it | the same | Pace the split on an engine without the SSD tier. With the tier they set nothing. |
 | `--kv-split-pass-ms N` | 50 | 50 | The longest a pass of split commands runs with requests in flight, at the highest pressure; down to a fifth as pressure falls; 250 ms with nothing in flight. |
@@ -262,7 +266,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_DRAFT1_GEMM=0` | on | In the one-pass batch draft, wq_b, wo_a and wo_b as GEMV calls too. |
 | `DSGB10_RING_ACK_TIMEOUT=N` | 14 | The queue pairs' acknowledgement timeout exponent (1 to 31): a try waits 4.096 µs x 2^N (14: 67 ms, about 0.47 s for all seven tries). A link down longer than that with traffic in flight stops the engine. |
 | `DSGB10_RING_REPAIR=1`, `DSGB10_RING_REPAIR_S=S`, `DSGB10_RING_REPAIR_QUIET_MS=N` | off; 90; 1000 | When a queue pair fails, the four ranks rebuild every queue pair and resend instead of stopping. Needs the direct ring and the ring statistics off. Every rank. |
-| `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail, the per-step timeline and the spill, checkpoint and split lines. Every other mode prints them. |
+| `DSGB10_LOG_DETAIL=1` | off in serve | A serving engine also prints per-request detail, the per-step timeline and the spill and split lines. Every other mode prints them. |
 | `DSGB10_STORE_CHECK=1` | off | Print the store's digest after each window, state and reservation command; the four ranks' lines must agree. |
 | `DSGB10_NO_GATHER_ALIAS=1`, `DSGB10_ALIAS_CHECK=1` | off | Keep separate copies of gathered weights, or check every slot's checksum in place. |
 | `DSGB10_VMM_POISON=1` | off | Freed chunks are filled, so a stale read shows. |
@@ -301,7 +305,6 @@ Each runs a comparison arm on one binary; none is for serving.
 | `DSGB10_R16_EXACT=N` | The 9 to 16-row families as two groups of 8 rows. |
 | `DSGB10_WIDE_EXACT_GQ=0\|2\|4 (+16)` | The exact row-group MoE's groups of 16 row slots a pass; +16 reads the raw scales. |
 | `DSGB10_TF_SOLO=1`, `DSGB10_TF_SESSROWS` | Teacher-forced batch-mode controls. Never set in serve. |
-| `DSGB10_CKPT_STOP=1` | Stop between the ranks' indexes and the server's at a crash checkpoint, to test the recovery. |
 | `DSGB10_PF_STALL=1` | The prefill's join clock ([ring.md](ring.md)). |
 
 ### Diagnostics and dumps
@@ -387,8 +390,7 @@ tests: `--socket`, `--delay-ms` 5, `--prefill-tps` 20000, `--max-context` 104857
 
 | Key | Example | What it does |
 |---|---|---|
-| `ENGINE_ARGS` | the four file paths | The engine's arguments on every rank, after the units' `--mode serve --socket ... --disk-tag service --keep-gib`. |
-| `KEEP_GIB` | 64 | Sessions a planned stop keeps (`--keep-gib`). |
+| `ENGINE_ARGS` | the four file paths | The engine's arguments on every rank, after the units' `--mode serve --socket ... --disk-tag service`. |
 | `MIN_AVAIL_GIB` | 100 | Free memory each Spark needs after the cache drop, or the start stops. |
 | `GPU_CLOCK` | 2200 | GPU clock limit set at every start: 2400, 2200, 2000 or 1800. |
 | `PORT`, `LAN_ADDR` | 8000 | The front-end listens on loopback and `LAN_ADDR`, both on `PORT`. |
@@ -410,7 +412,6 @@ Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where it
 | `DSGB10_FRONT_ARGS` | none | More front-end arguments. |
 | `DSGB10_KEY_FILE` | | The API key file. |
 | `DSGB10_ADDR`, `DSGB10_PORT` | 127.0.0.1, 18893 | The front-end's addresses (never 0.0.0.0) and port. |
-| `DSGB10_KEEP_GIB` | 4 | Sessions a stop keeps. |
 | `DSGB10_HOLD_S` | 600 | The front-end's `--hold-s`. |
 | `DSGB10_YIELD_IDLE_S` | 600 | Lend the ring to a waiting test job after this long without a request. |
 | `MIN_AVAIL_GIB` | 100 | As in `pico.env`. |

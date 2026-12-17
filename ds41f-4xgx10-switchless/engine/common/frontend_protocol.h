@@ -390,7 +390,7 @@ struct StatsFrame {
   uint64_t store_numbers;           // numbers the store was sized to at the start, a whole number of groups of 64
   uint64_t mem_avail_min_bytes;     // the smallest of the four ranks' MemAvailable at the watch's last reading (0: no reading yet)
   uint64_t mem_avail_low_count;     // new lows under the memory --pool-free-gib leaves to the host, reported since the start
-  uint64_t ids_host_bytes;          // the server's token ids held in memory now, bytes (the rest are in the ids files)
+  uint64_t ids_host_bytes;          // the bytes of the server's token ids held in memory now (the rest are in the disk tier's list-3 pieces)
   uint64_t ids_file_sessions;       // conversations whose ids are in a file now
   uint64_t mem_avail_bytes[4];      // each rank's MemAvailable at the watch's last reading, rank order (0: none yet)
   // the pool's tenants (lend.h): the groups each holds, by id

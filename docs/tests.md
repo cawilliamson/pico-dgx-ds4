@@ -39,12 +39,9 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `drift_test` | What keeps rank 0's host memory from growing with the conversations served under steady traffic. Controls: `-DPICO_OLD_DRIFT`, `-DPICO_OLD_ENDWORK`. |
 | `heap_test` | Free heap pages are given back. |
 | `held_test` | The held sessions' list at connect and the HELD-follows flag. |
-| `ids_file_test` | Token ids past their cap go to files and come back. |
-| `ids_keeper_test` | Under a kept index, superseded ids files go at the next put. |
 | `img_hold_test` | A request's image rows: taken once, held across resumes, freed at every end. |
 | `interleave_test` | Interleaved prefill's decisions against a table of cases. |
 | `join_wait_test` | A split conversation's return into a short pool waits beside the decoders, never in their way. |
-| `kept_id_test` | The kept-session id changes with the image encoder's file set. |
 | `lease_table_test` | The image leases as one state machine: a randomized run over every event, the table's invariants after each (a lease ends exactly once; a grant never takes past what the store lends). |
 | `lease_test` | Image memory lent per request (protocol 9). |
 | `lend_pace_test` | What pauses a decoding run (the memory watch does not). |
@@ -57,7 +54,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `pmirror_test` | The prompt's tokens under `DSGB10_COPY_DELTA`: what rank 0 sends, the ranks' records, a record out of step. |
 | `pool_rules_test` | The chunk pool's rules. |
 | `preload_test` | The encoder beside decode loads every kernel it launches before anything decodes. |
-| `prefix_test` | A request that carries only its suffix: the prompt built from the server's history, the epoch rule, the kept index's record. |
+| `prefix_test` | A request that carries only its suffix: the prompt built from the server's history, the epoch rule, the conversation's record in a marker. |
 | `publish_bench` | What publishing STATS from the decode loops costs on the host (prints ns). |
 | `pull_test` | Pulled images: the slot table, the window, the arrived prefix, the bounded wait. |
 | `reclaim_test` | Which lines give way, the window plan's actions, the window close, the live set. |
@@ -75,6 +72,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `wait_note_test` | What a request that waits for memory says, and when; the protocol versions that get the frame. |
 | `wiring_test` | The lines that make the engine use what its other host tests prove, read from the sources: every stream is made at a named priority (the store's image stream at the main stream's level), the copy at a request's end asks for the encoder's state, the burst's, the loan's, the limits' and the writer's wiring in `serve.cpp`, the encoder's one start vote. `serve_wiring_mutations.sh` puts each defect into a copy of the tree and requires this test to fail on it. |
 | `win_snaps_test` | Which window snapshots a session keeps, and its fork point. |
+| `zone_part_test` | The server's part of a marker's record describes the conversation as it was at the marker, and reads back whole. |
 
 The source-reading rows of `preload_test` and `wiring_test` are held by `preload_mutations.sh` and `serve_wiring_mutations.sh`: each puts a defect into a copy of the tree and requires the test to fail on it (run both after any change to those rows).
 
@@ -93,6 +91,7 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 
 | Test | Proves |
 |---|---|
+| `block_pool_test` | The disk tier's blocks: the block freed longest ago is taken first, a retired block waits for its count and joins the queue in the order it was retired, a pool opened with some blocks already in use, growing and shrinking. |
 | `chunks_test` | Lowest free chunk first, all-or-none multi-takes, counts, and an order-free digest, against a reference over a million random operations; four simulated ranks replaying one stream agree; one that skips an operation does not. |
 | `copy_adapt_test` | Copy drafting's learner against its cases and a simulated stream. |
 | `copy_match_test` | Copy drafting's matcher against a plain reference. |
@@ -103,11 +102,18 @@ exits 1 if one fails; run it after any change to `serve.cpp`, `cmd.cpp`, `cmd.h`
 | `img_rows_test` | A request's image rows as store chunks: geometry, runs, the ledger against the allocator, the reservation. |
 | `l2pf_skip_test` | `DSGB10_L2PF_SKIP`'s parser. |
 | `lend_test` | The lent groups' ledger, the hand-over proof, the Engram cache's sizes and resize plan, over the real allocator on a fake driver. |
-| `quarter_map_test` | A piece's quarters: ownership maps and layout against an oracle, the sums, the trailer's round trip. |
+| `quarter_map_test` | A piece's quarters: ownership maps and layout against an oracle, the sums, and a marker's slice cut into blocks, read back, exchanged and joined (every byte once, every rank, with and without the draft module). |
+| `block_head_test` | A block's head and zone (`block_head.h`): its words against an independent oracle, every refusal, a torn page, a marker's blocks, the zone the writer thread makes (a reused slot reads zero in pages 2 to 14, a half-new zone is refused). |
+| `file_header_test` | The file's header (two copies in block 0: torn in A, in B, in both, an update torn between them, another block size) and the start's scan of every block's head, with real files: the words against an oracle, a file of any size, holes, torn heads, 1 to 100 reads at once. |
+| `spill_test` | The disk tier's file writer with real files and its real thread, on a stand-in for the CUDA runtime (no GPU): the zone is made after the stream's event and before the write, in a reused slot, in merged writes, from the copy path and the staging path alike. |
+| `record_test` | The bytes of a marker's record (`record.h`): every field comes back, every count that does not add up to the zone's length is refused, the most a record holds fits the pages. |
 | `row_attn_rule_test` | The prompt attention split by tokens (`DSGB10_PF_DP`): which layers and passes, the bytes. |
 | `samp_rule_test` | The sampler's shared rules (the Gumbel path, the certified head's row test, the noise), each with a wrong-rule control. |
+| `scan_compare_test` | The start's rebuild of conversations from a file's blocks: a file made block by block as the store writes it; each defect put in alone must stop the marker it touches from being whole, and the older marker is then taken. |
+| `scan_recover_test` | The four ranks' files and the transport between them: a conversation is chosen alike on all four, the newest marker whole in every file; no call carries more than 65,536 bytes; a rank whose file lacks a piece makes every rank take the older marker. |
 | `spec_batch_test` | The batch speculative step's layout and verdicts against a host reference. |
-| `store_core_test` | The store's bookkeeping over a fake device, and the replay of traces recorded on the Sparks with the invariants after every record, the count of every piece cut and conversation freed for want of the disk tier included. `STORE_CORE_ROWS=<part of a row's name>` runs only those unit rows. |
+| `store_core_test` | The store's bookkeeping over a fake device, and the replay of traces recorded on the Sparks with the invariants after every record, the count of every piece cut and conversation freed for want of the disk tier included. Every D line of the committed set carries a digest of the state that does not know where on the file anything is (`o=`, `model/tests/blind_digest.h`), made by the core before the disk tier was blocks (`model/tests/blind_old.sh`); the replay holds the core to it at every record. `--rewrite`, `--blind` and `--convert-index` are the tools that put the set on a new layout (the traces' MANIFEST says how). `STORE_CORE_ROWS=<part of a row's name>` runs only those unit rows. |
+| `store_crash_test` | The disk tier under a crash: four cores over four fake files kept as ordered writes and syncs (`FakeFile`), cut or torn at every event in ten ways (a tear that keeps the start of a block or its end, every other unsynced write); the start after it as the engine makes it, and a start crashed again. Whatever comes back is as written; the conversations the newest index names are back whole; no write lands on a block that index names, with blocks reused, a start that is crashed before an index of its own, and a tier made shorter and longer again; what a crash loses (the conversations since the last index, all of them when one rank's index is behind) is recorded. |
 | `store_trace_test` | The store trace's format: written, read back, compared, refused. |
 | `tenant_test` | The tenants' table and the three steps of a tenant's change: the invariant, every tenant's room, what each take leaves (nothing kept aside for images, no image term in any room or start size), an image request refused when no memory can be had, a body failing on one rank, the order tenants give way in. |
 | `tier_note_test` | What the disk tier's lack cost, said in the log: only when the totals changed, at most once a minute, with the kinds that happened and the count new since the last line. |

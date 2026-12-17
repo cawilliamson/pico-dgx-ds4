@@ -65,6 +65,14 @@ add_executable(memlimit_test tests/memlimit_test.cpp)
 # the engine stops (host only)
 add_executable(limiter_test tests/limiter_test.cpp)
 
+# server/admission_ops.h: the state operations of a request's admission, every combination against the inline list of before (host only)
+add_executable(admission_ops_test tests/admission_ops_test.cpp)
+target_include_directories(admission_ops_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# server/zone_part.h: the server's part of a marker's record, as the conversation is at the marker (host only)
+add_executable(zone_part_test tests/zone_part_test.cpp)
+target_include_directories(zone_part_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # server/held.h: the held sessions' list for kHeld at the connect (the reader's wait, no HELD on a stop, a rebuild only on a change) and
 # CAPS's HELD-follows flag (host only)
 add_executable(held_test tests/held_test.cpp)
@@ -106,10 +114,6 @@ target_link_libraries(node_stats_test PRIVATE ${CMAKE_DL_LIBS} pthread)
 add_executable(served_test tests/served_test.cpp)
 target_compile_definitions(served_test PRIVATE SERVED_ENGINE_DIR="${CMAKE_SOURCE_DIR}" SERVED_MAIN_CPP="${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
 
-# kept_id.h: the kept-session id changes with the image encoder's set (host only)
-add_executable(kept_id_test tests/kept_id_test.cpp)
-target_include_directories(kept_id_test PRIVATE ${CMAKE_SOURCE_DIR})
-
 # common/heap.h: giving the free pages of the heap back (host only)
 add_executable(heap_test tests/heap_test.cpp)
 
@@ -117,13 +121,7 @@ add_executable(heap_test tests/heap_test.cpp)
 add_executable(img_hold_test tests/img_hold_test.cpp ../model/chunks.cpp)
 target_include_directories(img_hold_test PRIVATE ${CMAKE_SOURCE_DIR})
 
-# ids_file.h: the server's token ids past their cap go to files and come back (host only)
-add_executable(ids_file_test tests/ids_file_test.cpp)
-# ids_file.h's Keeper under a kept index: superseded files go at the next put (host only; builds against 1dab8da's header too)
-add_executable(ids_keeper_test tests/ids_keeper_test.cpp)
-# ids_file.h, alt_map.h, mem_watch.h: what keeps rank 0's host memory from growing with the conversations served while requests never
-# stop (host only; -DPICO_OLD_DRIFT builds it without the rules and the cases marked "red" fail, -DPICO_OLD_ENDWORK without the
-# bounds on one call's work and the cases marked "work" fail)
+# ids_mem.h, alt_map.h, mem_watch.h: what keeps rank 0's host memory from growing with the conversations served while requests never stop (host only)
 add_executable(drift_test tests/drift_test.cpp)
 
 # common/byte_account.h: the byte account at ready: meminfo and status texts, the remainder, its bound (host only)

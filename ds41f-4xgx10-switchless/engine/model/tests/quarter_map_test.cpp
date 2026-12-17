@@ -1,8 +1,10 @@
 // model/quarter_map.h on the host: the ownership maps against the oracle's arithmetic (every entry of every array has one owner
 // and one place, and the maps are each other's inverse), the quarter layout's unit walk against the oracle's quarter and its
-// inverse, the exact sum, the trailer's round trip and its refusals (another rank's, another piece's, a spoiled byte).
+// inverse, the exact sum, and the block's sizes (the head itself is block_head_test's).
 // A wrong-map control: owners taken from the wrong bits must fail the same checks.
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "model/quarter_map.h"
@@ -51,7 +53,9 @@ int main() {
     check(bijection, "every (owner, local index) is an entry, once");
     check(inverse, "entry_of is the maps' inverse");
     // the layout's sizes
-    check(q::kQuarterBytes == 729088 && q::kImageBytes == 2916352 && q::kDiskBytes == 786432 && q::kTrailerBytes == 57344, "the sizes");
+    check(q::kQuarterBytes == 729088 && q::kImageBytes == 2916352 && q::kDiskBytes == 786432 && model::blockhead::kZoneBytes == 57344 &&
+                q::kQuarterBytes == model::blockhead::kDataBytes,
+          "the sizes");
   }
   // the unit walk against the oracle's quarter, and the inverse walk
   for (const uint32_t written : {8192u, 8191u, 5000u, 2049u, 1u, 0u}) {
@@ -85,36 +89,77 @@ int main() {
     flipped[1000] ^= 1;
     check(q::sum_exact_host(image.data(), 4096, 0) != q::sum_exact_host(flipped.data(), 4096, 0), "a flipped bit changes the sum");
   }
-  // the trailer
+  // the blocks a bookmark takes: the window marker's slice is one block with or without the drafter, the end marker's is three blocks with it and two without
   {
-    q::Trailer t;
-    for (int i = 0; i < 4; ++i) t.qsum[i] = 0x1111111111111111ull * (i + 1);
-    t.wsum = 0xABCDEF0123456789ull, t.rank = 2, t.handle = 17, t.list = 3, t.piece = 91, t.written = 8192;
-    std::vector<uint8_t> buf(q::kTrailerBytes, 0xEE);
-    q::trailer_pack(t, buf.data());
-    bool tail_zero = true;
-    for (size_t i = 128; i < buf.size(); ++i) tail_zero &= buf[i] == 0;
-    check(tail_zero, "the trailer fills its block, the rest zero");
-    q::Trailer r;
-    check(q::trailer_unpack(buf.data(), &r), "a trailer round trip");
-    bool eq = true;
-    for (int i = 0; i < 4; ++i) eq &= r.qsum[i] == t.qsum[i];
-    check(eq && r.wsum == t.wsum && r.rank == 2 && r.handle == 17 && r.list == 3 && r.piece == 91 && r.written == 8192, "every field comes back");
-    check(q::trailer_is(r, 2, 17, 3, 91), "the trailer is this rank's and this piece's");
-    check(!q::trailer_is(r, 1, 17, 3, 91), "refused: another rank's");
-    check(!q::trailer_is(r, 2, 18, 3, 91) && !q::trailer_is(r, 2, 17, 2, 91) && !q::trailer_is(r, 2, 17, 3, 90),
-          "refused: another session's, list's or piece's");
-    int bad = 0;
-    for (size_t i = 0; i < 80; ++i) {  // every byte of the packed fields is covered by the check (68-71 pad the check's alignment)
-      if (i >= 68 && i < 72) continue;
-      std::vector<uint8_t> s = buf;
-      s[i] ^= 0x10;
-      q::Trailer x;
-      bad += q::trailer_unpack(s.data(), &x);
+    constexpr size_t kSnap = 2906112, kSnapPlain = 2703360, kEnd = 6074368, kEndPlain = 5668864;  // with the drafter's windows, and without
+    check(q::bk_slice(kSnap) == 726528 && q::bk_blocks(kSnap) == 1 && q::bk_slice(kSnapPlain) == 675840 && q::bk_blocks(kSnapPlain) == 1,
+          "a window marker's slice is one block");
+    check(q::bk_slice(kEnd) == 1518592 && q::bk_blocks(kEnd) == 3, "the end marker's slice is three blocks with the drafter's windows");
+    check(q::bk_slice(kEndPlain) == 1417216 && q::bk_blocks(kEndPlain) == 2, "the end marker's slice is two blocks without them");
+    check(q::bk_blocks(0) == 1 && q::bk_blocks(4 * model::blockhead::kDataBytes) == 1 && q::bk_blocks(4 * model::blockhead::kDataBytes + 64) == 2,
+          "a slice that fills a data area exactly is one block, one byte more takes two");
+  }
+  // a marker's slice cut into the blocks, read back, exchanged and joined: against an oracle that follows one byte at a time by the
+  // definition (rank r owns bytes [r * Q, min((r + 1) * Q, bytes)) of the bookmark, its byte k goes to block k / 729,088 at k % 729,088 of the
+  // data area), for the sizes the engine runs (with and without the drafter's windows, the window marker and the end marker) and the edges
+  // of a block, at every rank. (A bookmark is a multiple of 16 bytes, the engine's of 64.)
+  {
+    const size_t kD = model::blockhead::kDataBytes, kB = model::blockhead::kBlockBytes;
+    struct Size {
+      const char* name;
+      size_t bytes;
+    };
+    const Size sizes[] = {{"window marker with the drafter", 2906112},   {"window marker without", 2703360}, {"end marker with the drafter", 6074368},
+                          {"end marker without", 5668864},               {"a slice of exactly one data area", 4 * kD},
+                          {"a slice one grain over a data area", 4 * kD + 64}, {"a slice of exactly two data areas", 8 * kD},
+                          {"a slice of three data areas less one grain", 12 * kD - 64}, {"64 bytes (a slice of 16 a rank)", 64}, {"a bookmark whose last rank holds less", 400464}};
+    for (const Size& sz : sizes) {
+      const size_t bytes = sz.bytes, Q = q::bk_slice(bytes), n = q::bk_blocks(bytes);
+      std::vector<uint8_t> book(bytes);
+      uint64_t x = 0x9E3779B97F4A7C15ull ^ bytes;
+      for (auto& b : book) x = x * 6364136223846793005ull + 1442695040888963407ull, b = (uint8_t)(x >> 33);
+      std::vector<std::vector<uint8_t>> images(4, std::vector<uint8_t>(n * kB, 0));
+      bool cut_ok = true, unit_ok = true, join_ok = true;
+      std::vector<std::vector<uint8_t>> units(4, std::vector<uint8_t>(n * kD, 0));  // each rank's batch units 0..n-1, as the read leaves them
+      for (int r = 0; r < 4; ++r) {
+        for (size_t i = 0; i < n; ++i) {  // the code under test: the cut
+          const q::Move mv = q::bk_cut(bytes, r, i);
+          cut_ok &= !mv.len || (mv.src + mv.len <= bytes && mv.dst + mv.len <= images[r].size());
+          if (cut_ok && mv.len) std::memcpy(images[r].data() + mv.dst, book.data() + mv.src, mv.len);
+        }
+        // the oracle: byte k of the rank's slice in its block
+        for (size_t k = 0; k < Q; ++k) {
+          const size_t at = (size_t)r * Q + k, blk = k / kD, off = k % kD;
+          const uint8_t want = at < bytes ? book[at] : 0;
+          cut_ok &= images[r][blk * kB + off] == want;
+        }
+        for (size_t blk = 0; blk < n; ++blk)  // nothing else in the image: the bytes past the data areas stay zero
+          for (size_t i = kD; i < kB; ++i) cut_ok &= images[r][blk * kB + i] == 0;
+        for (size_t i = 0; i < n; ++i) {  // the read back: block i's data into unit i
+          const q::Move mv = q::bk_unit(bytes, i);
+          unit_ok &= !mv.len || (mv.src + mv.len <= images[r].size() && mv.dst + mv.len <= units[r].size());
+          if (unit_ok && mv.len) std::memcpy(units[r].data() + mv.dst, images[r].data() + mv.src, mv.len);
+        }
+      }
+      // the exchange: the batch holds, for unit j, the four ranks' unit j side by side
+      std::vector<uint8_t> batch(n * 4 * kD, 0), joined(bytes, 0xCC);
+      for (size_t j = 0; j < n; ++j)
+        for (int r = 0; r < 4; ++r) std::memcpy(batch.data() + (j * 4 + r) * kD, units[r].data() + j * kD, kD);
+      std::vector<uint8_t> touched(bytes, 0);
+      for (int r = 0; r < 4; ++r)
+        for (size_t j = 0; j < n; ++j) {  // the join
+          const q::Move mv = q::bk_join(bytes, r, j);
+          join_ok &= !mv.len || (mv.src + mv.len <= batch.size() && mv.dst + mv.len <= bytes);
+          if (!join_ok || !mv.len) continue;
+          std::memcpy(joined.data() + mv.dst, batch.data() + mv.src, mv.len);
+          for (size_t i = 0; i < mv.len; ++i) ++touched[mv.dst + i];
+        }
+      bool every = true;
+      for (size_t i = 0; i < bytes; ++i) every &= touched[i] == 1;  // every byte of the bookmark lands once
+      std::string what = std::string(sz.name) + " (" + std::to_string(bytes) + " B, " + std::to_string(n) + " blocks): ";
+      check(cut_ok, (what + "each rank's slice is in the blocks' data areas, byte by byte, nothing else").c_str());
+      check(unit_ok && join_ok && every && joined == book, (what + "read back, exchanged and joined it is the bookmark, every byte once").c_str());
     }
-    check(bad == 0, "refused: a spoiled byte in the packed fields");
-    std::vector<uint8_t> zero(q::kTrailerBytes, 0);
-    check(!q::trailer_unpack(zero.data(), &r), "refused: a block of zeros (a quarter written without a trailer)");
   }
   std::printf(g_fail ? "FAILED %d\n" : "quarter_map_test: all passed\n", g_fail);
   return g_fail != 0;

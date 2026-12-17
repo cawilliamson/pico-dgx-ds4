@@ -261,7 +261,9 @@ bool fields_of(const std::vector<std::string>& t, size_t from, std::vector<Field
 }
 
 // The fields a D line may carry after its five: zone=<n> (never the allocator's no-zone value), then ten=<id>:<groups>:<in flight>,..
-// with ids 2 to 15 rising and no tenant that has neither; each optional. "" when they are so, else what is wrong.
+// with ids 2 to 15 rising and no tenant that has neither, then o=<16 hex digits> (the digest of the state that does not know where on the
+// disk tier's file anything is: a recording does not have it, and a tool that follows one adds it); each is optional. "" when they are, otherwise
+// a description of what is wrong.
 std::string d_extras(const std::vector<Field>& f) {
   size_t i = 5;
   uint64_t v = 0;
@@ -289,7 +291,14 @@ std::string d_extras(const std::vector<Field>& f) {
     }
     ++i;
   }
-  if (i < f.size()) return "a D line carries d, w, out, free and numbers, then zone and ten (each optional, in that order): '" + f[i].key + "' is not expected here";
+  if (i < f.size() && f[i].key == "o") {
+    const std::string& h = f[i].value;
+    bool ok = h.size() == 16;
+    for (const char c : h) ok = ok && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    if (!ok) return "a D line's o= is 16 lower-case hex digits";
+    ++i;
+  }
+  if (i < f.size()) return "a D line carries d, w, out, free and numbers, then zone, ten and o (each optional, in that order): '" + f[i].key + "' is not expected here";
   return "";
 }
 

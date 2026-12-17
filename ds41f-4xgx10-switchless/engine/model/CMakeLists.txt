@@ -1,4 +1,4 @@
-add_library(dsmodel STATIC model.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
+add_library(dsmodel STATIC model.cu ablit.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu window.cu tenant.cu wave_probe.cu spill.cpp disk_file.cpp vmm.cpp vmm.cu chunks.cpp copy.cu mirror_state.cpp store_trace.cpp store_core.cpp quarter.cu vit_area.cu vit_cmd.cu rows_lend.cu)
 # an old-rules build (CMAKE_CXX_FLAGS holds -DPICO_OLD_RULES) gives the kernels' sources the same definition, which nvcc does not take from it
 if(CMAKE_CXX_FLAGS MATCHES "-DPICO_OLD_RULES")
   target_compile_definitions(dsmodel PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:PICO_OLD_RULES>)
@@ -78,9 +78,42 @@ add_executable(chunks_test tests/chunks_test.cpp chunks.cpp)
 target_include_directories(chunks_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # A piece's quarters (quarter_map.h): the ownership maps and the quarter layout against an oracle written from the entry's
-# arithmetic, the exact sums, the trailer's round trip and its refusals; host only, no GPU
+# arithmetic, the exact sums and the sizes of a block; host only, no GPU
 add_executable(quarter_map_test tests/quarter_map_test.cpp)
 target_include_directories(quarter_map_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# What a block says of itself (block_head.h): the words against an independent oracle, every refusal, a torn page, a marker's blocks;
+# host only, no GPU
+add_executable(block_head_test tests/block_head_test.cpp)
+target_include_directories(block_head_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# record.h: the bytes of a marker's record, its bounds, and the server's part against prefix.h's record (host only)
+add_executable(record_test tests/record_test.cpp)
+target_include_directories(record_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# scan_compare.h: a marker is whole or not, every defect that makes it not whole (host only)
+add_executable(scan_compare_test tests/scan_compare_test.cpp)
+target_include_directories(scan_compare_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# scan_recover.h: the four ranks choose the conversations a start keeps from their files alone, in calls of at most 65,536 bytes (host only)
+add_executable(scan_recover_test tests/scan_recover_test.cpp)
+target_include_directories(scan_recover_test PRIVATE ${CMAKE_SOURCE_DIR})
+find_package(Threads REQUIRED)
+target_link_libraries(scan_recover_test PRIVATE Threads::Threads)
+
+# The file writer (spill.cpp) with real files and its real thread, on a stand-in for the CUDA runtime whose stream runs when the test says
+# so (tests/cuda_stub): a block's zone is made after the stream's event, all 14 pages, in a reused slot too; host only, no GPU
+add_executable(spill_test tests/spill_test.cpp spill.cpp disk_file.cpp store_core.cpp chunks.cpp store_trace.cpp)
+target_include_directories(spill_test BEFORE PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_stub)
+target_compile_definitions(spill_test PRIVATE STORE_CORE_TEST_RULES)
+find_package(Threads REQUIRED)
+target_link_libraries(spill_test Threads::Threads)
+
+# The file's header (two copies in block 0, torn in either or both, another block size) and the start's scan of every block's head, with real
+# files; host only, no GPU
+add_executable(file_header_test tests/file_header_test.cpp disk_file.cpp)
+target_include_directories(file_header_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(file_header_test Threads::Threads)
 
 # The quartering kernels (quarter.cu) on a GB10 (small allocations only): k_quarter, k_unquarter and the exact sums against the
 # oracle's bytes and sums, a flip in a quarter's last word
@@ -104,6 +137,16 @@ target_compile_definitions(store_core_test PRIVATE STORE_CORE_TEST_RULES STORE_T
 add_executable(four_rank_test tests/four_rank_test.cpp store_core.cpp chunks.cpp store_trace.cpp)
 target_include_directories(four_rank_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_definitions(four_rank_test PRIVATE STORE_CORE_TEST_RULES)
+
+# The disk tier's blocks (block_pool.h): the free queue, the retire list, the pool a kept index names, growing and shrinking; host only
+add_executable(block_pool_test tests/block_pool_test.cpp)
+target_include_directories(block_pool_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# The disk tier under a crash: four cores over four fake files kept as ordered writes and syncs (FakeFile), cut or torn at every event,
+# the start after it as main.cpp makes it; what each row prints is the record of what a crash costs (host only, no GPU)
+add_executable(store_crash_test tests/store_crash_test.cpp store_core.cpp chunks.cpp store_trace.cpp)
+target_include_directories(store_crash_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_definitions(store_crash_test PRIVATE STORE_CORE_TEST_RULES)
 
 # A request's image rows as store numbers: geometry, runs, the flights' ledger against the allocator, the reservation (host only)
 add_executable(img_rows_test tests/img_rows_test.cpp chunks.cpp)

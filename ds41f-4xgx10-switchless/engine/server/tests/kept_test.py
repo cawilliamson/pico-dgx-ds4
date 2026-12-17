@@ -14,22 +14,16 @@ The reference runs both phases against one engine; the test runs "before", a pla
 the ring), then "after". --compare REF TEST checks the after-turns equal, bit for bit: tokens,
 logprobs, the prefix each reused.
 
-  With the imager the same phases are the warm start of the quarter images (layout K5): the planned
-  stop images and settles every piece, spills the clean ones and writes a K5 index naming each Spark's quarter images (a bookmark's slice too);
-  the next start reads them back through the exchange and every turn is bit-equal to the reference's. A K3 or K4 file (the installed build's and
-  the earlier split's) is another layout: a clean start (the first turn is cold, nothing is wrong), the install's one cold start. A file moved
-  to another rank is refused (the index names its rank).
+  The planned stop writes every conversation to the cache file and syncs it; the next start finds them by the file's block headers, and every
+  turn is bit-equal to the reference's. A file of another layout, or moved to another rank, is a clean start: the first turn is cold.
 
-  --phase tags (the ids files belong to one disk tag; three starts, each with its own --step, the engine started and stopped by the caller):
-    step 1  start with --disk-tag ta --keep-gib 4: three conversations (A, B, C), 4,000 tokens each; the histories go to --state;
+  --phase tags (a cache file belongs to one disk tag; three starts, each with its own --step, the engine started and stopped by the caller):
+    step 1  start with --disk-tag ta: three conversations (A, B, C), 4,000 tokens each; the histories go to --state;
             then a planned stop (SIGTERM to rank 0: "kept 3 for the next start")
-    step 2  start with --disk-tag tb --keep-gib 0, the same --disk-dir: one request (D), then stop. This start has no kept index and
-            sweeps its ids directory; it must not touch the ids directory of ta
-    step 3  start with --disk-tag ta --keep-gib 4 again: the journal (--journal FILE: the engine's log from this start) says "3 back",
+    step 2  start with --disk-tag tb, the same --disk-dir: one request (D), then stop. It must not touch ta's files
+    step 3  start with --disk-tag ta again: the journal (--journal FILE: the engine's log from this start) says "3 back",
             and each conversation's next turn (+40 tokens) is answered from its cache (cached > 0)
-  The installed build (one ids directory for every tag) fails step 3: "0 back, 3 ... dropped", every turn cold. Exit 1 on any failure.
-  A test pair of tags in the serving disk dir is only safe on a build that carries the per-tag ids directory (the serving ids files are
-  swept by any other tag on the build before it).
+  Exit 1 on any failure.
   python3 engine/server/tests/kept_test.py --socket S --phase tags --step 1 --state st.json
   python3 engine/server/tests/kept_test.py --socket S --phase tags --step 2
   python3 engine/server/tests/kept_test.py --socket S --phase tags --step 3 --state st.json --journal engine3.log

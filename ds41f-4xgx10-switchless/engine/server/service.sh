@@ -35,11 +35,8 @@
 #                             long, then answers 503 with Retry-After
 #   MIN_AVAIL_GIB (100)       a box with less MemAvailable than this after the page-cache eviction fails
 #                             the engine's start (a rank needs ~90 GiB: an OOM can hang a box)
-#   DSGB10_KEEP_GIB (4)       kept sessions (docs/engine.md): an engine stop (stop, restart, a lend)
-#                             keeps the sessions for the next start: those in the disk tier, and those in
-#                             device memory, the most recently used first, up to this many GiB written at
-#                             the stop (0: nothing is kept). The engine runs with --disk-tag service, so
-#                             that its files are the service's alone
+# The engine's cache file is always kept whole (docs/engine.md, Kept sessions), and an engine stop (stop, restart, a lend) writes every conversation
+# to it. It runs with --disk-tag service, so that its files are the service's alone.
 # The boxes, from the environment of every command: FLEET, the fleet file (default fleet/homelab.conf;
 # ringlock.sh): the workers (RANK<r>_SSH), the service's directory (SERVICE_DIR), each rank's files; it is
 # installed beside the frozen engine as bin/fleet.conf on every box, where the engine reads it.
@@ -92,7 +89,6 @@ settings() {
   BIN=${DSGB10_BIN:-$SRC/engine/build/server/$NAME} FBIN=${DSGB10_FRONT_BIN:-$SRC/frontend/target/release/dsfront}
   MIN_AVAIL_GIB=${MIN_AVAIL_GIB:-100}
   YIELD_IDLE_S=${DSGB10_YIELD_IDLE_S:-600} HOLD_S=${DSGB10_HOLD_S:-600}
-  KEEP_GIB=${DSGB10_KEEP_GIB:-4}
 }
 
 # the front-end's addresses, one per line; its URLs; every address's /health code; all of them 200
@@ -122,7 +118,6 @@ check() {
   [ -r "$KEY" ] || die "no API key file $KEY"
   [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
-  [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
     [ "$LOCK" != "$FLEET_LOCK" ] || die "a mock instance needs its own RING_LOCK"
@@ -226,7 +221,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
     return 1
   fi
-  ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
+  ARGS="--mode serve --socket $SOCK --disk-tag service $EARGS"
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
@@ -246,7 +241,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   log "engine started: rank 0 pid $R0, $H/bin/$NAME $ARGS"
 }
 
-stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, keeps the sessions (DSGB10_KEEP_GIB) and stops ranks 1-3 (kCmdStop)
+stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, writes every conversation to the cache file and stops ranks 1-3 (kCmdStop)
   local i
   if [ -n "$R0" ] && kill -0 "$R0" 2> /dev/null; then
     kill -TERM "$R0"
@@ -513,7 +508,7 @@ cmd_start() {
     return
   fi
   mkdir -p "$RUN" "$LOGS" && chmod 700 "$RUN" || die "cannot make $RUN"
-  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB MOCK > "$RUN/settings"
+  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S MOCK > "$RUN/settings"
   rm -f "$RUN/state"
   setsid nohup bash "$SELF" _supervise > /dev/null 2>&1 < /dev/null &
   p=$!

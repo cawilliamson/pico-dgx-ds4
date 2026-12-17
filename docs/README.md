@@ -26,7 +26,7 @@ in its first line; operations.md and vision.md are whole pages of their own. The
 
 - [engine.md](engine.md): what this repository changed in the engine: start-up, sessions and the chunk pool, memory given back
   on demand, the disk tier piece by piece, the split cache, context past 1M, the split index scan, the Engram cache in the display
-  reservation, crash checkpoints, the file formats.
+  reservation, the cache file across restarts and crashes, the file formats.
 - [interleave.md](interleave.md): long prompts processed in pieces between the decoding users' steps, its settings and
   measurements.
 - [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the

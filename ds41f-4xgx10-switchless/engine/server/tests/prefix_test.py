@@ -41,8 +41,8 @@ The engine's settings each arm needs:
   evict    any engine. Proves: a released conversation is kPrefixGone (no such entry), a whole resend works and equals cold (reference
            = cold: nothing is stored for it, so the resend is a cold read), and its new DONE teaches the new epoch.
   ids      an engine started with --ids-host-mib 32 and --disk-gib > 0 (the cap is 32 MiB of ids = 8M positions; this arm makes
-           conversations of --ids-conv positions until the sum passes it). Proves: a conversation whose ids went to their file
-           (STATS ids_file_sessions > 0 for it) builds a prefix request after the file is read back, and the reply equals a twin's (same
+           conversations of --ids-conv positions until the sum passes it). Proves: a conversation whose ids left memory
+           (STATS ids_file_sessions > 0: they are in its pieces on the SSD) builds a prefix request after they are read back, and the reply equals a twin's (same
            turns, next request whole, no flag; the history holds decoded positions, so cold is not the reference).
   ids-busy an engine started with --ids-host-mib 4 --slots 3 --big-slots 0 and --disk-gib > 0 (the ids cap; a line's conversation
            keeps its ids, so few lines leave most conversations free to go out). The ids arm while one request decodes the whole
@@ -50,12 +50,11 @@ The engine's settings each arm needs:
            Proves: the cap is enforced at the requests' ends (red on an engine that enforces it only while idle: 0 files and the sum
            past the cap), the sum stays within the cap, what the lines hold and one conversation, and the first conversation, its ids in a file, builds
            by prefix with the twin's reply (reference = twin).
-  Those arms also check the engine's log line "its ids read back from their file" for the conversation (--log-cmd, e.g.
-  'ssh HOST cat RANK0_LOG'): the ids' path through their file, which is also the GPU proof of the ids file.
-  restart  an engine under a planned-stop service with kept sessions (--keep-gib > 0, --disk-gib > 0) and --restart-cmd, a command that
-           stops it (SIGTERM, so keep() runs) and starts it again, returning when the socket is back. Proves: the kept index carries
-           each entry's epoch and size, so the DONE's epoch of before the restart builds after it (no ids in the index, the ids
-           file named), and the reply equals a twin's: the twin went through the same turns and the same planned stop, so both restart from
+  Those arms also check the engine's log line "its ids read back from the disk tier's pieces" for the conversation (--log-cmd, e.g.
+  'ssh HOST cat RANK0_LOG').
+  restart  an engine with a disk tier (--disk-gib > 0) and --restart-cmd, a command that stops it (SIGTERM) and starts it again,
+           returning when the socket is back. Proves: a conversation's record in the cache file carries its epoch and size, so the
+           DONE's epoch of before the restart builds after it, and the reply equals a twin's: the twin went through the same turns and the same planned stop, so both restart from
            their kept state (reference = twin; cached must be equal).
 """
 import argparse
@@ -72,7 +71,7 @@ V = 5  # the protocol version with kFlagPrefix and the DoneTail (fe::kVersionPre
 
 FAILS = 0
 STOP = (1,)
-READ_BACK = 'its ids read back from their file'  # the engine's line at every read-back of an ids file
+READ_BACK = "its ids read back from the disk tier's pieces"  # the engine's line at every read-back of ids
 
 
 def engine_log(a):
@@ -80,6 +79,16 @@ def engine_log(a):
     if not a.log_cmd:
         return None
     return subprocess.run(shlex.split(a.log_cmd), check=True, capture_output=True, text=True).stdout
+
+
+def read_backs_after(a, session, before, wait=10.0):
+    """read_backs once the count passes `before`, waiting up to `wait` s: the engine's log reaches its file through a buffered stdout."""
+    t0 = time.time()
+    while True:
+        n = read_backs(a, session)
+        if n is None or before is None or n > before or time.time() > t0 + wait:
+            return n
+        time.sleep(0.5)
 
 
 def read_backs(a, session):
@@ -320,11 +329,11 @@ def arm_ids(e, T, a):
         big.turn((T * 2)[:a.ids_conv], False, max_new=4)
         time.sleep(0.5)
     n_files = stats(e)[49]
-    check(n_files > 0, 'the ids cap sent conversations\' ids to files (STATS ids_file_sessions %d after %d conversations of %d ids)' % (n_files, k, a.ids_conv))
+    check(n_files > 0, 'the ids cap sent conversations\' ids out of memory (STATS ids_file_sessions %d after %d conversations of %d ids)' % (n_files, k, a.ids_conv))
     time.sleep(2.0)   # idle: ids_to_files runs between requests
     before = read_backs(a, S + 1)
     r = first.turn(T[7000:7200], True)
-    after = read_backs(a, S + 1)
+    after = read_backs_after(a, S + 1, before)
     check(after is not None and before is not None and after > before,
           'the engine\'s log has a read-back line for the conversation\'s ids file (%s -> %s; needs --log-cmd)' % (before, after))
     rt = twin.turn(T[7000:7200], False)
@@ -392,7 +401,7 @@ def arm_ids_busy(e, T, a):
           % (peak / 1048576.0, room / 1048576.0))
     before = read_backs(a, S + 1)
     r = first.turn(T[7000:7200], True)
-    after = read_backs(a, S + 1)
+    after = read_backs_after(a, S + 1, before)
     check(after is not None and before is not None and after > before,
           'the engine\'s log has a read-back line for the first conversation\'s ids file (%s -> %s; needs --log-cmd)' % (before, after))
     rt = twin.turn(T[7000:7200], False)
@@ -411,7 +420,7 @@ def arm_ids_busy(e, T, a):
 
 
 def arm_restart(e, T, a):
-    print('== restart: a planned stop between turns; the kept index carries the epoch')
+    print('== restart: a planned stop between turns; the cache file carries the epoch')
     if not a.restart_cmd:
         check(False, 'the restart arm needs --restart-cmd')
         return e
@@ -433,7 +442,7 @@ def arm_restart(e, T, a):
     prompt = c.prompt + T[7000:7300]
     before = read_backs(a, S + 1)
     r = e.run(S + 1, prompt[n_hist:], max_new=16, n_top=2, prefix=(epoch, n_hist))
-    after = read_backs(a, S + 1)
+    after = read_backs_after(a, S + 1, before)
     check(after is not None and before is not None and after > before,
           'the engine\'s log has a read-back line for the conversation\'s ids file after the restart (%s -> %s; needs --log-cmd)' % (before, after))
     check(r['reason'] in ('stop', 'length'), 'after the restart the epoch of the DONE before it builds the prompt (%s)' % r['reason'])

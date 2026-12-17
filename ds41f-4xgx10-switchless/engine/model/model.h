@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -188,6 +189,9 @@ struct Options {
   bool pool_one_line = false;
   bool kv_split = false;    // --kv-split tiered | max: a stored conversation is marked (clean pieces become ghosts) once its images are on the SSD
   bool imager = false;      // the disk tier is written in the background as each Spark's own quarter, on a second stream; every mode
+  int ssd_reserve_pct = 5;  // the disk tier keeps this share of its blocks free (store_geom.h reserve_pct); rank 0's value is every rank's
+  int ssd_sync_ms = 5000;   // the disk tier's file is synced on its own thread every this many ms when anything was written (0 means never), or sooner once ssd_sync_mib MiB have been written
+  int ssd_sync_mib = 1024;
   int kv_split_mode = 0;    // splitpace::Mode (0 off, 1 tiered, 2 max): the riding of the image commands
   int kv_join_pieces = 64;  // --kv-join-pieces: the most pieces one join command takes
   int bgraph_bodies = 0;    // DIAGNOSTICS (spec.cu, 2026-10-13): the batch spec graph's switch bodies (0: kMaxRows)
@@ -649,27 +653,34 @@ class Model {
   // model's stream and freed at once, and a writer thread writes them. state_unspill, or an operation
   // that needs a spilled session's blocks, reads it back, as far as the store has room. When the file is
   // full, its least recently used sessions are dropped (state_evicted).
-  // Kept sessions (docs/engine.md): state_keep(gen), on every rank at a planned stop, syncs the file and
-  // writes base.index (the sessions in the file: their blocks and checksums, the run id, gen), and the
-  // file stays at exit. The next start's state_kept_check reads this rank's index: gen when it is whole,
-  // of this run_id (main.cpp: the binary, the weights, the options), at most max_age_s old and beside
-  // its file (whose size goes to *bytes), else 0 (*why: the reason, "" when there is none). With reuse
-  // (every rank's check returned the same gen) state_disk opens that file as it is, and its sessions
-  // are spilled ones, and the index stays: it is the latest checkpoint until the next (its images keep
-  // their space); without reuse it is removed. A piece that comes back different from what went out
-  // cuts its session at the same position on every rank (state_unspill).
-  // state_checkpoint(gen): the same index while serving (rank 0's server, when nothing runs; every rank
-  // alike), naming every session as far as its pieces have images, so that a crash comes back to it;
-  // state_checkpointed: the sessions the last one named on this rank (the server writes theirs);
-  // state_version: images written or dropped since the start (a checkpoint is due when it moved).
-  uint64_t state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why);
-  void state_disk(const std::string& base, size_t bytes, size_t staging, bool reuse = false, uint64_t run_id = 0);
-  void state_keep(uint64_t gen);
-  void state_checkpoint(uint64_t gen);
-  std::vector<int> state_checkpointed() const;
+  // Kept sessions (docs/engine.md): the file stays at exit. The next start's state_kept_check looks at this rank's file: its header is whole and written with this build's sizes and
+  // version numbers, and the file is ours (its size goes to *bytes). It returns 1 if so and 0 otherwise (*why: the reason, "" when there is none). With reuse (every rank's check returned 1, and the sizes and file
+  // sets agree) state_disk opens that file as it is: the ranks scan it and agree on the newest marker of each conversation that is whole in all four files (scan_recover.h), and those
+  // conversations are spilled sessions of the store (state_take_kept). No index is read or written. A piece that comes back different from what went out cuts its session at the same
+  // position on every rank (state_unspill). state_sync() is a planned stop's last step and syncs this rank's file; state_version counts images written or dropped since the start.
+  uint64_t state_kept_check(const std::string& base, size_t* bytes, std::string* why, uint64_t* ident = nullptr);
+  // `set` is the file set a new file is made with (when reuse is false), drawn by rank 0 and the same on all four ranks
+  void state_disk(const std::string& base, size_t bytes, size_t staging, bool reuse = false, uint64_t set = 0);
+  void state_sync();
   uint64_t state_version() const;
-  uint64_t state_kept() const;              // the gen whose sessions this run's store holds (0: none)
+  bool state_reused() const;                // this start reused the cache file
+  // The conversations this start kept (the file's blocks gave them back), with rank 0's part of each marker's record; the server makes its sessions from them. They are handed over once.
+  struct KeptConv {
+    int h = 0, saved = 0, end_pos = -1;
+    uint64_t conv = 0;
+    std::vector<uint8_t> part;
+  };
+  std::vector<KeptConv> state_take_kept();
+  // Rank 0: reads the first `n` token ids of session h's history from the disk tier's blocks (each checked); returns false, with why set, when they are not all there as written
+  bool state_read_ids(int h, size_t n, std::vector<int32_t>* out, std::string* why);
+  // Rank 0: whether the first `n` ids of session h are on the disk tier and the session is wholly out of the store's memory, so its history may leave the server's
+  bool state_ids_on_disk(int h, size_t n) const;
+  // Whether the reused file's image-encoder number is not this build's. If so, the conversations that hold images are not kept (the server drops them) and the header is raised
+  bool state_encoder_stale() const;
   std::vector<int> state_sessions() const;  // the sessions in the store
+  // the first handle that no valid head in any rank's file names (the start's scan of a reused file; 1 when there was none): a session handle the server gives
+  // must not be below it, or a head left in the file by a conversation the scan no longer gives back would be read as a new conversation's
+  uint64_t state_next_handle() const;
   size_t state_disk_capacity() const;
   size_t state_disk_bytes() const;  // the file's bytes in spilled sessions
   std::string state_disk_path() const;
@@ -733,6 +744,33 @@ class Model {
   // The YaRN factor session h's stored state is rotated with (16, 32, 64; 16 when unknown). Set once, when a slot takes the
   // session (server kStFactor); a session that holds state under another factor is a fatal mismatch.
   void state_set_factor(int h, int factor);
+  // The front end's id of the conversation session h holds (never 0; server kStConv), the same on every rank; the heads of the blocks the store images for it carry it. It is set once.
+  void state_set_conv(int h, uint64_t conv);
+  // What rank 0's server gives the disk tier's blocks (record.h): a list-3 piece's token ids (the 4-byte ids [pos, pos + count) of conversation h's history) and the server's part
+  // of a marker's record (at most `cap` bytes). Both run on the engine's thread at queue time, from memory only; they return false when not available. Set on rank 0 only.
+  // The file's syncs since the start (spill.h): their count and time, the bytes written before each, the write that is durable, and how long the oldest write not yet synced has waited
+  struct SyncStats {
+    uint64_t syncs = 0, ns_sum = 0, ns_max = 0, bytes_sum = 0, bytes_max = 0, synced_seq = 0;
+    double oldest_unsynced_s = 0;
+  };
+  SyncStats sync_stats() const;
+  // the disk tier's free-block reserve (store_geom.h): rank 0's percent is every rank's, set before the file is opened
+  void state_set_reserve(int pct);
+  struct ReserveCounts {
+    uint64_t takes = 0, early_frees = 0, early_blocks = 0, into_reserve = 0, ns = 0, ns_max = 0;
+  };
+  ReserveCounts reserve_counts() const;
+  using ZoneIds = std::function<bool(int h, int pos, int count, std::vector<uint8_t>* out)>;
+  using ZoneServer = std::function<bool(int h, uint32_t kind, int pos, int saved, size_t cap, std::vector<uint8_t>* out)>;
+  void state_set_zone_sources(ZoneIds ids, ZoneServer server);
+  // The work of making those zones on this rank since the start: pieces queued with their ids and the bytes copied, pieces whose ids were not available, markers queued with a record or
+  // without, the table's and the server's bytes, the oldest window markers left out of a table, and the time taken, summed and longest
+  struct ZoneCounts {
+    uint64_t piece_ids = 0, id_bytes = 0, ids_missing = 0, markers = 0, records = 0, no_record = 0, record_bytes = 0, server_bytes = 0, marks_cut = 0, table_pieces = 0;
+    uint64_t no_record_piece = 0, no_record_big = 0, no_record_other = 0, rec_no_server = 0, tables = 0;
+    uint64_t ids_ns = 0, ids_max_ns = 0, rec_ns = 0, rec_max_ns = 0;
+  };
+  ZoneCounts zone_counts() const;
   int state_factor(int h) const;
   size_t state_bytes() const;                  // device memory the store holds
   // The store and its disk tier for rank 0's dashboard (serve.cpp STATS), with their counters since the start: sessions

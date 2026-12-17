@@ -169,9 +169,9 @@ inline uint64_t split_buffer_bytes(bool on) {
   return on ? (1 + kJoinBatch + 2 * 4 * kJoinBatch) * kQuarterBytes + kJoinBatch * 5 * 8 + kSplitMaxNumbers * 4 * 5 * 8 : 0;
 }
 // The imager's scratch (state.cu EngineDev), made with the buffers above: one quarter's image block (a quarter and its
-// trailer: 12 grains), one bookmark's bytes with its image block after them (`gather_bytes` is the rounded size of the larger bookmark, the end
-// bookmark's image block 1,572,864 bytes more), the five sum words. Part of the same start-table line (kSplit); in every mode that has a disk tier.
-constexpr uint64_t kImageBlockBytes = 786432, kEndImageBlockBytes = 1572864;
+// head: 12 grains), one bookmark's bytes with its image block after them (`gather_bytes` is the rounded size of the larger bookmark, the end
+// bookmark's image blocks 2,359,296 bytes more), the five sum words. Part of the same start-table line (kSplit); in every mode that has a disk tier.
+constexpr uint64_t kImageBlockBytes = 786432, kEndImageBlockBytes = 3 * 786432;  // the end bookmark's image with the draft module's windows: three blocks
 inline uint64_t imager_buffer_bytes(bool on, uint64_t gather_bytes) { return on ? kImageBlockBytes + gather_bytes + kEndImageBlockBytes + 5 * 8 : 0; }
 
 // The count a join command (kStJoin) carries, from what is left of the join's budget (restore_budget, read once in the pass that makes the

@@ -1,5 +1,6 @@
-// A cache piece's quarters: who owns which entry, where a quarter's bytes sit, the checksum of a view, the trailer of a
-// quarter's disk image. Included by the kernels (quarter.cu) and by the host code and its oracle, so both read one map.
+// A cache piece's quarters: who owns which entry, where a quarter's bytes sit, the checksum of a view, and the block a quarter's disk image
+// is (block_head.h: its data area, then its head). Included by the kernels (quarter.cu) and by the host code and its oracle, so both read
+// one map.
 //
 // A chunk number holds 8,192 entries in four arrays (bytes an entry: 256, 32, 64, 4). The first two (codes and their
 // scales) are cut by the entry's low two bits: rank q owns entries with e & 3 == q, local index (e & 8191) >> 2. The last two
@@ -10,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#include "model/block_head.h"
 
 #ifdef __CUDACC__
 #define QM_HD __host__ __device__
@@ -35,10 +38,10 @@ QM_HD constexpr size_t quarter_off(int a) {
   return o;
 }
 constexpr size_t kImageBytes = image_off(4), kQuarterBytes = quarter_off(4);
-// the disk tier's block for a quarter: 12 grains of 64 KiB; what the quarter leaves unused holds its trailer
-constexpr size_t kDiskBytes = 12 * (size_t)(64 << 10), kTrailerBytes = kDiskBytes - kQuarterBytes;
+// the disk tier's block for a quarter: 12 grains of 64 KiB, the quarter in its data area and the block's head after it
+constexpr size_t kDiskBytes = blockhead::kBlockBytes;
 static_assert(kImageBytes == 2916352 && kQuarterBytes == 729088 && kImageBytes == 4 * kQuarterBytes, "a piece and its quarter");
-static_assert(kDiskBytes == 786432 && kTrailerBytes == 57344, "a quarter's image on the disk");
+static_assert(kDiskBytes == 786432 && kQuarterBytes == blockhead::kDataBytes, "a quarter's image on the disk: the quarter is the block's data area");
 
 QM_HD inline int code_owner(uint32_t e) { return (int)(e & 3); }
 QM_HD inline uint32_t code_local(uint32_t e) { return (e & 8191) >> 2; }
@@ -111,88 +114,38 @@ void piece_sums(const Piece& src, int written, uint64_t* out, CUstream_st* st);
 // made on `st` and waited for (the model's stream does not synchronize with the default stream, so a plain blocking copy would
 // not wait for the kernel)
 void sums_read(const uint64_t* rec, uint64_t* out, CUstream_st* st);
-// The trailer's used words (kTrailerUsed bytes at dst) built on the stream from the five sum words at `five` (device memory) and the
-// fields, the `zero` bytes from dst cleared first: no read of the sums by the host, so nothing waits (the image stream's own work).
 // Every kernel of this file launched once, with the model's stream empty (the first launch of a kernel inside a decoding run, behind a step that waits for the host,
-// does not return). `piece` / `piece_out` are one scratch piece, `quarter_dst` kQuarterBytes then the trailer's kTrailerBytes (kDiskBytes in all), `quarters` four
+// does not return). `piece` / `piece_out` are one scratch piece, `quarter_dst` kQuarterBytes (a block's data area; kDiskBytes are held), `quarters` four
 // quarters, `five` and `five_st` five device words each. `sg` is the image stream, `st` the model's. Returns the kernels launched; the table of their names is in warm()'s body.
 int warm(const Piece& piece, const PieceOut& piece_out, uint8_t* quarter_dst, const uint8_t* quarters, uint64_t* five, uint64_t* five_st, CUstream_st* sg, CUstream_st* st);
-void trailer_device(const uint64_t* five, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece, uint32_t written, uint8_t* dst,
-                    size_t zero, CUstream_st* st);
 
-// ---- a quarter's image on the disk: the trailer -----------------------------------------------------------------------------
-// After the quarter's 729,088 bytes: the four quarters' sums and the whole piece's, and whose piece this is. A rank reads its
-// quarter back, restores the sums from the trailer and refuses a file that is another rank's or another piece's.
-struct Trailer {
-  uint64_t qsum[4] = {};
-  uint64_t wsum = 0;
-  uint32_t rank = 0, handle = 0, list = 0, piece = 0, written = 0;
-};
-constexpr uint64_t kTrailerMagic = 0x3130525451474344ull;  // "DCGQTR01", little endian
-namespace detail {
-// the check word over the trailer's fields: host and device (k_trailer builds the trailer on the image stream)
-QM_HD inline uint64_t trailer_check_f(const uint64_t* qsum, uint64_t wsum, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece,
-                                      uint32_t written) {
-  uint64_t h = kTrailerMagic;
-  auto mix = [&h](uint64_t v) {
-    h = (h ^ v) * 0xFF51AFD7ED558CCDull;
-    h ^= h >> 33;
-  };
-  for (int i = 0; i < 4; ++i) mix(qsum[i]);
-  mix(wsum);
-  mix(rank), mix(handle), mix(list), mix(piece), mix(written);
-  return h;
-}
-inline uint64_t trailer_check(const Trailer& t) { return trailer_check_f(t.qsum, t.wsum, t.rank, t.handle, t.list, t.piece, t.written); }
-}  // namespace detail
-// The used part of a trailer: ten 64-bit words, the layout trailer_pack writes (bytes 0 to 79; the rest of a list piece's trailer is
-// zero). A bookmark's image, whose slice leaves less room than kTrailerBytes, holds just these words after its slice.
-constexpr size_t kTrailerUsed = 80;
-QM_HD inline void trailer_words(const uint64_t* qsum, uint64_t wsum, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece,
-                                uint32_t written, uint64_t* w) {
-  w[0] = kTrailerMagic;
-  for (int i = 0; i < 4; ++i) w[1 + i] = qsum[i];
-  w[5] = wsum;
-  w[6] = (uint64_t)rank | (uint64_t)handle << 32;
-  w[7] = (uint64_t)list | (uint64_t)piece << 32;
-  w[8] = (uint64_t)written;
-  w[9] = detail::trailer_check_f(qsum, wsum, rank, handle, list, piece, written);
-}
-// a bookmark's image: this rank's slice of its bytes (`slice` bytes, rounded up to 16) and then the trailer's used words
+// a window marker's or the end marker's image holds this rank's slice of the bookmark's bytes: `bytes` / 4, rounded up to 16
 QM_HD constexpr size_t bk_slice(size_t bytes) { return (bytes / 4 + 15) / 16 * 16; }
-QM_HD constexpr size_t bk_trailer_off(size_t bytes) { return (bk_slice(bytes) + 15) / 16 * 16; }
-// out: kTrailerBytes, written whole (the rest zero)
-inline void trailer_pack(const Trailer& t, uint8_t* out) {
-  std::memset(out, 0, kTrailerBytes);
-  size_t o = 0;
-  auto put = [&](const void* v, size_t n) { std::memcpy(out + o, v, n), o += n; };
-  put(&kTrailerMagic, 8);
-  put(t.qsum, 32);
-  put(&t.wsum, 8);
-  put(&t.rank, 4), put(&t.handle, 4), put(&t.list, 4), put(&t.piece, 4), put(&t.written, 4);
-  const uint64_t c = detail::trailer_check(t);
-  o = (o + 7) & ~(size_t)7;
-  put(&c, 8);
+// the blocks a bookmark of `bytes` takes (1 for the window marker's, 2 or 3 for the end marker's): its slice is kept in the data areas
+QM_HD constexpr size_t bk_blocks(size_t bytes) { return blockhead::slice_blocks(bk_slice(bytes)); }
+
+// ---- a marker's slice: cut into the blocks, read back, joined ----------------------------------------------------------------
+// Rank r owns the bookmark's bytes [r * Q, min((r + 1) * Q, bytes)), Q = bk_slice(bytes). Its slice is laid in the data areas of the
+// marker's blocks, kQuarterBytes of it a block. A read back puts block j's data into unit j of the batch to exchange; the exchange gives
+// every rank's unit j, and the join lays rank r's unit j at r * Q + j * kQuarterBytes of the bookmark again. Each function says one such copy.
+struct Move {
+  size_t src = 0, dst = 0, len = 0;  // `len` bytes from src to dst, in the buffers each function names
+};
+// block i of rank `rank`'s image: src is in the bookmark's bytes, dst is in the image (blocks kDiskBytes apart)
+QM_HD constexpr Move bk_cut(size_t bytes, int rank, size_t i) {
+  const size_t Q = bk_slice(bytes), from = (size_t)rank * Q, len = from < bytes ? (Q < bytes - from ? Q : bytes - from) : 0, o = i * kQuarterBytes;
+  return Move{from + o, i * kDiskBytes, o < len ? (kQuarterBytes < len - o ? kQuarterBytes : len - o) : 0};
 }
-// false: not a trailer (the magic or the check is wrong)
-inline bool trailer_unpack(const uint8_t* in, Trailer* t) {
-  size_t o = 0;
-  auto get = [&](void* v, size_t n) { std::memcpy(v, in + o, n), o += n; };
-  uint64_t magic = 0, c = 0;
-  Trailer r;
-  get(&magic, 8);
-  get(r.qsum, 32);
-  get(&r.wsum, 8);
-  get(&r.rank, 4), get(&r.handle, 4), get(&r.list, 4), get(&r.piece, 4), get(&r.written, 4);
-  o = (o + 7) & ~(size_t)7;
-  get(&c, 8);
-  if (magic != kTrailerMagic || c != detail::trailer_check(r)) return false;
-  *t = r;
-  return true;
+// this rank's block i read back: src is the block (blocks kDiskBytes apart), dst is the unit of the batch (kQuarterBytes apart); the part of the
+// slice's Q bytes that falls in the block (the bytes of the slice past this rank's own were written as zero)
+QM_HD constexpr Move bk_unit(size_t bytes, size_t i) {
+  const size_t Q = bk_slice(bytes), o = i * kQuarterBytes;
+  return Move{i * kDiskBytes, o, o < Q ? (kQuarterBytes < Q - o ? kQuarterBytes : Q - o) : 0};
 }
-// this rank's and this piece's
-inline bool trailer_is(const Trailer& t, uint32_t rank, uint32_t handle, uint32_t list, uint32_t piece) {
-  return t.rank == rank && t.handle == handle && t.list == list && t.piece == piece;
+// after the exchange: src is the unit j of rank r in the exchanged batch (every unit's four ranks side by side), dst is the place in the bookmark
+QM_HD constexpr Move bk_join(size_t bytes, int r, size_t j) {
+  const size_t Q = bk_slice(bytes), from = (size_t)r * Q, len = from < bytes ? (Q < bytes - from ? Q : bytes - from) : 0, o = j * kQuarterBytes;
+  return Move{(j * 4 + (size_t)r) * kQuarterBytes, from + o, o < len ? (kQuarterBytes < len - o ? kQuarterBytes : len - o) : 0};
 }
 
 }  // namespace model::quarter

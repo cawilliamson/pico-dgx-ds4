@@ -5,6 +5,7 @@
 #include <string>
 
 #include "../lend_pace.h"
+#include "model/store_geom.h"
 
 namespace {
 int fails = 0;
@@ -107,7 +108,19 @@ int main() {
   }
   {
     // the disk tier's size from the dashboard waits for a moment with no request in flight; the last size asked for is the one it ends at
-    const uint64_t gib128 = 128ull << 30;
+    // the tier is whole blocks: the size in force after N GiB was set is N GiB rounded down to a block, not N GiB (they are the same for a
+    // multiple of 3 GiB only). A config that asks for the size in force sends no command, whatever N.
+    constexpr uint64_t blk = model::sgeom::kQuarterDiskBytes;
+    const uint64_t gib128 = (128ull << 30) / blk * blk;
+    check(gib128 < (128ull << 30) && gib128 % blk == 0, "the size in force of a 128 GiB tier is not 128 GiB");
+    bool same = true;
+    for (const int64_t g : {1, 2, 3, 5, 100, 128, 192, 1000, 4096, 131071}) {
+      const uint64_t cap = ((uint64_t)g << 30) / blk * blk;
+      same = same && lendpace::ssd_pending_after(g, cap, 0) == 0 && lendpace::ssd_pending_after(g, cap, 777) == 0;
+    }
+    check(same, "red: a config with the size already in force sends no command and takes back one that waits, whatever the GiB (the size compared was the exact GiB, true for a multiple of 3 only)");
+    check(lendpace::ssd_tier_bytes(128) == gib128 && lendpace::ssd_tier_bytes(3) == 3ull << 30 && lendpace::ssd_tier_bytes(1) == 1365 * blk,  // NEW-API
+          "the size in force of N GiB is N GiB rounded down to whole blocks");  // NEW-API
     int64_t p = lendpace::ssd_pending_after(256, gib128, 0);
     check(p == 256, "a size other than the one in force waits");
     check(lendpace::ssd_pending_after(384, gib128, p) == 384, "a second size replaces the one waiting");

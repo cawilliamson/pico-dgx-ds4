@@ -50,6 +50,7 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "server/serve.h"
+#include "server/admission_ops.h"
 #include "server/bounds.h"
 #include "server/cancel.h"
 #include "server/img_hold.h"
@@ -62,6 +63,8 @@
 #include "server/tier_note.h"
 #include "server/wait_note.h"
 #include "server/win_snaps.h"
+#include "model/cache_versions.h"
+#include "server/zone_part.h"
 #include "server/resend.h"
 #include "server/pmirror.h"
 #include "server/vit_sched.h"
@@ -103,7 +106,7 @@
 #include "model/pool_rules.h"
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
-#include "server/ids_file.h"
+#include "server/ids_mem.h"
 #include "server/alt_map.h"
 #include "server/frames.h"
 #include "server/held.h"
@@ -124,6 +127,8 @@ namespace {
 // kMaxFrameImages images; a pulled request's images (up to kMaxImages) come one a kPixels frame, far under it.
 constexpr uint32_t kMaxFrame = fe::kMaxFrameImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
 static_assert(uint64_t(fe::kMaxFrameImages) * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20) < (uint64_t(1) << 32), "kMaxFrame is a u32");
+// the smallest command budget that takes an end marker whole is the largest number of blocks its image can have, which the start table's imager buffers are sized for
+static_assert(uint64_t(splitpace::kEndUnits) * model::rules::kImageBlockBytes == model::rules::kEndImageBlockBytes, "an end marker costs a budget its blocks");
 constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
@@ -754,17 +759,12 @@ struct Session {
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size); empty while ids_out
   // the images in hist (start, rows, hash), as the request that wrote them sent them. Every image position holds the same id
   // (kImageTokenId), so lcp() alone cannot tell two images of one size apart: lcp_img() stops at the first image not held here.
-  // Kept across a planned stop (the kept index); empty = no image known, and reuse then stops at the first image.
+  // Kept across a planned stop (the marker's record). Empty means no image is known, and reuse then stops at the first image.
   std::vector<fe::ImageSpan> img;
-  bool ids_out = false;        // the ids are in the ids file (<ids_dir>/<h>.ids), not in `hist`: Server::need_ids reads them back
+  bool ids_out = false;        // the ids are in the disk tier's list-3 pieces, not in `hist`; Server::need_ids reads them back
   size_t ids_n = 0;            // their count while ids_out
   size_t len() const { return ids_out ? ids_n : hist.size(); }  // positions the history holds, wherever the ids are
   prefix::Epoch ep;            // the epoch of the history and the size the last DONE reported (prefix.h)
-  // The ids file (<ids_dir>/<h>.<seq>.ids, ids_file.h's Keeper): `file` names the newest (seq 0: none); `file_ok` it holds exactly the
-  // history now (ids_out implies it). A run on the session makes the file stale (file_ok false); it stays, as the last kept index may
-  // name it, and the conversation's next idle ids go to a new file.
-  idsfile::Keeper::Ref file;
-  bool file_ok = false;
   uint64_t used = 0;           // LRU clock
   uint64_t ids_used = 0;       // the LRU clock when a request last read it (as its own or as a fork's base): which ids stay in memory
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
@@ -788,20 +788,6 @@ struct Session {
   uint64_t tok_gen = 0;
 };
 
-// The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
-// whole or not at all): a header, then each session (prefix.h's KeptRec): id, handle, restart ranges, LRU clock and time,
-// factor and owner, epoch, the count and sum of its ids file (the ids are in that file, not here), encoder-only snapshots.
-// format 4: each session holds the epoch, the ids file's name (the ids are in that file), its images and the snapshot its last prompt
-// last prompt's end
-constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '4'};
-struct SrvHeader {
-  char magic[8];
-  uint64_t gen;  // the store's (state.cu): both indexes come from the same stop
-  int64_t written;
-  int32_t n_sess, next_h;
-  uint64_t clock;
-  uint64_t body_bytes, body_hash;
-};
 
 constexpr int kReplay = 128;          // CED's decoder replay
 constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid nowhere
@@ -1004,6 +990,11 @@ class Server {
     loan_mib_ = m.prefill_loan_mib(), loan_groups_ = m.prefill_loan_groups();
     if (const char* e = std::getenv("DSGB10_REST_UNITS")) {  // a test control: the budget of the copy at a request's end (0: none)
       rest_units_budget_ = std::max(0, std::atoi(e));
+      if (rest_units_budget_ > 0 && rest_units_budget_ < splitpace::kEndUnits) {  // if the budget is under an end marker's blocks, it is never written
+        std::printf("serve: DSGB10_REST_UNITS %d raised to %d: the end marker of a conversation is %d blocks of the disk tier (two without the draft module's windows)\n",
+                    rest_units_budget_, splitpace::kEndUnits, splitpace::kEndUnits);
+        rest_units_budget_ = splitpace::kEndUnits;
+      }
       std::printf("serve: a request's end writes at most %d units of the conversations at rest (DSGB10_REST_UNITS)\n", rest_units_budget_);
     }
     {  // the store's high mark in numbers, whatever the split's mode (init_split_marks sets the same value when a split or the imager is on)
@@ -1156,105 +1147,86 @@ class Server {
   }
   int64_t idle_reserved_ = 0;
 
-  // The sessions kept at a planned stop or checkpoint, when the store reused those files (Model::state_kept):
-  // histories and ranges from o_.keep_index, which stays as the latest checkpoint's and goes when it does not check out.
-  // Sessions the store does not hold on disk, or unused for keep_age_s, are dropped, and so are the store's sessions the
-  // index does not name.
+  // The disk tier's blocks carry what this server knows (model/record.h): the token ids of a list-3 piece and the server's part of a marker's record. The store asks for
+  // them on this thread, in the command that queues the image, and they are copied from memory then (never read from a file or waited for).
+  void install_zone_sources() {
+    m_.state_set_zone_sources([this](int h, int pos, int count, std::vector<uint8_t>* out) { return zone_ids(h, pos, count, out); },
+                              [this](int h, uint32_t kind, int pos, int saved, size_t cap, std::vector<uint8_t>* out) { return zone_server(h, kind, pos, saved, cap, out); });
+  }
+  // The conversations the store gives back from the cache file (Model::state_take_kept) when it reused the file, each made of the server's part of its marker's record. The store's
+  // sessions that no part names are dropped.
   void load_kept() {
-    if (o_.keep_index.empty()) return;
     const double t0 = now_s();
-    std::vector<uint8_t> f;
-    std::string why;
-    const bool got = keepfile::read_private(o_.keep_index, 16ull << 30, &f, &why);
-    unlink((o_.keep_index + ".new").c_str());
-    const uint64_t gen = m_.state_kept();
+    const bool gen = m_.state_reused();  // the conversations come from the disk tier's blocks; nothing else is read
     std::map<uint64_t, Session> kept;
-    SrvHeader hd{};
-    if (got && f.size() >= sizeof hd) std::memcpy(&hd, f.data(), sizeof hd);
-    if (!got) {
-      // why: "" when there is none
-    } else if (!gen) {
-      why = "the store did not reuse its files";
-    } else if (f.size() < sizeof hd || std::memcmp(hd.magic, kSrvMagic, sizeof kSrvMagic) != 0 || hd.gen != gen ||
-               hd.body_bytes != f.size() - sizeof hd ||
-               keepfile::fnv(f.data() + sizeof hd, hd.body_bytes) != hd.body_hash || hd.n_sess < 0) {
-      why = "the index is not of the stop whose files the store reused";
-    } else {
-      keepfile::Reader r{f.data() + sizeof hd, (size_t)hd.body_bytes};
-      const double wall = unix_now();
-      for (int i = 0; i < hd.n_sess && r.ok; ++i) {
-        prefix::KeptRec k;
-        if (!prefix::get_rec(r, &k, o_.max_ctx, 4096, (int32_t)fe::kMaxImages)) break;
-        const uint64_t id = k.id;
-        Session s;
-        s.h = k.h, s.pe_snap = k.pe_snap;
-        s.end_lo = k.end_lo, s.end_clo = k.end_clo, s.end_w = k.end_w, s.end_dec_lo = k.end_dec_lo;
-        s.used = k.used, s.t_used = k.t_used, s.factor = k.factor, s.owner = k.owner;
-        s.ep.value = k.epoch ? k.epoch : new_epoch(), s.ep.reported = k.reported;
-        s.enc_snaps.assign(k.enc_snaps.begin(), k.enc_snaps.end());
-        s.pe_enc = k.pe_enc >= 128 && k.pe_enc % 2 == 0 && k.pe_enc < k.ids_n ? k.pe_enc : -1;  // else nothing is protected
-        for (const prefix::KeptImg& m : k.img) s.img.push_back(fe::ImageSpan{m.start, m.rows, m.hash});
-        const int nh = k.ids_n;
-        bool ok = id && !kept.count(id) && s.h > 0 && wall - s.t_used <= keep_age_s_;
-        // the factor is a window the engine can hold, the same one the ranks' store recorded, and an entry that answers
-        // to another id is not that id's own
-        ok = ok && (s.factor == 16 || s.factor == 32 || s.factor == 64) && (s.factor == 16 || window_of(s.factor) / 2 < o_.max_ctx) && s.owner != id;
-        // the ids file the index names holds the count and the sum it recorded (the file's header; the ids are read back, and
-        // checked whole, when a request uses the conversation)
-        if (ok && nh > 0) {
-          uint64_t c = 0, sm = 0;
-          std::string w;
-          ok = !o_.ids_dir.empty() && k.ids_seq && idsfile::peek(o_.ids_dir, s.h, &c, &sm, &w, k.ids_seq) && c == (uint64_t)nh && sm == k.ids_sum;
-          if (ok) s.ids_out = true, s.ids_n = (size_t)nh, s.file_ok = true, s.file = {k.ids_seq, sm};
-        }
-        const model::Model::StateInfo si = m_.state_info(s.h);
-        ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh && m_.state_factor(s.h) == s.factor;
-        for (const auto& [kk, x] : kept) ok = ok && x.h != s.h;
-        s.lo = s.clo = s.w = s.dec_lo = 0;  // nothing is live
-        if (ok) {
-          ids_files_ += s.ids_out;
-          if (s.file.seq) keeper_.adopt(s.h, s.file.seq);
-          kept.emplace(id, std::move(s));
-        }
+    const std::vector<model::Model::KeptConv> back = gen ? m_.state_take_kept() : std::vector<model::Model::KeptConv>();
+    const bool encoder_differs = gen && m_.state_encoder_stale();
+    size_t refused = 0, with_images = 0;
+    for (const model::Model::KeptConv& c : back) {  // each conversation's marker carries rank 0's part of its record, which is what the server kept of it
+      prefix::KeptRec k;
+      keepfile::Reader r{c.part.data(), c.part.size()};
+      if (c.part.empty() || !prefix::get_rec(r, &k, o_.max_ctx, 4096, (int32_t)fe::kMaxImages) || r.at != r.n) {
+        ++refused;
+        continue;
       }
-      if (!r.ok || r.at != r.n) {
-        kept.clear();
-        why = "the index is damaged";
+      const uint64_t id = k.id;
+      Session s;
+      s.h = k.h, s.pe_snap = k.pe_snap;
+      s.end_lo = k.end_lo, s.end_clo = k.end_clo, s.end_w = k.end_w, s.end_dec_lo = k.end_dec_lo;
+      s.used = k.used, s.t_used = k.t_used, s.factor = k.factor, s.owner = k.owner;
+      s.ep.value = k.epoch ? k.epoch : new_epoch(), s.ep.reported = k.reported;
+      s.enc_snaps.assign(k.enc_snaps.begin(), k.enc_snaps.end());
+      s.pe_enc = k.pe_enc >= 128 && k.pe_enc % 2 == 0 && k.pe_enc < k.ids_n ? k.pe_enc : -1;  // otherwise nothing is protected
+      for (const prefix::KeptImg& m : k.img) s.img.push_back(fe::ImageSpan{m.start, m.rows, m.hash});
+      const int nh = k.ids_n;
+      if (!model::cachever::survives_encoder(encoder_differs, !k.img.empty())) {  // its images were made by another image encoder: it goes, a text conversation stays
+        ++with_images;
+        continue;
+      }
+      // the part must be the store's own session's: its handle, a factor the engine can hold and the store recorded; an entry that answers to another id is not that id's own
+      bool ok = id && !kept.count(id) && s.h > 0 && s.h == c.h && nh > 0 && c.conv == (s.owner ? s.owner : id);  // the part belongs to the store's own conversation
+      ok = ok && (s.factor == 16 || s.factor == 32 || s.factor == 64) && (s.factor == 16 || window_of(s.factor) / 2 < o_.max_ctx) && s.owner != id;
+      const model::Model::StateInfo si = m_.state_info(s.h);
+      ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh && m_.state_factor(s.h) == s.factor;
+      for (const auto& [kk, x] : kept) ok = ok && x.h != s.h;
+      s.lo = s.clo = s.w = s.dec_lo = 0;  // nothing is live
+      if (ok) {
+        s.ids_out = true, s.ids_n = (size_t)nh;  // the ids are in the pieces; they are read back, and checked, when a request uses the conversation
+        ids_files_ += 1;
+        kept.emplace(id, std::move(s));
+      } else {
+        ++refused;
       }
     }
-    if (!why.empty() || !gen) unlink(o_.keep_index.c_str());  // none to come back to
     // the store's sessions that no kept session names go
     std::vector<StateOp> v;
     std::set<int> named;
     for (const auto& [id, s] : kept) named.insert(s.h);
     int top = 0;
+    size_t dropped = 0;  // the store's sessions that no kept conversation names
     for (const int h : m_.state_sessions()) {
       top = std::max(top, h);
-      if (!named.count(h)) v.push_back({kStFree, h, 0, 0});
+      if (!named.count(h)) v.push_back({kStFree, h, 0, 0}), ++dropped;
+    }
+    // every kept session's conversation is told to the store (the front end's id, which is the owner's when the entry is an alternate), on every rank alike
+    for (const auto& [id, s] : kept) {
+      const uint64_t conv = s.owner ? s.owner : id;
+      v.push_back({kStConv, s.h, (int32_t)(uint32_t)conv, (int32_t)(uint32_t)(conv >> 32)});
     }
     if (!v.empty()) state(v);
-    next_h_ = std::max({next_h_, top + 1, kept.empty() ? 0 : hd.next_h});
+    next_h_ = std::max({next_h_, top + 1, (int)std::min<uint64_t>(m_.state_next_handle(), INT32_MAX)});
     for (auto& [id, s] : kept) clock_ = std::max(clock_, s.used);
     size_t positions = 0;
     for (const auto& [id, s] : kept) positions += s.len();
-    if (!kept.empty()) clock_ = std::max<uint64_t>(clock_, hd.clock);
     ++sess_gen_;
     sess_.insert(std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
     for (const auto& [id, x] : sess_)
       if (x.owner) alt_[{x.owner, x.factor}] = id;
-    if (!why.empty() || !sess_.empty() || !v.empty())
-      std::printf("serve: kept sessions: %zu back (%zu positions, %.2f GiB on disk), %zu of the store's dropped, in %.1f ms%s%s\n",
-                  sess_.size(), positions, m_.state_disk_bytes() / 1073741824.0, v.size(), 1e3 * (now_s() - t0),
-                  why.empty() ? "" : "; ", why.c_str());
+    if (refused || with_images || dropped || !sess_.empty())
+      std::printf("serve: kept sessions: %zu back (%zu positions, %.2f GiB on disk), %zu of the store's sessions dropped, %zu refused, %zu with images dropped (another image encoder), in %.1f ms\n", sess_.size(),
+                  positions, m_.state_disk_bytes() / 1073741824.0, dropped, refused, with_images, 1e3 * (now_s() - t0));
   }
 
-  // After load_kept: the ids files the kept index did not name go (the directory is this start's disk tag's alone).
-  void sweep_ids() {
-    if (o_.ids_dir.empty()) return;
-    if (!idsfile::dir_is_tags(o_.ids_dir, o_.ids_tag)) die("serve: the ids directory %s is not the one of this start's disk tag (ids%s)", o_.ids_dir.c_str(), o_.ids_tag.c_str());
-    std::string why;
-    if (!idsfile::sweep(o_.ids_dir, keeper_.names(), &why)) die("serve: the ids directory: %s", why.c_str());
-  }
 
  private:
   // A new epoch for a history entry: random, never 0
@@ -1312,134 +1284,61 @@ class Server {
   }
   uint64_t digest_n_ = 0;
   // A planned stop (SIGTERM): the sessions kept for the next start (load_kept; docs/engine.md). The slots'
-  // sessions' states go to the store; sessions unused for keep_age_s are freed; those in device memory
-  // are spilled to the disk tier, the most recently used first, as far as keep_bytes goes (the rest
-  // freed); then every rank syncs its file and writes its index (kStKeep), and this server the kept
-  // sessions' histories with the same generation. Spilling may drop the file's least recently used
-  // sessions to make room (forget_evicted).
+  // A planned stop: the conversations on lines are saved (persist_slot), then every conversation is written out and the files are synced, and nothing is trimmed. A conversation in device
+  // memory is spilled (imaged, then out of memory); one already out gets the images it still lacks (its window and end markers). Imaging takes the disk tier's free blocks, and the least
+  // recently used conversations go for room when the file is full (forget_evicted), as at any time. Then every rank waits for its writes and syncs its file (kStSync).
   void keep() {
-    if (!o_.keep_bytes || o_.keep_index.empty()) return;
-    const double t0 = now_s(), wall = unix_now();
+    if (!m_.state_disk_capacity()) return;
+    const double t0 = now_s();
     for (int s = 0; s < (int)slot_.size(); ++s) persist_slot(s, true);
     std::vector<StateOp> v;
-    std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
-    int old = 0, before = 0;
-    for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > keep_age_s_) {
-        v.push_back({kStFree, it->second.h, 0, 0});
-        drop_ids(it->second);
-        altmap::forget(alt_, it->second.owner, it->second.factor, it->first);
-        ++sess_gen_;
-        it = sess_.erase(it);
-        ++old;
-        continue;
-      }
-      if (m_.state_info(it->second.h).on_disk) ++before;
-      else ram.emplace_back(it->second.used, it->first);
-      ++it;
-    }
-    std::sort(ram.rbegin(), ram.rend());
-    size_t bytes = 0;
-    int spilled = 0, freed = 0;
-    for (const auto& [used, id] : ram) {
-      const Session& s = sess_.at(id);
-      const size_t b = m_.state_info(s.h).bytes;
-      if (bytes + b <= o_.keep_bytes) {
-        v.push_back({kStSpill, s.h, 0, 0});
-        bytes += b, ++spilled;
-      } else {
-        v.push_back({kStFree, s.h, 0, 0});
-        drop_ids(sess_.at(id));
-        altmap::forget(alt_, s.owner, s.factor, id);
-        ++sess_gen_;
-        sess_.erase(id);
-        ++freed;
-      }
+    int spilled = 0, at_rest = 0;
+    for (const auto& [id, s] : sess_) {
+      if (m_.state_info(s.h).on_disk) v.push_back({kStImage, s.h, INT32_MAX, 0}), ++at_rest;
+      else v.push_back({kStSpill, s.h, 0, 0}), ++spilled;
     }
     state(v);
     forget_evicted();  // dropped from the file to make room
-    uint64_t gen = rng_();
-    gen += !gen;
-    state({{kStKeep, -1, (int32_t)(uint32_t)gen, (int32_t)(uint32_t)(gen >> 32)}});
-    const double t1 = now_s();
-    std::set<int> hs;
-    for (const auto& [id, s] : sess_)
-      if (m_.state_info(s.h).on_disk) hs.insert(s.h);
-    int n = 0;
-    size_t fb = 0;
-    std::string why;
-    const bool ok = write_index(gen, hs, &n, &fb, &why);
+    state({{kStSync, -1, 0, 0}});
     heap::release();
-    std::printf("serve: kept sessions: %d for the next start (%d on disk before, %d spilled now: %.2f GiB; %d freed past "
-                "%.1f GiB, %d unused for %.0f days), the ranks' files synced and indexed in %.2f s; histories %.1f KiB "
-                "in %.1f ms%s%s\n",
-                ok ? n : 0, before, spilled, bytes / 1073741824.0, freed, o_.keep_bytes / 1073741824.0, old,
-                keep_age_s_ / 86400, t1 - t0, fb / 1024.0, 1e3 * (now_s() - t1), ok ? "" : ": NOT WRITTEN, ",
-                why.c_str());
+    std::printf("serve: kept sessions: %zu for the next start (%d spilled now, %d already out and completed), written and synced in %.2f s\n", sess_.size(), spilled, at_rest, now_s() - t0);
   }
 
-  // The server's index of gen (keepfile.h: whole or not at all), beside the ranks' of the same gen: the sessions whose
-  // handles hs names, each with its id, handle, restart ranges, LRU clock and time, epoch, the count and sum of its ids file,
-  // encoder-only snapshots. The ids are not in it: a conversation whose file does not hold its history now has it written
-  // first (the conversations that went idle since the last index; the rest have their file), so an index is KiBs.
-  bool write_index(uint64_t gen, const std::set<int>& hs, int* n, size_t* bytes, std::string* why) {
-    std::vector<uint8_t> f(sizeof(SrvHeader));
-    *n = 0;
-    std::vector<uint64_t> lost;  // conversations whose ids file is lost: not written, freed after
-    std::map<int, uint64_t> named;  // handle -> the ids file this index names
-    for (auto& [id, s] : sess_) {
-      if (!hs.count(s.h)) continue;
-      prefix::KeptRec k;
-      if (s.ids_out) {
-        uint64_t c = 0, sm = 0;
-        std::string w;
-        const bool ok = idsfile::peek(o_.ids_dir, s.h, &c, &sm, &w, s.file.seq) && c == s.ids_n && sm == s.file.sum;
-        if (idsfile::back_verdict(ok, c, s.ids_n) == idsfile::Back::kFree) {
-          std::printf("serve: conversation %016llx: its ids file %s; it is not written to the index and is freed\n", (unsigned long long)id,
-                      w.empty() ? "is gone or holds another count" : w.c_str());
-          lost.push_back(id);
-          continue;
-        }
-      } else if (!s.hist.empty() && !s.file_ok) {
-        std::string w;
-        if (!ids_file_now(s, &w)) {
-          std::printf("serve: conversation %016llx: its ids not written (%s); it is not in the index\n", (unsigned long long)id, w.c_str());
-          continue;
-        }
-      }
-      ++*n;
-      k.id = id, k.h = s.h, k.pe_snap = s.pe_snap;
-      k.end_lo = s.end_lo, k.end_clo = s.end_clo, k.end_w = s.end_w, k.end_dec_lo = s.end_dec_lo;
-      k.used = s.used, k.t_used = s.t_used, k.factor = s.factor, k.owner = s.owner;
-      k.ids_n = (int32_t)s.len(), k.ids_sum = k.ids_n ? s.file.sum : 0, k.ids_seq = k.ids_n ? s.file.seq : 0;
-      if (k.ids_n) named[s.h] = s.file.seq;
-      k.epoch = s.ep.value, k.reported = std::min<uint64_t>(s.ep.reported, (uint64_t)k.ids_n);
-      k.enc_snaps.assign(s.enc_snaps.begin(), s.enc_snaps.end());
-      k.pe_enc = s.pe_enc;
-      for (const fe::ImageSpan& m : s.img)
-        if ((int64_t)m.start + m.rows <= (int64_t)k.ids_n) k.img.push_back(prefix::KeptImg{m.start, m.rows, m.hash});
-      prefix::put_rec(f, k);
-    }
-    SrvHeader hd{};
-    std::memcpy(hd.magic, kSrvMagic, sizeof kSrvMagic);
-    hd.gen = gen, hd.written = (int64_t)unix_now(), hd.n_sess = *n, hd.next_h = next_h_, hd.clock = clock_;
-    hd.body_bytes = f.size() - sizeof hd;
-    hd.body_hash = keepfile::fnv(f.data() + sizeof hd, hd.body_bytes);
-    std::memcpy(f.data(), &hd, sizeof hd);
-    *bytes = f.size();
-    const bool wrote = keepfile::write_atomic(o_.keep_index, f.data(), f.size(), why);
-    if (wrote) keeper_.committed(named);  // the files this index does not name are not needed by any index now
-    for (const uint64_t id : lost) free_session(id);
-    return wrote;
+  // The session of store handle h for the zone's sources: it is looked up once for a pass of the store over one conversation, not once per piece (the handle and the set of sessions
+  // as of the last lookup are remembered; sess_gen_ moves whenever a session is added or removed, and std::map keeps the others where they are)
+  uint64_t zone_gen_ = 0;
+  int zone_h_ = 0;
+  Session* zone_s_ = nullptr;
+  uint64_t zone_key_ = 0, zone_lookups_ = 0;
+  Session* zone_session(int h) {
+    if (zone_s_ && zone_gen_ == sess_gen_ && zone_h_ == h && zone_s_->h == h) return zone_s_;
+    zone_s_ = session_of(h, &zone_key_), zone_gen_ = sess_gen_, zone_h_ = h;
+    ++zone_lookups_;
+    return zone_s_;
   }
-
-  // While nothing runs, a checkpoint a crash comes back to (docs/engine.md "Checkpoints while serving"): when the
-  // store's images changed and --ssd-flush-s has passed since the last, the lines' conversations are saved as a planned
-  // stop saves them, every rank writes its index (kStCheckpoint), then this server its sessions index of the same gen.
-  // A crash between the two leaves gens that differ: the next start is clean or uses the previous pair.
-  // DSGB10_CKPT_STOP=1 ends the process between them.
+  // [pos, pos + count) of the history, 4 bytes per id; not available when the ids are out in their file or the history is shorter
+  bool zone_ids(int h, int pos, int count, std::vector<uint8_t>* out) {
+    const Session* x = zone_session(h);
+    if (!x || x->ids_out || pos < 0 || count <= 0 || (size_t)pos + (size_t)count > x->hist.size()) return false;
+    out->resize((size_t)count * 4);
+    std::memcpy(out->data(), x->hist.data() + pos, (size_t)count * 4);
+    return true;
+  }
+  // The server's part of a marker's record (zone_part.h): what a marker's record keeps of a session as the conversation is at the marker (the ids are in the pieces now)
+  bool zone_server(int h, uint32_t kind, int pos, int saved, size_t cap, std::vector<uint8_t>* out) {
+    const Session* x = zone_session(h);
+    if (!x) return false;
+    zonepart::Input<fe::ImageSpan> in;
+    in.key = zone_key_, in.owner = x->owner, in.used = x->used, in.epoch = x->ep.value, in.reported = x->ep.reported, in.t_used = x->t_used;
+    in.h = x->h, in.factor = x->factor, in.pe_snap = x->pe_snap, in.pe_enc = x->pe_enc, in.end_lo = x->end_lo, in.end_clo = x->end_clo, in.end_w = x->end_w, in.end_dec_lo = x->end_dec_lo;
+    in.len = x->len(), in.enc_snaps = &x->enc_snaps, in.img = &x->img;
+    return zonepart::build(in, kind == model::blockhead::kEnd, pos, saved, cap, out);
+  }
+  // The server's index is not written: a start takes its conversations from the disk tier's blocks (load_kept). The callers count what the store kept.
+  // While nothing runs, the lines' conversations are saved to the store as a planned stop saves them, so a crash restarts
+  // each where its line stood. This happens at most every --ssd-flush-s.
   void checkpoint() {
-    if (!o_.keep_bytes || o_.keep_index.empty() || !m_.state_disk_capacity()) return;
+    if (!m_.state_disk_capacity()) return;
     const double t0 = now_s();
     if (t0 - ckpt_at_ < std::max(1, o_.ssd_flush_s) || m_.state_version() == ckpt_ver_) return;
     // a line's conversation as a planned stop keeps it, the line kept: its caches to its history's end and its end
@@ -1450,32 +1349,14 @@ class Server {
         if (Session* x = find(slot_[s])) {
           persist_slot(s, false);
           // with the imager the pieces are written by imaging, not kStFlush: the end bookmark persist_ops just made is imaged too
-          // (split_note), so the next checkpoint's index names it; without this a crash restarted at the prompt's end (kept_index
-          // names an end only once it is imaged, store_core.cpp), losing the last reply's positions
+          // (split_note), so the next marker's record names it; without this, a crash restarts at the prompt's end (a marker names an end only
+          // once it is imaged, store_core.cpp), losing the last reply's positions
           if (!o_.imager) fl.push_back({kStFlush, x->h, 0, 0});
           else split_note(x->h);
           x->flushed = x->used;
         }
     if (!fl.empty()) state(fl);
-    uint64_t gen = rng_();
-    gen += !gen;
-    state({{kStCheckpoint, -1, (int32_t)(uint32_t)gen, (int32_t)(uint32_t)(gen >> 32)}});
     ckpt_at_ = now_s(), ckpt_ver_ = m_.state_version();
-    const std::vector<int> v = m_.state_checkpointed();
-    if (const char* e = std::getenv("DSGB10_CKPT_STOP"); e && *e == '1' && !v.empty()) {
-      std::printf("serve: DSGB10_CKPT_STOP: stopping between the ranks' indexes (%zu conversations) and the server's\n", v.size());
-      std::fflush(stdout);
-      _exit(9);
-    }
-    const std::set<int> hs(v.begin(), v.end());
-    int n = 0;
-    size_t fb = 0;
-    std::string why;
-    const bool ok = write_index(gen, hs, &n, &fb, &why);
-    if (g_log_detail || !ok)  // a checkpoint not written is always said
-      std::printf("serve: checkpoint: %d conversations a crash comes back to; the ranks' indexes in %.1f ms, histories %.1f KiB "
-                "in %.1f ms%s%s\n", ok ? n : 0, 1e3 * (ckpt_at_ - t0), fb / 1024.0, 1e3 * (now_s() - ckpt_at_),
-                ok ? "" : ": NOT WRITTEN, ", why.c_str());
   }
 
   // The disk tier's size the dashboard asked for (CONFIG ssd_gib), when no request is in flight or paused between turns:
@@ -1485,7 +1366,7 @@ class Server {
     if (!ssd_pending_ || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
     const int64_t g = ssd_pending_;
     ssd_pending_ = 0;
-    if ((size_t)g << 30 == m_.state_disk_capacity()) return;
+    if (lendpace::ssd_tier_bytes(g) == m_.state_disk_capacity()) return;  // the tier consists of whole blocks, so its size in force is the block-rounded one
     state({{kStDiskSize, -1, (int32_t)(g << 14), 0}});  // in 64 KiB grains, every rank alike
     forget_evicted();
     published_ = 0;
@@ -1621,91 +1502,66 @@ class Server {
     if (!v.empty()) state(v);  // a live session's slot memory goes back with it
   }
   // ---- the server's token ids past their cap (ids_file.h; --ids-host-mib, --disk-dir) ----
-  // The ids of every conversation in memory, bytes (the rest are in the ids files): what their buffers hold (idsfile::held_bytes).
+  // The bytes of the ids of every conversation in memory (the rest are in the ids files): what their buffers hold (idsmem::held_bytes).
   uint64_t ids_bytes() const {
     uint64_t b = 0;
-    for (const auto& [id, s] : sess_) b += idsfile::held_bytes(s.hist);
+    for (const auto& [id, s] : sess_) b += idsmem::held_bytes(s.hist);
     return b;
   }
   // The positions they hold, x 4 (STATS ids_host_bytes: the same measure in every build, so readings compare)
   uint64_t ids_positions_bytes() const {
     uint64_t b = 0;
-    for (const auto& [id, s] : sess_) b += (uint64_t)s.hist.size() * idsfile::kIdBytes;
+    for (const auto& [id, s] : sess_) b += (uint64_t)s.hist.size() * idsmem::kIdBytes;
     return b;
   }
-  // When the ids in memory pass the cap, the least recently used idle conversations' ids go to their files and are freed (their pages
-  // given back at once: idsfile::free_history). Only a conversation on no line and in no flight goes: nothing reads the ids of a
-  // conversation a request is not using, and a request's use starts with unspill, which reads them back. Called while idle (no limit)
-  // and at every request's end: first what the request brought in (`need` bytes in at most `need_files` files: idsfile::end_need,
-  // end_files), then `budget` bytes and `max_files` files at most; never the conversation `skip` that just ended, whose held
-  // requests may follow at once. So one end writes at most need_files + max_files files; what it leaves over the cap the next ends
-  // and the idle call send. A call that wrote anything outside the idle path says so when it took 5 ms or more, or with the detail log.
-  // Every call also gives a few ids files their turn to leave the page cache (Keeper::settle, idsfile::settle_cap).
+  // When the ids in memory pass the cap, the least recently used idle conversations' ids are freed (their pages given back at once:
+  // idsmem::free_history), those of a conversation that is wholly out of the store's memory and whose pieces on the disk tier hold them all. Only a
+  // conversation on no line and in no flight is freed, because nothing reads the ids of a conversation a request is not using, and a request's use starts
+  // with unspill, which reads them back from the pieces. It is called while idle (no limit) and at every request's end: first what the request brought
+  // in (`need` bytes in at most `need_files` conversations: idsmem::end_need, end_files), then at most `budget` bytes and `max_files` conversations;
+  // never the conversation `skip` that just ended, whose held requests may follow at once; what it leaves over the cap is freed by the next ends and the idle
+  // call. A call that freed anything outside the idle path says so when it took 5 ms or more, or when the detail log is on.
   void ids_to_files(uint64_t budget = UINT64_MAX, uint64_t skip = 0, int max_files = INT_MAX, uint64_t need = 0, int need_files = 0) {
     const bool at_end = budget != UINT64_MAX;
-    const double ts = now_s();
-    if (const int cooled = keeper_.settle(ts, idsfile::settle_cap(at_end)); cooled && at_end)
-      if (const double ms = 1e3 * (now_s() - ts); g_log_detail || ms >= 5.0)
-        std::printf("serve: the turns of %d ids files to leave the page cache at a request's end in %.1f ms\n", cooled, ms);
-    if (o_.ids_dir.empty()) return;
-    if (at_end && now_s() < ids_fail_until_) return;  // a write failed a moment ago (a full disk): the request ends do not try each time
     const uint64_t total = ids_bytes();
     if (total <= o_.ids_host_bytes) return;  // the common case at a request's end: one pass over the conversations, nothing more
     const double t0 = now_s();
-    std::vector<idsfile::Cand> c;
+    std::vector<idsmem::Cand> c;
     std::map<int, Session*> by_h;
     for (auto& [id, s] : sess_) {
       if (s.ids_out || s.slot >= 0 || flying_.count(id) || s.hist.empty() || (skip && (id == skip || s.owner == skip))) continue;
-      c.push_back({s.h, std::max(s.used, s.ids_used), idsfile::held_bytes(s.hist) / idsfile::kIdBytes});
+      if (!m_.state_ids_on_disk(s.h, s.hist.size())) continue;  // only a conversation that is wholly out of the store's memory and whose ids the disk tier's pieces hold
+      c.push_back({s.h, std::max(s.used, s.ids_used), idsmem::held_bytes(s.hist) / idsmem::kIdBytes});
       by_h[s.h] = &s;
     }
     int n = 0;
     uint64_t moved = 0;
-    for (const int h : idsfile::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files, need, need_files)) {
+    for (const int h : idsmem::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files, need, need_files)) {
       Session& s = *by_h.at(h);
-      std::string why;
-      if (!ids_file_now(s, &why)) {
-        if (!ids_fail_said_)  // said once until a write succeeds again
-          std::printf("serve: the ids of session handle %d not written (%s); they stay in memory\n", s.h, why.c_str());
-        ids_fail_said_ = true, ids_fail_until_ = now_s() + 60;
-        return;
-      }
-      ids_fail_said_ = false;
-      moved += idsfile::held_bytes(s.hist);
+      moved += idsmem::held_bytes(s.hist);
       s.ids_n = s.hist.size(), s.ids_out = true;
-      idsfile::free_history(&s.hist);
+      idsmem::free_history(&s.hist);
       ++ids_files_, ++n;
     }
     const double ms = 1e3 * (now_s() - t0);
     if (n && at_end && (g_log_detail || ms >= 5.0))
-      std::printf("serve: the ids of %d conversations to their files at a request's end (%.1f MiB) in %.1f ms; %.1f of %.1f MiB in memory\n",
-                  n, moved / 1048576.0, ms, ids_bytes() / 1048576.0, o_.ids_host_bytes / 1048576.0);
+      std::printf("serve: the ids of %d conversations left memory at a request's end (%.1f MiB; they are in the disk tier's pieces) in %.1f ms; %.1f of %.1f MiB in memory\n", n, moved / 1048576.0, ms,
+                  ids_bytes() / 1048576.0, o_.ids_host_bytes / 1048576.0);
   }
-  // The file of `s` holding its history as it is now: written unless it is (a file of an older history is replaced).
-  bool ids_file_now(Session& s, std::string* why) {
-    if (s.file_ok) return true;
-    if (o_.ids_dir.empty()) return *why = "no ids directory", false;
-    idsfile::Keeper::Ref r;
-    if (!keeper_.put(s.h, s.hist, &r, why, now_s())) return false;  // a new file: the one the last index names is left as it is
-    s.file = r, s.file_ok = true;
-    return true;
-  }
-  // The ids of `x` back in memory when they are out. A file that is gone or does not check out leaves the history empty: the
-  // conversation is computed again from its prompt, and the line says so.
+  // The ids of `x` are brought back in memory when they are out: read from its list-3 pieces (the disk tier's blocks), each piece's zone checked against the sum its head carries. Pieces that are not there as
+  // written leave the history empty, so the conversation is freed and computed again from its prompt, and the line says so.
   bool need_ids(uint64_t key, Session& x) {
     if (!x.ids_out) return true;
     std::vector<int32_t> v;
     std::string why;
-    const bool ok = idsfile::read(o_.ids_dir, x.h, &v, &why, x.file.seq);
-    if (idsfile::back_verdict(ok, v.size(), x.ids_n) == idsfile::Back::kUse) {
-      std::printf("serve: session %016llx: its ids read back from their file (%zu positions)\n", (unsigned long long)key, v.size());
+    if (m_.state_read_ids(x.h, x.ids_n, &v, &why)) {
+      std::printf("serve: session %016llx: its ids read back from the disk tier's pieces (%zu positions)\n", (unsigned long long)key, v.size());
       x.hist = std::move(v);
-      x.ids_out = false, x.ids_n = 0;  // the file stays: it holds the history until a run changes it (the kept index may name it)
+      x.ids_out = false, x.ids_n = 0;
       --ids_files_;
-      keeper_.cool(x.h, x.file.seq, now_s());  // the read put it in the page cache: it leaves at its turn, not on this request's path
       return true;
     }
-    std::printf("serve: session %016llx: its ids file %s; the conversation is freed\n", (unsigned long long)key, why.empty() ? "is gone or holds another count" : why.c_str());
+    std::printf("serve: session %016llx: its ids from the disk tier: %s; the conversation is freed\n", (unsigned long long)key, why.c_str());
     free_session(key);
     return false;
   }
@@ -1721,15 +1577,12 @@ class Server {
     ++sess_gen_;
     sess_.erase(it);
   }
-  // The conversation is freed: its ids files go at once, but the one the last index names, which goes with the next index.
+  // The conversation is freed, so its ids are neither in memory nor in their file any more.
   void drop_ids(Session& x) {
     if (x.ids_out) --ids_files_;
-    keeper_.drop(x.h);
-    x.ids_out = false, x.ids_n = 0, x.file = {}, x.file_ok = false;
+    x.ids_out = false, x.ids_n = 0;
   }
-  int64_t ids_files_ = 0;  // conversations whose ids are in a file now
-  bool ids_fail_said_ = false;   // a failed ids write was said (once until one succeeds)
-  double ids_fail_until_ = 0;    // the request ends write no ids before this (60 s after a failed write; the idle call still tries)
+  int64_t ids_files_ = 0;  // conversations whose ids are only in the disk tier's pieces now
 
   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
   // in a slot saved first, and the slot let go), or freed without one. Sessions in flight stay.
@@ -3775,24 +3628,26 @@ class Server {
         give_back(room_n(s, need, keep, sid, base, pref) + cow, keep, sid, base, s, 0,
                   "a request and its copy at the restart point");
     }
-    std::vector<StateOp> v, pv;  // pv: a fork's base's turn on this line, saved after the reservation
+    // the operations of this admission (admission_ops.h builds the list from what is decided here)
+    admission::In ad;
+    ad.slot = s, ad.need = need, ad.src_live = src_live, ad.fac = fac, ad.q = q, ad.how = pl.how, ad.snap = pl.snap;
+    static_assert(kCold == admission::kHowCold && kLive == admission::kHowLive && kEnd == admission::kHowEnd && kSnap == admission::kHowSnap, "the admission's restart kinds are the server's");
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
+      ad.slot_other = true;
       if (Session* y = find(slot_[s])) {
         // a fork's base on this line saves its turn after the reservation; the fork then takes its numbers by count
         // its end bookmark stays when the fork restores it (choose() planned with it where it is)
-        persist_ops(*y, src_live ? pv : v, src_live && y == src && pl.how == kEnd);
+        persist_ops(*y, ad.persist, src_live && y == src && pl.how == kEnd);
         y->slot = -1;
       }
       // the line lets its conversation go (it keeps its numbers); a fork's base leaves at the attach below
-      if (!src_live) v.push_back({kStRelease, 0, s, 0});
       slot_[s] = 0;
     }
     // the request's prompt and a horizon of response are committed (growth), and the numbers its image rows will take
-    v.push_back({kStReserve, (int32_t)img_extra(sid), s, need});
+    ad.img_extra = (int32_t)img_extra(sid);
     f.upto = need;
     f.img_resv = f.img_allow;
     if (f.img_allow > 0) img_ask_.taken(sid);  // reserved now: its later room counts ask only beyond it (img_grow)
-    v.insert(v.end(), pv.begin(), pv.end());
     if (!S) {
       Session ns;
       ns.h = next_h_++;
@@ -3800,20 +3655,19 @@ class Server {
       ns.ep.value = new_epoch();
       ++sess_gen_;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
+      ad.new_session = true;  // the store is told whose conversation it is (kStConv), using the front end's id, the key it is made under
       if (resume && g_log_detail)
         std::printf("serve: req %llu factor %d (window %d): a new session for its %d positions, read again (%s)\n",
                     (unsigned long long)h.req_id, fac, window_of(fac), n - q, kHow[pl.how]);
     }
-    v.push_back({kStAttach, S->h, s, src ? std::max(q, 1) : 0});  // the slot holds S: its rows are S's chunk lists (the chunk pool, no copy); a restart brings back only what is below its point
-    v.push_back({kStFactor, S->h, s, fac});  // the slot rotates with S's factor from its first step; the store tags S
-    if (src) {
-      // S's own state is cut to q; a fork's base's [0, q) is copied into S's numbers (from a base the slot held too)
-      if (q > 0 && (!src_live || src != S)) v.push_back({kStLoad, src->h, q, 0});
-      if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
-      if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
-      if (src != S) v.push_back({kStCopySnaps, src->h, S->h, q}), fork_base_ = src->h;  // a fork: src's snapshots are S's too
-      else v.push_back({kStDrop, S->h, q, 0});                     // S forgets what follows q
-    }
+    ad.s_h = S->h, ad.conv = h.session_id;
+    ad.has_src = src != nullptr, ad.src_h = src ? src->h : 0, ad.src_is_s = src == S;
+    // the slot holds S: its rows are S's chunk lists (the chunk pool, no copy); a restart brings back only what is below its point. The slot rotates with S's
+    // factor from its first step, and the store tags S. With a base, either S's own state is cut to q, or a fork's base's [0, q) is copied into S's numbers (from a
+    // base the slot held too); and a fork's snapshots are S's too
+    int32_t fork_base = -1;
+    std::vector<StateOp> v = admission::build(ad, &fork_base);
+    if (fork_base >= 0) fork_base_ = fork_base;
     // the new live state's exact ranges
     if (pl.how == kCold) S->lo = S->clo = S->w = 0;
     else if (pl.how == kSnap) S->lo = pl.snap - 128, S->clo = q, S->w = q;
@@ -3823,7 +3677,6 @@ class Server {
     S->slot = s;
     S->used = ++clock_;
     S->t_used = unix_now();
-    S->file_ok = false;  // the run changes the history: its ids file is stale (kept until the idle ids replace it)
     prefix::lose_below(&S->ep, (uint64_t)q, [&] { return new_epoch(); });  // the epoch's first site: the history is cut below what a DONE reported
     S->hist.assign(prompt.begin(), prompt.begin() + q);
     S->img = f.rq.spans;  // the request's images: those below q are the base's too (lcp_img), the rest are written by this prefill
@@ -5644,9 +5497,11 @@ class Server {
   // answer says them too). Between two commands, on the engine thread: one walk of the store.
   void held_tick() {
     const double t = now_s();
+    rest_wait_sample(t);
     if (t - held_at_ < 60) return;
     held_at_ = t;
     copies_line();
+    sync_line();
     const std::string line = m_.held_line();
     if (line.empty() || line == held_said_) return;
     held_said_ = line;
@@ -5664,14 +5519,68 @@ class Server {
   }
   tiernote::Said tier_said_;
   // The SSD copies made in pauses and for short consumers, logged at most once a minute.
-  uint64_t copies_said_ = 0;
+  uint64_t copies_said_ = 0, zone_said_ = 0;
   void copies_line() {
+    zone_line();
     const uint64_t n = rest_copies_ + take_copies_;
     if (n == copies_said_) return;
     copies_said_ = n;
     std::printf("serve: SSD copies in pauses: %llu at requests' ends and between decoding runs (%llu units, mean %.2f ms, longest %.2f ms); %llu for consumers that were short (%llu units, mean %.2f ms, "
                 "longest %.2f ms)\n", (unsigned long long)rest_copies_, (unsigned long long)rest_units_, rest_copies_ ? rest_copy_ns_ / 1e6 / rest_copies_ : 0.0, rest_copy_max_ns_ / 1e6,
                 (unsigned long long)take_copies_, (unsigned long long)take_copy_units_, take_copies_ ? take_copy_ns_ / 1e6 / take_copies_ : 0.0, take_copy_max_ns_ / 1e6);
+  }
+  // How long a finished turn waits for its copy: measured on the oldest conversation at rest (no request in flight) that still has units to image, by the time its last request ended
+  // (from the server's start for one on which no request has ended), sampled once a second, with the longest in the minute
+  double rest_wait_at_ = 0, rest_wait_now_ = 0, rest_wait_max_ = 0;
+  void rest_wait_sample(double t) {
+    if (t - rest_wait_at_ < 1.0) return;
+    rest_wait_at_ = t;
+    double oldest = 0;
+    for (const int h : split_pending_) {
+      uint64_t key = 0;
+      const Session* x = session_of(h, &key);
+      if (!x || in_flight(key, *x) || m_.image_todo(x->h) == 0) continue;
+      oldest = std::max(oldest, t - std::max(x->t_fin, split_start_));
+    }
+    rest_wait_now_ = oldest, rest_wait_max_ = std::max(rest_wait_max_, oldest);
+  }
+  // The line for the file's syncs, printed once a minute when any was made since the last line: how many, their time (mean, longest), the bytes written before each (mean, most), how long the oldest
+  // write that is not yet durable has waited, and how long the oldest finished turn waits for its copy (now, and the longest this minute)
+  uint64_t sync_said_ = 0, sync_ns_said_ = 0, sync_bytes_said_ = 0, reserve_said_ = 0;
+  // The disk tier's reserve is reported with the syncs' line: the takes, the conversations freed early to keep it and the blocks they gave, the takes that went into it, and the time of a take (mean, longest)
+  void reserve_line() {
+    const model::Model::ReserveCounts r = m_.reserve_counts();
+    if (r.early_frees + r.into_reserve == reserve_said_) return;
+    reserve_said_ = r.early_frees + r.into_reserve;
+    std::printf("serve: SSD reserve: %llu takes, %llu conversations freed early to keep it (%llu blocks), %llu takes went into it; a take mean %.1f us, longest %.1f us\n", (unsigned long long)r.takes,
+                (unsigned long long)r.early_frees, (unsigned long long)r.early_blocks, (unsigned long long)r.into_reserve, r.takes ? r.ns / 1e3 / (double)r.takes : 0.0, r.ns_max / 1e3);
+  }
+  void sync_line() {
+    reserve_line();
+    const model::Model::SyncStats z = m_.sync_stats();
+    if (z.syncs == sync_said_) return;
+    const uint64_t n = z.syncs - sync_said_;
+    std::printf("serve: SSD syncs: %llu in the last minute (mean %.1f ms, longest %.1f ms since the start; mean %.1f MiB written before one, most %.1f MiB); the oldest write not yet durable has waited %.1f s; "
+                "the oldest finished turn waiting for its copy: %.1f s now, %.1f s the longest this minute\n",
+                (unsigned long long)n, (z.ns_sum - sync_ns_said_) / 1e6 / (double)n, z.ns_max / 1e6, (z.bytes_sum - sync_bytes_said_) / 1048576.0 / (double)n, z.bytes_max / 1048576.0,
+                z.oldest_unsynced_s, rest_wait_now_, rest_wait_max_);
+    sync_said_ = z.syncs, sync_ns_said_ = z.ns_sum, sync_bytes_said_ = z.bytes_sum, rest_wait_max_ = rest_wait_now_;
+  }
+  // The work of the disk tier's zones on this thread (the ids copied into list-3 pieces, the records of the markers), logged once a minute when any was done since the last line:
+  // pieces and bytes copied, the pieces whose ids were not available (out in their file), markers with a record and without one, the record's bytes, the sessions looked up (once a
+  // pass over a conversation), and the time, mean and longest, of the ids and of the records
+  void zone_line() {
+    const model::Model::ZoneCounts z = m_.zone_counts();
+    const uint64_t n = z.piece_ids + z.ids_missing + z.markers;
+    if (n == zone_said_) return;
+    zone_said_ = n;
+    std::printf("serve: SSD zones: ids in %llu pieces (%.1f MiB, %llu without: out in their file; mean %.1f us, longest %.1f us); records on %llu markers (%llu without a record: %llu a piece with no "
+                "image, %llu pieces too many, %llu other; %llu without the server's part; %.1f MiB, %.1f MiB of it the server's; %llu old window markers left out of a table; %llu tables made; "
+                "mean %.1f us, longest %.1f us); %llu sessions looked up\n",
+                (unsigned long long)z.piece_ids, z.id_bytes / 1048576.0, (unsigned long long)z.ids_missing, z.piece_ids ? z.ids_ns / 1e3 / z.piece_ids : 0.0, z.ids_max_ns / 1e3,
+                (unsigned long long)z.records, (unsigned long long)z.no_record, (unsigned long long)z.no_record_piece, (unsigned long long)z.no_record_big, (unsigned long long)z.no_record_other,
+                (unsigned long long)z.rec_no_server, z.record_bytes / 1048576.0, z.server_bytes / 1048576.0, (unsigned long long)z.marks_cut, (unsigned long long)z.tables,
+                z.markers ? z.rec_ns / 1e3 / z.markers : 0.0, z.rec_max_ns / 1e3, (unsigned long long)zone_lookups_);
   }
   // DSGB10_STORE_CHECK=1: one line a reading that does not ride a decoding run, saying where it ran (tests/watch_rides_test.py prompt reads them)
   void watch_line(const char* where) {
@@ -5681,7 +5590,7 @@ class Server {
   // The lines the server itself knows to be over their cap, named in the watch's report.
   std::string watch_over() {
     std::string over;
-    if (o_.ids_dir.size() && ids_bytes() > o_.ids_host_bytes) {
+    if (ids_bytes() > o_.ids_host_bytes) {
       char b[128];
       std::snprintf(b, sizeof b, "rank 0 server token ids %.2f GiB > %.2f GiB", ids_bytes() / 1073741824.0, o_.ids_host_bytes / 1073741824.0);
       over = b;
@@ -5876,11 +5785,11 @@ class Server {
       if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
       else ++it;
     evict(h.session_id);
-    if (idsfile::trim_due(false, true)) {  // the cap holds under steady traffic too: this end sends out what its request brought in, in two files at most, and a budget more
+    if (idsmem::trim_due(false, true)) {  // the cap also holds under steady traffic: this request sends out what it brought in, in at most two files, plus one budget's worth
       const Session* own = find_at(h.session_id, f.fac);
       const Session* base = h.base_session_id ? find_at(h.base_session_id, f.fac) : nullptr;
-      const uint64_t ob = own ? idsfile::held_bytes(own->hist) : 0, bb = base ? idsfile::held_bytes(base->hist) : 0;
-      ids_to_files(idsfile::kEndBudget, h.session_id, idsfile::kEndFiles, idsfile::end_need(ob, bb), idsfile::end_files(ob, bb));
+      const uint64_t ob = own ? idsmem::held_bytes(own->hist) : 0, bb = base ? idsmem::held_bytes(base->hist) : 0;
+      ids_to_files(idsmem::kEndBudget, h.session_id, idsmem::kEndFiles, idsmem::end_need(ob, bb), idsmem::end_files(ob, bb));
     }
   }
 
@@ -7014,8 +6923,6 @@ class Server {
   comm::Ring& ring_;
   Watchdog& wd_;
   const ServeOptions& o_;
-  // the conversations' ids files; no index to protect without --keep-gib
-  idsfile::Keeper keeper_{o_.ids_dir, o_.keep_bytes != 0 && !o_.keep_index.empty(), (uint64_t)(unix_now() * 1e3)};
   double keep_age_s_;  // --keep-days, changed live (CONFIG keep_days)
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
@@ -7400,16 +7307,6 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
     hi.keep_positions = numbers * 16384 / 5;
   }
   hi.name_len = (uint32_t)o.name.size();
-  if (!o.ids_dir.empty()) {  // the token ids' files: the directory made (what an earlier run left is removed after the kept index is read)
-    std::string why;
-    const std::string disk_dir = o.ids_dir.substr(0, o.ids_dir.rfind('/'));
-    const bool had = idsfile::dir_exists(o.ids_dir);
-    // a tagged start takes over the untagged directory of the build before tags, once, when its own kept index is accepted
-    const bool adopted = idsfile::adopt(disk_dir, o.ids_tag, !o.keep_index.empty() && m.state_kept() != 0 && access(o.keep_index.c_str(), R_OK) == 0, &why);
-    if (!why.empty()) die("serve: the ids directory: %s", why.c_str());
-    if (!idsfile::ensure_dir(o.ids_dir, &why)) die("serve: the ids directory: %s", why.c_str());
-    std::printf("serve: ids files: %s (%s)\n", o.ids_dir.c_str(), adopted ? ("adopted from " + disk_dir + "/ids").c_str() : had ? "existing" : "new");
-  }
   frames::LeaseCaps lc;  // protocol 9's Caps fields (all 0 with leases off: a front-end of 9 then stages nothing)
   if (o.leases) {
     lc.lease_max_bytes = o.lease_max_bytes, lc.lease_unit_bytes = m.pool_stats().number_bytes, lc.pull_window_bytes = pull::kWindowBytes;
@@ -7419,9 +7316,9 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   Server s(m, ring, wd, o, io, budget);
+  s.install_zone_sources();
   s.load_kept();
   s.publish_held();
-  s.sweep_ids();
   s.loop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());
   std::printf("serve: stopped\n");

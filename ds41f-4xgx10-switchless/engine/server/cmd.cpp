@@ -198,7 +198,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStSnap: m.state_snap(o.h, o.a); break;
     case kStSpill: m.state_spill(o.h); break;
     case kStUnspill: m.state_unspill(o.h, o.a, o.b); break;
-    case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
+    case kStSync: m.state_sync(); break;
     case kStReserve: m.slot_reserve(o.a, o.b, o.h); break;
     case kStRelease: m.slot_release(o.a); break;
     case kStPin: break;  // apply_ops pinned its session
@@ -208,10 +208,6 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStFactor:
       m.set_slot_factor(o.a, o.b);
       if (o.h > 0) m.state_set_factor(o.h, o.b);
-      break;
-    case kStCheckpoint:
-      m.state_checkpoint((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32);
-      heap::release();  // the index's buffers are freed: their pages go back
       break;
     case kStUnreserve: m.slot_unreserve(o.a); break;
     case kStImgTake:
@@ -230,6 +226,7 @@ void apply_state(model::Model& m, const StateOp& o) {
       break;
     case kStImage: m.state_image(o.h, o.a); break;
     case kStClean: m.state_clean(o.a); break;
+    case kStConv: m.state_set_conv(o.h, (uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
     case kStRide: die("state: a ride is a command of its own");
     default: die("state: unknown operation %d", o.op);
   }

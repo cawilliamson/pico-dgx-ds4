@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "model/block_head.h"
+
 namespace splitpace {
 
 enum Mode { kOff = 0, kTiered = 1, kMax = 2 };
@@ -216,7 +218,7 @@ inline bool gap_copy_due(bool decoders, bool prompt_computes, bool copied_this_g
 }
 
 // ---- the copy at a request's end ---------------------------------------------------------------------------------------------
-// kRestUnits: the most units (a cache piece's quarter or a window bookmark's slice is one, an end bookmark's two) the command of a request's end
+// kRestUnits: the most units (a cache piece's quarter or a window bookmark's slice is one, an end bookmark's three, two without the draft module) the command of a request's end
 // images for the conversation that just came to rest; every rank waits for its own image stream before the command ends. What the conversation
 // did not need of it goes, in a second command of the same pause, to the least recently used other conversation at rest that still has units
 // without a copy (a long conversation's remainder is written over the following ends, and by the idle engine).
@@ -239,9 +241,11 @@ inline int end_units(bool beside_encoder, int budget, int beside_units) { return
 inline int ride_pieces(int64_t ready, const Marks& m, int pieces = kRidePieces, bool waiter = false) {
   return ready < m.low || waiter ? std::max(pieces, kRideRaised) : pieces;
 }
-// The units a ride or an idle command may queue: a cache entry's piece and a window bookmark's slice are one unit (786,432 B), the end bookmark's
-// slice two. The budget is agreed by the four ranks in this unit and every rank then queues exactly the same jobs: no rank reads its own staging again.
-constexpr int kEndUnits = 2;
+// The units a ride or an idle command may queue. A unit is a block of the disk tier (786,432 B). A cache entry's piece and a window bookmark's
+// slice are one unit; the end bookmark's slice is two blocks, three with the draft module's windows (kEndUnits is the larger). The budget is
+// agreed by the four ranks in this unit and every rank then queues exactly the same jobs, so no rank reads its own staging again. A budget
+// under kEndUnits never takes an end bookmark whole, so the options that set one take at least that many (main.cpp and serve.cpp say so when they raise a value).
+constexpr int kEndUnits = (int)model::blockhead::kMaxMarkerBlocks;
 
 // What the four ranks settle up to: the smallest of their readings (a rank whose image stream is slow holds the settle back for all; nothing is
 // marked early anywhere)

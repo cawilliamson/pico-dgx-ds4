@@ -25,7 +25,7 @@ The folder layout (the same on every Spark except where `bin/` says otherwise) (
 ~/dsgb10/weights/    rank<r>.dsw            this Spark's weight file (one file a Spark)
 ~/dsgb10/vision/     vision.rank<r>.dsw     this Spark's quarter of the image encoder
 ~/dsgb10/engram/     engram-l1-r<r>of4.bin, engram-l14-r<r>of4.bin, engram_hashmap.bin
-~/dsgb10/spill/      the SSD tier and the kept sessions (the engine fills it)
+~/dsgb10/spill/      the SSD cache file (the engine fills it)
 ~/dsgb10/logs/       rank.<r>.log on each worker
 ~/dsgb10/ablit.bin   the abliteration file (from this repository, on rank 0; the start helper copies it to the workers)
 rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session table), model/ (the checkpoint)
@@ -142,7 +142,7 @@ is slower still (check the fabric's rate first: [NETWORK.md, section 6](../NETWO
 | `ablit.bin` | this repository (`tools/ablit/ablit.bin`) | `~/dsgb10/` of rank 0 | the start helper copies it to the workers |
 | `cfmlp_cml.bin` | in the repository (`tools/stack4/`) | `~/dsgb10/bin/` of every Spark | `pico-ctl.sh install` on rank 0, the start helper on the workers |
 | `copy-T.txt` (optional) | you (4 lines of 7 numbers, [batching.md](batching.md)) | the same path on every Spark | you |
-| the SSD tier, the kept sessions | the engine | `~/dsgb10/spill/` | nothing to place |
+| the SSD cache | the engine | `~/dsgb10/spill/` | nothing to place |
 
 **5.1 The rank files** (format version 3: the engine refuses a file of another version, so after an upgrade that changes the version, cut
 them again):
@@ -217,14 +217,12 @@ renaming (the same disk: nothing is copied, and they stay for a way back), then 
 mkdir -p ~/dsgb10/previous
 mv ~/dsgb10/weights/rank<r>.dsw ~/dsgb10/weights/.complete-rank<r> ~/dsgb10/vision/vision.rank<r>.dsw ~/dsgb10/engram/engram-l1-r<r>of4.bin \
    ~/dsgb10/engram/engram-l14-r<r>of4.bin ~/dsgb10/previous/       # on Spark r; engram_hashmap.bin is derived from the tokenizer and config only
-mkdir -p ~/dsgb10/previous/kept && mv ~/dsgb10/spill/rank<r>.service.* ~/dsgb10/spill/server.service.index ~/dsgb10/spill/ids.service ~/dsgb10/previous/kept/   # kept sessions (the last two on rank 0 only)
 ```
 
-The kept sessions need no such step to be safe: a kept session's id folds the engine binary's bytes, the weight and Engram files' paths, sizes and
-times, the abliteration file's bytes and the image encoder's files, so a start on other files logs `kept sessions: none reused (... of another
-engine binary, weights or options)` and starts clean. Moving them aside as above also keeps the clean start from removing them. They are of use only to the old checkpoint, and
-`rank<r>.service.spill` may be as large as `--disk-gib` (512 GiB): without a way back in mind, or short of space for the new cut (550 GiB on
-rank 0, 150 GiB on the others), delete them instead.
+The SSD cache does not look at the weights: its conversations were made by the old checkpoint's model and would be wrong for the new one. Start the
+engine once with `--cache-wipe` added to `ENGINE_ARGS` (and remove it afterwards), or set the cache file aside too:
+`mkdir -p ~/dsgb10/previous/cache && mv ~/dsgb10/spill/rank<r>.service.spill ~/dsgb10/previous/cache/` on every Spark. The file may be as large as
+`--disk-gib` (512 GiB): short of space for the new cut (550 GiB on rank 0, 150 GiB on the others), delete it instead.
 
 ## 6. The settings
 
@@ -243,7 +241,6 @@ does. The ones you will most likely change:
 | `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows at a pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows at a pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
-| `KEEP_GIB=64` | sessions a planned stop keeps | `0` keeps none |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
 | `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 

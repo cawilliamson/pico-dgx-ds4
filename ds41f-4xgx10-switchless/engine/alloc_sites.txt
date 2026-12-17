@@ -45,6 +45,7 @@ Fixed	step buffers and graphs	model/copy.cu	Index::tokens_copy	1	cudaMalloc(&dou
 Fixed	step buffers and graphs	model/copy.cu	Index::tokens_copy	1	cudaMalloc(&dc, (size_t)nq * 4)
 Fixed	step buffers and graphs	model/copy.cu	Index::tokens_copy	1	cudaMalloc(&dm, (size_t)nq * 12)
 Fixed	step buffers and graphs	model/copy.cu	Index::append_on_device	1	cudaMalloc(&d, (size_t)count * 4)
+Fixed	the split's buffers (--kv-split cache)	model/disk_file.cpp	Aligned	1	posix_memalign(&p, 4096, n)
 Fixed	step buffers and graphs	model/impl.h	dalloc	1	dalloc(size_t n)
 Fixed	step buffers and graphs	model/impl.h	dalloc	1	cudaMalloc(&p, n * sizeof(T))
 Fixed	step buffers and graphs	model/impl.h	dalloc	1	halloc(size_t n)

@@ -28,7 +28,7 @@ struct Env {
 // it does to serve (a start's own environment or --setenv wins). Of the flags, per entry:
 //  --max-ctx --slots --big-slots   no: the size of the session slots; a test names its own (serve sizes them beside the
 //                                  chunk pool)
-//  --pool-free-gib --prefill-rows-max --disk-gib --front-mib --media-mib --keep-gib --kv-split
+//  --pool-free-gib --prefill-rows-max --disk-gib --front-mib --media-mib --kv-split
 //                                  no: the chunk pool, the second prefill set, the disk tier, the front-end's and media caps,
 //                                  the kept conversations and the split imager exist only in serve (the parser zeroes or
 //                                  ignores them in every other mode)
@@ -42,7 +42,7 @@ inline constexpr Flag kFlags[] = {
     {"--pool-free-gib", "6.3", false},      {"--prefill-rows-max", "16384", false}, {"--engram-vram", "on", true},
     {"--disk-gib", "512", false},           {"--draft-head4", nullptr, true},       {"--draft-markov8", nullptr, true},
     {"--engram-cache-mib", "2032", true},   {"--front-mib", "840", false},          {"--media-mib", "2048", false},
-    {"--pscan", "all", true},               {"--kv-split", "tiered", false},        {"--keep-gib", "64", false},
+    {"--pscan", "all", true},               {"--kv-split", "tiered", false},
     // image memory lent per request, and this Spark's helper that sets the media worker's and the front-end's limits (a leading ~/ is
     // $HOME); --no-leases and --memlimit-socket off turn them off, and a start with images then refuses
     {"--leases", nullptr, false},           {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock", false},

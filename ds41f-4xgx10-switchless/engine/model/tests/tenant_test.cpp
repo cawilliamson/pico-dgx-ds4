@@ -259,7 +259,7 @@ struct CoreRank {
     g.list_len = 140;
     g.max_ctx = 1 << 21;
     for (int s = 0; s < 8; ++s) g.unit_of[s] = s, g.slot_ctx[s] = 1 << 21;
-    g.image_bytes = 2916352, g.snap_bytes = 3u << 20, g.end_bytes = 5u << 20;
+    g.image_bytes = 2916352, g.snap_bytes = 2906112, g.end_bytes = 6074368;
     core = std::make_unique<model::detail::StoreCore>(g, dev, &alloc);
     core->test_rule = rule;
   }
@@ -900,7 +900,7 @@ int main() {
     g.list_len = 48;
     g.max_ctx = 262144;
     for (int s = 0; s < 4; ++s) g.unit_of[s] = s, g.slot_ctx[s] = 262144;
-    g.image_bytes = 2916352, g.snap_bytes = 3u << 20, g.end_bytes = 5u << 20;
+    g.image_bytes = 2916352, g.snap_bytes = 2906112, g.end_bytes = 6074368;
     model::detail::StoreCore core(g, dev, &alloc);
     model::detail::StoreCore::Outside o;
     o.groups = 8, o.cur_groups = 5, o.n0 = 7616;

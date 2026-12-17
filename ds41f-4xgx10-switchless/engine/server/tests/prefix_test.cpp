@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "../frames.h"
-#include "../ids_file.h"
 #include "../prefix.h"
 
 namespace {
@@ -336,45 +335,6 @@ int main() {
     std::swap(order.img[0], order.img[1]);
     check(refused(order, 100), "images out of order are refused");
   }
-  {  // the ids files the index names: written with their sum, looked at without reading the ids, swept except the kept ones
-    char tmpl[] = "/tmp/prefix_test.XXXXXX";
-    const std::string root = mkdtemp(tmpl) ? tmpl : "";
-    check(!root.empty(), "fixture: a scratch directory");
-    const std::string dir = root + "/ids";
-    std::string why;
-    check(idsfile::ensure_dir(dir, &why), "the ids directory is made");
-    uint64_t sum1 = 0, sum2 = 0, c = 0, s = 0;
-    const std::vector<int32_t> a = ids(5000), b = ids(70, 9);
-    check(idsfile::write(dir, 3, a, &why, &sum1) && idsfile::write(dir, 4, b, &why, &sum2) && sum1 != sum2, "two files written, each with its sum");
-    check(idsfile::peek(dir, 3, &c, &s, &why) && c == 5000 && s == sum1, "peek: the count and the sum without reading the ids");
-    std::vector<int32_t> back;
-    check(idsfile::read(dir, 3, &back, &why) && back == a, "and the ids read back are the written ones");
-    check(!idsfile::peek(dir, 99, &c, &s, &why) && why.empty(), "peek of a missing file: false, no message");
-    std::vector<int32_t> a2 = a;
-    a2.push_back(1);
-    uint64_t sum3 = 0;
-    check(idsfile::write(dir, 3, a2, &why, &sum3) && idsfile::peek(dir, 3, &c, &s, &why) && c == 5001 && s == sum3 && s != sum1,
-          "a longer history replaces the file: the index's old count and sum no longer match it");
-    {
-      FILE* f = fopen(idsfile::path(dir, 8).c_str(), "w");
-      if (f) fputs("not an ids file at all, of the wrong size", f), fclose(f);
-    }
-    check(!idsfile::peek(dir, 8, &c, &s, &why) && !why.empty(), "a file that is not an ids file is refused");
-    check(idsfile::sweep(dir, {{4, 0}}, &why) && exists(idsfile::path(dir, 4)) && !exists(idsfile::path(dir, 3)) && !exists(idsfile::path(dir, 8)),
-          "the sweep keeps the files of the kept conversations and removes the others");
-    check(idsfile::write(dir, 6, a, &why, &sum1, 77) && exists(idsfile::path(dir, 6, 77)) && idsfile::peek(dir, 6, &c, &s, &why, 77) && c == 5000,
-          "a file under a seq is <handle>.<seq>.ids and reads back");
-    check(idsfile::sweep(dir, {{4, 0}}, &why) && !exists(idsfile::path(dir, 6, 77)) && exists(idsfile::path(dir, 4)),
-          "the sweep removes a seq file the index does not name");
-    check(idsfile::write(dir, 6, a, &why, &sum1, 77) && idsfile::write(dir, 6, a, &why, &sum1, 78) && idsfile::sweep(dir, {{6, 78}}, &why) &&
-              !exists(idsfile::path(dir, 6, 77)) && exists(idsfile::path(dir, 6, 78)) && !exists(idsfile::path(dir, 4)),
-          "and keeps exactly the seq it names");
-    check(idsfile::prepare(dir, &why) && !exists(idsfile::path(dir, 6, 78)), "prepare still empties the directory");
-    idsfile::prepare(dir, &why);
-    rmdir(dir.c_str());
-    rmdir(root.c_str());
-  }
-
   // ---- the frames of the two protocol versions ----
   {
     auto submit = [&](uint32_t flags, size_t n_stop, size_t n_prompt, bool with_prefix_block, uint64_t epoch, uint32_t n_prefix) {
@@ -438,72 +398,6 @@ int main() {
       const std::vector<char> g = frames::done_frame(ver, d, nullptr, "bad");
       check(g.size() == 8 + 56 + 3, "a DONE of a request that did not run has no tail on either version");
     }
-  }
-
-  // ---- the ids files an index names are never changed ----
-  {
-    char tmpl[] = "/tmp/prefix_keep.XXXXXX";
-    const std::string root = mkdtemp(tmpl) ? tmpl : "";
-    check(!root.empty(), "fixture: a scratch directory");
-    const std::string dir = root + "/ids";
-    std::string why;
-    idsfile::ensure_dir(dir, &why);
-    struct Row {
-      int h;
-      uint64_t seq, sum, n;
-    };
-    // what the last index on disk names, and what loading it finds
-    std::vector<Row> index;
-    auto load_last = [&](const char* when) {
-      bool all = true;
-      for (const Row& r : index) {
-        uint64_t c = 0, sm = 0;
-        std::string w;
-        all = all && idsfile::peek(dir, r.h, &c, &sm, &w, r.seq) && c == r.n && sm == r.sum;
-      }
-      char b[160];
-      std::snprintf(b, sizeof b, "red: a crash %s: the last index finds every conversation it names with its count and sum", when);
-      check(all, b);
-    };
-    idsfile::Keeper k(dir, true, 1000);
-    idsfile::Keeper::Ref r1, r2, r3;
-    std::vector<int32_t> h1 = ids(3000), h2 = ids(500, 7), h3 = ids(80, 9);
-    check(k.put(1, h1, &r1, &why) && k.put(2, h2, &r2, &why) && k.put(3, h3, &r3, &why), "three conversations' ids written");
-    auto write_index = [&](const std::vector<Row>& rows) {
-      index = rows;
-      std::map<int, uint64_t> named;
-      for (const Row& r : rows) named[r.h] = r.seq;
-      k.committed(named);  // the index is on the disk
-    };
-    write_index({{1, r1.seq, r1.sum, 3000}, {2, r2.seq, r2.sum, 500}, {3, r3.seq, r3.sum, 80}});
-    load_last("right after an index");
-    h1.insert(h1.end(), 40, 31337);  // an append
-    idsfile::Keeper::Ref n1;
-    check(k.put(1, h1, &n1, &why), "conversation 1's history grew and its ids are written again");
-    load_last("after an append, before the next index");
-    std::vector<int32_t> rew = ids(500, 9000);  // a rewrite: other ids, another length
-    rew.resize(430);
-    idsfile::Keeper::Ref n2;
-    check(k.put(2, rew, &n2, &why), "conversation 2's history was rewritten and its ids are written again");
-    load_last("after a rewrite, before the next index");
-    k.drop(3);
-    load_last("after a conversation was freed, before the next index");
-    check(exists(idsfile::path(dir, 1, r1.seq)) && exists(idsfile::path(dir, 3, r3.seq)), "the files the last index names are still on the disk until the next index");
-    write_index({{1, n1.seq, n1.sum, 3040}, {2, n2.seq, n2.sum, 430}});
-    load_last("after the next index");
-    check(!exists(idsfile::path(dir, 1, r1.seq)) && !exists(idsfile::path(dir, 2, r2.seq)) && !exists(idsfile::path(dir, 3, r3.seq)) &&
-              exists(idsfile::path(dir, 1, n1.seq)) && exists(idsfile::path(dir, 2, n2.seq)),
-          "red: the files the new index does not name are removed after it is on the disk, the ones it names are there");
-    check(idsfile::sweep(dir, k.names(), &why) && k.count() == 2, "a start's sweep keeps what the loaded index names");
-    idsfile::Keeper free_run(dir, false, 5000);
-    idsfile::Keeper::Ref a, b;
-    check(free_run.put(9, h3, &a, &why) && free_run.put(9, h2, &b, &why) && !exists(idsfile::path(dir, 9, a.seq)) && exists(idsfile::path(dir, 9, b.seq)),
-          "red: with no index to protect a replaced file goes at once");
-    free_run.drop(9);
-    check(!exists(idsfile::path(dir, 9, b.seq)), "red: and a freed conversation's file with it");
-    idsfile::prepare(dir, &why);
-    rmdir(dir.c_str());
-    rmdir(root.c_str());
   }
 
   std::printf(fails ? "prefix_test FAILED (%d)\n" : "prefix_test passed\n", fails);

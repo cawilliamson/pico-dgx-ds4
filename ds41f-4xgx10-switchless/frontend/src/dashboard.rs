@@ -1117,7 +1117,7 @@ pub fn settings_json(s: Option<&EngineStats>) -> Value {
         Some(s) if s.il_share > 0 => json!({"on": s.il_on == 1, "whole_rows": s.il_whole_rows, "push_rows": s.il_push_rows,
                                             "gap_ms": s.il_gap_ms, "share": s.il_share, "burst_max_ms": s.il_burst_max_ms,
                                             "reading": s.il_reading, "queued": s.il_queued,
-                                            "ssd_gib": s.disk_cap_bytes >> 30, "ssd_choices": SSD_SIZES_GIB, "keep_days": s.keep_days,
+                                            "ssd_gib": (s.disk_cap_bytes + (1 << 29)) >> 30, "ssd_choices": SSD_SIZES_GIB, "keep_days": s.keep_days,
                                             "extend": s.extend == 1, "engram_mib": engram_mib(s),
                                             "lossy": s.lossy_want == 1, "lossy_pending": s.lossy_want != s.lossy}),
         _ => Value::Null,
@@ -2044,7 +2044,7 @@ mod tests {
         assert_eq!(out, r#"["7","1.08 K","1.47 B","-"]"#);
         let page = include_str!("dashboard.html");
         assert!(page.contains("`${countText(e.lookups)} rows total${going}`"), "the Engram rows are a count, not token positions");
-        assert!(page.contains("`${countText(cv.written)} saved to SSD`"));
+        assert!(page.contains("`${countText(((st.health || {}).live || {}).connections || 0)} running`"));
     }
 
     #[test]
@@ -2162,13 +2162,12 @@ mod tests {
     }
 
     #[test]
-    fn the_one_ssd_tile_is_per_spark_and_carries_the_held_tokens() {
-        // one SSD CACHE tile in the top row: the held cache in GiB a Spark as its value, the size a Spark beside it, the share full and
-        // the four Sparks together in the qualifier; the second row's SSD CACHE HELD tile is gone
+    fn the_one_ssd_tile_is_all_the_sparks_and_counts_the_conversations() {
+        // one SSD CACHE tile: the space taken of the whole cache on all the Sparks, and the conversations saved in it
         let page = include_str!("dashboard.html");
         assert!(!page.contains("store-ssd") && !page.contains("SSD CACHE HELD"));
         assert_eq!(page.matches("etile('ssd', 'SSD CACHE', ").count(), 1);
-        assert!(page.contains("ssd.set(gib(Number(t.stored_bytes)), `of ${whole.format(capGib)} GiB/Spark`, ssdQual(SPARKS, Number(t.stored_bytes)) + (lost > 0 ? ` · ${whole.format(lost)} lost` : ''),"));
+        assert!(page.contains("ssd.set(gib(SPARKS * Number(t.stored_bytes)), capAll >= 1024 ? `GiB of ${one.format(capAll / 1024)} TiB` : `of ${whole.format(capAll)} GiB`, ssdQual(saved) + (lost > 0 ? ` · ${whole.format(lost)} lost` : ''),"));
         assert!(page.contains("const state = sp.state === 'on' ? 'on' : sp.state === 'off' ? 'off' : String(sp.state);"), "one wording for the state");
         assert!(!page.contains("'Enabled'") && !page.contains("'Disabled'"));
         assert!(page.contains("ssd_gib: (v) => v + ' GiB a Spark'"), "the size setting says a Spark too");
@@ -2277,7 +2276,7 @@ mod tests {
         // every top-strip qualifier is short enough for one line at 1920 px (dash-tiles.mjs measures it with worst-case values)
         for t in ["no lookups, last minute", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
         assert!(!page.contains("t.set(whole.format(Number(e.size_mib))"));
-        assert!(page.contains("`of ${whole.format(capGib)} GiB/Spark`"), "the SSD tile says what it is of");
+        assert!(page.contains("`GiB of ${one.format(capAll / 1024)} TiB`"), "the SSD tile says what it is of");
     }
 
     #[test]
@@ -2307,7 +2306,7 @@ mod tests {
         has(".htile[data-tile=\"lossy\"] .v {"); has("t.el.dataset.tile = key;");
         has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
-        has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");
+        has("'CONVERSATIONS'"); has("connections || 0)} running`"); gone("saved to SSD`"); gone("on SSD only");
         gone("'SSD READ-BACKS'"); gone("'RESTORES'");
         has("'hit, 1 min'"); gone("'hit, last minute'"); gone("'MiB/Spark'"); gone("· ${pl(e.groups, 'group')}${going}");
         gone("'TOKEN IDS'"); gone("'SERVER IDS'");
@@ -2834,7 +2833,7 @@ mod tests {
         for gone in ["Copy drafts: ", "copyLine", "st.copy", "'TOKEN IDS'", "'SSD READ-BACKS'", "store-ids", "'restores'", "tok saved · wait", "partly on SSD", "'MiB on rank 0'"] {
             assert!(!page.contains(gone), "the page still has {gone}");
         }
-        for has in ["'CACHE HITS'", "'LONGEST PAUSE'", "saved to SSD", "Their token lists take", "JUMP THE QUEUE UP TO"] {
+        for has in ["'CACHE HITS'", "'LONGEST PAUSE'", "ssdQual(saved)", "Their token lists take", "JUMP THE QUEUE UP TO"] {
             assert!(page.contains(has), "the page lost {has}");
         }
         assert!(!page.contains("READ A 2ND PROMPT BESIDE UP TO"));
@@ -2938,7 +2937,7 @@ mod tests {
     #[test]
     fn the_conversations_tile_says_saved_and_the_tokens_lists_are_in_its_hover() {
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${countText(cv.written)} saved to SSD`"));
+        assert!(page.contains("`${countText(((st.health || {}).live || {}).connections || 0)} running`"));
         assert!(page.contains("each Spark keeps its quarter"));
         assert!(page.contains("a returning conversation takes it back at once, with no read"));
         assert!(page.contains("has a copy there, whether it is still in memory or not"), "the count is of copies, not of memory given up");
@@ -3106,15 +3105,15 @@ mod tests {
 
     #[test]
     fn the_ssd_qualifier_fits_one_line_at_its_longest_values() {
-        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\n{}\n{}",
-            page_line("const one ="), page_line("const none ="), page_line("const gib ="), page_line("const ssdQual ="),
-            "const G = 2 ** 30;\nconsole.log(JSON.stringify([ssdQual(4, 512 * G), ssdQual(4, 0), ssdQual(4, 2000 * G)]));");
+        let src = format!("const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }});\n{}\n{}\n{}\n{}",
+            page_function("countFmt"), page_function("countText"), page_line("const ssdQual ="),
+            "console.log(JSON.stringify([ssdQual(51), ssdQual(1), ssdQual(99999)]));");
         let Some(out) = node(&src) else { eprintln!("no node here: the qualifiers are checked where node runs"); return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let q = |i: usize| v[i].as_str().unwrap().to_string();
-        // SSD CACHE: no per cent (its value already reads of its size), the GiB the Sparks hold together
-        assert_eq!((q(0).as_str(), q(1).as_str(), q(2).as_str()), ("2,048.0 GiB on all 4", "0.0 GiB on all 4", "8,000.0 GiB on all 4"));
-        for i in 0..3 { assert!(q(i).chars().count() <= 31, "one line: {}", q(i)); assert!(!q(i).contains('%'), "no per cent: {}", q(i)); }
+        // SSD CACHE: the conversations saved, with no percentage
+        assert_eq!((q(0).as_str(), q(1).as_str()), ("51 conversations", "1 conversation"));
+        for i in 0..3 { assert!(q(i).chars().count() <= 24, "one line: {}", q(i)); assert!(!q(i).contains('%'), "no per cent: {}", q(i)); }
     }
 
     #[test]

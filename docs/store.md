@@ -117,7 +117,7 @@ dropped), a **governor** (the process sheds load when its reading passes the cap
 
 | Line | Cap | Setting | Held by |
 |---|---|---|---|
-| glibc heap | 1 GiB | | estimate: the engine caps glibc's arenas at 2 and trims after each checkpoint, which keeps the heap small but is not a byte limit |
+| glibc heap | 1 GiB | | estimate: the engine caps glibc's arenas at 2 and trims after a planned stop's writes, which keeps the heap small but is not a byte limit |
 | Engram cache still to grow | its size less what it holds | `--engram-cache-mib` | hard cap: the cache never holds more than its size; what it has still to grow is counted in the offer |
 | front-end process (rank 0) | 840 MiB (the default); 0 refuses a `--pool-free-gib` start | `--front-mib` (engine and `dsfront serve`) | governor: the front-end's own memory governor, read every 10 s; `dsfront serve --front-mib 0` is not watched |
 | image process outside the engine (every rank with the media worker, rank 0 with the container) | the media worker: its idle line, 128 MiB; the encoder container: 1,260 MiB | `--media-idle-mib`; `--encoder-mib` | hard cap: its container's memory limit. The worker's share of each image request is lent with that request's lease from tenant 2 and its limit raised to match, then given back ([media.md](media.md#the-memory-lend)) |
@@ -184,7 +184,7 @@ keep G free.
 | `--media-idle-mib N` | 128 | with `--leases` and `--memlimit-socket` (the helper): the media worker's line outside the store, its idle line (its share of an image request is lent with the request's lease) |
 | `--media-mib N` / `--encoder-mib N` | 2,048 / 1,260 | the image process's line outside the store: the encoder container's; the media worker's only when nothing lends it memory (with `--leases` and the helper, served, its line is `--media-idle-mib`, 128, and the rest is lent with each lease) |
 | `--frame-stage-mib N` | 400 | the largest request frame |
-| `--ids-host-mib N` | 1,024 | token ids kept in memory before idle conversations' ids go to files |
+| `--ids-host-mib N` | 1,024 | token ids kept in memory before the ids of idle conversations that are on the SSD leave it |
 | `--grow-ahead N` | 131,072 | the response horizon a request reserves |
 | `--snap-every N` | 1,024 | positions between window bookmarks |
 | `--engram-cache-mib`, `-max-mib`, `-min-mib` | 4,096; 16,384; the start size | the Engram tenant |

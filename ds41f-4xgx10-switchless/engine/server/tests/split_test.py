@@ -105,7 +105,7 @@ reach it proves nothing).
                    longest gap of a decoding neighbour at most the control window's + --gap-slack-ms (expected +0), and every run's end line
                    `split rides in the run: ... longest X ms` under the control window's median gap (one step; --step-ms is gone).
              b     the bytes: a conversation of --size made and left idle until the images are settled: spill_bytes_total rose by
-                   (lists + window bookmarks) x 786,432 + 1,572,864 on rank 0 (the units from split_wanted and the log's window snapshots), STATS
+                   (lists + window bookmarks) x 786,432 + 2,359,296 on rank 0 (the units from split_wanted and the log's window snapshots), STATS
                    image_waits_total 0, and no whole-image line in the log. Run once per mode (--kv-split off, tiered, max); the caller compares
                    the modes' bytes.
              q     the queue (a small pool, --kv-split-after-s 30 so that idle conversations stay plain): --fillers conversations of --size
@@ -617,12 +617,12 @@ def store_reads(text):
 
 BATCH_LINE = re.compile(r'^serve: batch of \d+: ', re.M)
 RIDE_END = re.compile(r'serve: split rides in the run: (\d+) rides, (\d+) imaged, (\d+) marked, longest ([0-9.]+) ms')
-IMAGE_BYTES, END_IMAGE_BYTES = 786432, 1572864
+IMAGE_BYTES, END_IMAGE_BYTES = 786432, 3 * 786432  # the end bookmark: three blocks with the draft module's windows (two without)
 
 
 def imager_expected_bytes(size, window_snaps, end=False):
     """What rank 0 writes for a conversation of `size` positions once it is imaged: its lists' pieces and window bookmarks at 786,432 B each, and, only
-    when `end`, the end bookmark's 1,572,864 B. The end bookmark is taken only when a line lets its conversation go into the store (serve.cpp persist_slot ->
+    when `end`, the end bookmark's three blocks (2,359,296 B; two blocks, 1,572,864 B, without the draft module's windows). The end bookmark is taken only when a line lets its conversation go into the store (serve.cpp persist_slot ->
     persist_ops -> kStSnapEnd -> end_take); a conversation still on its line has none."""
     return (split_wanted(size) + window_snaps) * IMAGE_BYTES + (END_IMAGE_BYTES if end else 0)
 

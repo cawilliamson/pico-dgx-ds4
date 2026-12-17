@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "model/store_trace.h"
+#include "model/tests/tmp_dirs.h"
 
 namespace st = model::store_trace;
 
@@ -121,9 +122,9 @@ void script(st::Writer& w, Fake& fk, const std::string& path0) {
   }
   st::evicted({4, 5});
   {
-    st::Scope sc(Kind::keep, &fk);
-    sc.arg_u("gen", 0xffffffff00000001ull);
-    st::answer("index_write", 1);
+    st::Scope sc(Kind::disk_resize, &fk);
+    sc.arg_u("bytes", 0xffffffff00000001ull);
+    st::answer("agree_min", 1);
     ++fk.v;
   }
   st::evicted({});
@@ -135,14 +136,7 @@ void script(st::Writer& w, Fake& fk, const std::string& path0) {
   }
 }
 
-std::string tmpdir() {
-  char t[] = "/tmp/store_trace_test.XXXXXX";
-  if (!mkdtemp(t)) {
-    std::perror("mkdtemp");
-    std::exit(2);
-  }
-  return t;
-}
+std::string tmpdir() { return tmpdirs::make("/tmp/store_trace_test.XXXXXX"); }
 
 }  // namespace
 
@@ -177,7 +171,7 @@ int main() {
   if (!ok) return 1;
   const std::string good = slurp(w.path());  // before any later start takes the same name
   check(t.records.size() == 9, "nine outermost entries make nine records (nested ones none), got " + std::to_string(t.records.size()));
-  const char* kinds[] = {"kept_check", "disk", "pin", "ensure", "slot_attach", "evict_step", "snap_buf", "keep", "alloc_grow"};
+  const char* kinds[] = {"kept_check", "disk", "pin", "ensure", "slot_attach", "evict_step", "snap_buf", "disk_resize", "alloc_grow"};
   for (size_t i = 0; i < t.records.size() && i < 9; ++i) {
     check(t.records[i].kind == kinds[i], std::string("record ") + std::to_string(i + 1) + " is " + kinds[i]);
     check(t.records[i].n == i + 1, "entries are numbered from 1 in order");
@@ -192,7 +186,7 @@ int main() {
   check(val(E(0), "run_id") == "18446744073709551615" && val(E(0), "max_age") == "86400.5", "a 64-bit id and a double");
   check(val(E(2), "pin") == "3,5" && val(E(2), "live") == "" && val(E(2), "last") == "9", "lists, the empty one too");
   check(val(E(3), "slot") == "2" && val(E(3), "upto") == "40000", "ensure's arguments");
-  check(val(E(7), "gen") == "18446744069414584321", "keep's 64-bit generation");
+  check(val(E(7), "bytes") == "18446744069414584321", "disk_resize's 64-bit size");
   {  // --perturb on a 64-bit id at the top of the range: another id of the same kind, never a signed overflow (-DPICO_OLD_RULES: fails)
     st::Trace tc = t;
     std::string what;
@@ -211,12 +205,12 @@ int main() {
     if (l.tag == 'D') d_lines.push_back(l.raw);
     if (l.tag == 'V') v_lines.push_back(l.raw);
   }
-  check(a_lines.size() == 6, "six answer lines (now, kept_gen, disk_open, agree_min, index_write, the stray one), got " + std::to_string(a_lines.size()));
+  check(a_lines.size() == 6, "six answer lines (now, kept_gen, disk_open, agree_min, agree_min, the stray one), got " + std::to_string(a_lines.size()));
   if (a_lines.size() == 6) {
     check(a_lines[0] == "A 1 now=1700000000" && a_lines[1] == "A 1 kept_gen=" + std::to_string(0x1234abcdull), "kept_check's answers: the clock, then the generation read at its end");
     check(a_lines[2] == "A 2 disk_open=68719476736", "disk's returned size");
     check(a_lines[3] == "A 5 agree_min=2147483647", "an answer taken in a nested entry belongs to the outermost");
-    check(a_lines[4] == "A 8 index_write=1", "the index write's result");
+    check(a_lines[4] == "A 8 agree_min=1", "the second agreement's result");
     check(a_lines[5] == "A 0 now=5", "an answer outside any entry is an A 0 line");
   }
   check(r_lines.size() == 4 && r_lines[0] == "R 4 40064" && r_lines[2] == "R 6 1" && r_lines[3] == "R 7 -1",
@@ -362,6 +356,18 @@ int main() {
     const size_t p = good.find("\nopen\n");
     refused(good.substr(0, p + 1), "no 'open' line", "held entries, no open");
   }
+  {  // the layout-free digest a tool adds to a D line: the line's last field, 16 hex digits
+    const size_t d3 = good.find("D 3 ");
+    const size_t nl = good.find('\n', d3);
+    st::Trace x;
+    std::string e;
+    check(st::parse(good.substr(0, nl) + " o=0123456789abcdef" + good.substr(nl), &x, &e), "a D line with o=: " + e);
+    refused(good.substr(0, nl) + " o=0123456789abcde" + good.substr(nl), "16 lower-case hex", "o= too short");
+    refused(good.substr(0, nl) + " o=0123456789ABCDEF" + good.substr(nl), "16 lower-case hex", "o= in capitals");
+    const size_t w = good.find(" w=", d3);
+    refused(good.substr(0, w) + " o=0123456789abcdef" + good.substr(w), "is not expected here", "o= before the line's own fields");
+    refused(good.substr(0, nl) + " o=0123456789abcdef o=0123456789abcdef" + good.substr(nl), "is not expected here", "o= twice");
+  }
   refused("pico-store-trace 2\n", "version 2", "another version");
   refused("hello\n", "not a store trace", "not a trace");
   {
@@ -385,9 +391,9 @@ int main() {
 
   // ---- the engine thread only: another thread entering the store ends the process
   {
+    const std::string d3 = tmpdir();  // made here, because the child ends by abort and would leave it
     const pid_t pid = fork();
     if (pid == 0) {
-      const std::string d3 = tmpdir();
       st::Writer w5(d3);
       st::g_w = &w5;
       Fake f5;

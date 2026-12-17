@@ -66,11 +66,9 @@
 //                the evicted spilled to a file of --disk-gib (default 32; 0: none) in --disk-dir (default the
 //                fleet file's RANK<r>_SPILL), prefill in
 //                chunks of --prefill-rows (default 8192 with CED, else 4096 as in the other modes),
-//                sampled decode. --keep-gib N: a planned stop (SIGTERM) keeps the sessions for the
-//                next start (docs/engine.md, "Kept sessions"): those in the file, and those in device
-//                memory, the most recently used first, up to N GiB written at the stop (default 0:
-//                nothing is kept), none unused for --keep-days (30; while serving too, a mop-up); --disk-tag T names the files
-//                rank<r>.T.spill and .index (rank 0's server.T.index), so that runs of another tag
+//                sampled decode. A planned stop (SIGTERM) writes every conversation to the file and the next start takes them
+//                back (docs/engine.md, "Kept sessions"); a conversation unused for --keep-days (30) is dropped (while serving too, as a mop-up); --keep-gib is
+//                accepted and ignored; --disk-tag T names the files rank<r>.T.spill, so that runs of another tag
 //                never touch them (the service's: service). --slots N: up to N requests decode
 //                together, a row each per step (one alone: with drafts). A request that comes while others decode
 //                pauses them and is prefilled; while more requests decode than there are slots they take turns by
@@ -111,6 +109,13 @@
 //                --kv-join-pieces J (64): the pieces one return command brings back;
 //                --kv-join-whole-ms M (250): a return estimated at most M ms (or with nobody decoding) goes back to back, above it the
 //                request's first units are its return's commands, each followed by the decoders' window (0: always units beside decoders).
+//                --cache-wipe: this start makes the cache file anew on all four ranks (a new file set) and says so in one line. It is for one start only: without it the next start keeps what
+//                was saved in between, whereas with it every start empties the cache.
+//                --ssd-reserve-pct P (5): the disk tier keeps P percent of its blocks free (at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first frees the least recently used
+//                conversation, so a block that was freed is written over only after a whole reserve of newer writes (0 means none).
+//                --ssd-sync-ms N (5000): the disk tier's file is made durable (fdatasync, on a thread of its own, holding no lock) every N ms when anything was written
+//                since the last (0 means never); --ssd-sync-mib M (1024) syncs at once when M MiB were written since the last (0 means no bound; at most half the
+//                free-block reserve, so a small file syncs more often).
 //                --ssd-flush-s S (30): the least time between two checkpoints while nothing runs and the store's images changed; without the imager also the
 //                idle age at which a conversation's pieces are written to the disk tier (0: none; with the imager, which writes in the background, none).
 //                --window-idle-s S: with --max-ctx past 1,048,576 the graphs and score buffers of factors 32 and 64 are made when a
@@ -217,6 +222,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <functional>
 #include <map>
 #include <memory>
@@ -246,18 +252,18 @@
 #include "model/spec.h"
 #include "model/state.h"
 #include "model/pool_rules.h"
+#include "server/split_pace.h"
 #include "model/row_attn_rule.h"
 #include "server/bounds.h"
 #include "server/node_stats.h"
 #include "server/start_vote.h"
 #include "server/cmd.h"
 #include "server/golden.h"
-#include "server/ids_file.h"
 #include "server/served.h"
 #include "server/pull.h"
 #include "server/lease.h"
 #include "server/memlimit_client.h"
-#include "server/kept_id.h"
+#include "model/start_rule.h"
 #include "common/last_words.h"
 #include "server/serve.h"
 #include "vision/vit_device.h"
@@ -452,7 +458,8 @@ struct Args {
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
   bool extend = true;  // serve: --extend on|off (Extend context)
-  double keep_gib = 0, keep_days = 30;  // kept sessions: written at a planned stop, at most; their age
+  double keep_gib = 0, keep_days = 30;  // --keep-gib is accepted and ignored (the cache file is always kept whole); --keep-days is the age past which an idle conversation is dropped while serving
+  bool keep_gib_given = false;
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;
   int copy_mib = 512;  // --copy-mib N: copy drafting's arena a rank (model::Options::copy_mib; used only with DSGB10_COPY)
@@ -466,6 +473,10 @@ struct Args {
   int wait_bound_ms = 2000;  // serve: the turn rule's bound: the longest a request goes without a token while others decode (0: no turns)
   int grow_ahead = 131072;  // serve: positions of response a reservation reaches past where it is
   int ssd_flush_s = 30;     // serve: seconds between checkpoints while idle; without the imager also the idle age for writing a conversation's pieces
+  int ssd_reserve_pct = 5;  // serve: the disk tier keeps this share of its blocks free (at least 2,048 blocks): a take that would leave fewer first frees the oldest conversation; rank 0's value applies to every rank
+  bool cache_wipe = false;  // serve: make the cache file anew on all four ranks at this start (a new file set); the option is to be removed after one start
+  int ssd_sync_ms = 5000;   // serve: the disk tier's file is synced every this many ms when anything was written (0 means never)
+  int ssd_sync_mib = 1024;  // serve: or as soon as this many MiB have been written since the last sync (0 means no bound)
   bool kv_split = false;    // serve: --kv-split tiered|max: a stored conversation is split into quarter slots (docs/engine.md)
   int kv_split_mode = 0;    // splitpace::Mode
   double kv_split_after_s = 0;  // --kv-split-after-s: the idle age before a conversation is imaged (default 0, every mode)
@@ -607,7 +618,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
-    else if (s == "--keep-gib") a.keep_gib = std::atof(val().c_str());
+    else if (s == "--keep-gib") a.keep_gib = std::atof(val().c_str()), a.keep_gib_given = true;
     else if (s == "--keep-days") a.keep_days = std::atof(val().c_str());
     else if (s == "--extend") {
       const std::string v = val();
@@ -629,6 +640,10 @@ Args parse(int argc, char** argv) {
     else if (s == "--wait-bound-ms") a.wait_bound_ms = std::atoi(val().c_str());
     else if (s == "--grow-ahead") a.grow_ahead = std::atoi(val().c_str());
     else if (s == "--ssd-flush-s") a.ssd_flush_s = std::atoi(val().c_str());
+    else if (s == "--cache-wipe") a.cache_wipe = true;
+    else if (s == "--ssd-reserve-pct") a.ssd_reserve_pct = std::atoi(val().c_str());
+    else if (s == "--ssd-sync-ms") a.ssd_sync_ms = std::atoi(val().c_str());
+    else if (s == "--ssd-sync-mib") a.ssd_sync_mib = std::atoi(val().c_str());
     else if (s == "--kv-split") {
       const std::string v = val();
       if (v != "off" && v != "tiered" && v != "max" && v != "cache") refuse_start("--kv-split is off, tiered or max, not %s", v.c_str());
@@ -644,7 +659,13 @@ Args parse(int argc, char** argv) {
       if (v != "off" && v != "ext" && v != "all") refuse_start("--pscan is off, ext or all, not %s", v.c_str());
       a.pscan = v == "off" ? model::PScan::Off : v == "ext" ? model::PScan::Ext : model::PScan::All;
     }
-    else if (s == "--kv-split-budget") a.kv_split_budget = std::max(2, std::atoi(val().c_str()));  // at least an end bookmark (2 units, split_pace.h kEndUnits): with 1 it never fits and the imager rides empty
+    else if (s == "--kv-split-budget") {  // must be at least an end bookmark (split_pace.h kEndUnits blocks): under that it never fits and a conversation's end marker is never written
+      const int v = std::atoi(val().c_str());
+      a.kv_split_budget = std::max(splitpace::kEndUnits, v);
+      if (a.kv_split_budget != v)
+        std::printf("serve: --kv-split-budget %d raised to %d: the end marker of a conversation is %d blocks of the disk tier (two without the draft module's windows)\n", v,
+                    a.kv_split_budget, splitpace::kEndUnits);
+    }
     else if (s == "--kv-join-pieces") a.kv_join_pieces = std::max(1, std::atoi(val().c_str()));
     else if (s == "--kv-join-whole-ms") a.kv_join_whole_ms = std::max(0, std::atoi(val().c_str()));
     else if (s == "--window-idle-s") a.window_idle_s = std::atoi(val().c_str());
@@ -814,41 +835,6 @@ Args parse(int argc, char** argv) {
   return a;
 }
 
-// What a kept session's state depends on besides the store's layout (state.cu checks that): this
-// binary's bytes, the weights' and the Engram files' paths, sizes and times, the options that change
-// what a request computes and the image encoder's set (kept_id.h). A start whose id differs from the
-// stop's starts clean (a new build does).
-uint64_t run_id(const Args& a, uint64_t vision_set) {
-  uint64_t h = keepfile::fnv("dsgb10 kept sessions", 20);
-  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) die("run id: /proc/self/exe: %s", std::strerror(errno));
-  std::vector<uint8_t> buf(1 << 20);
-  for (ssize_t r; (r = read(fd, buf.data(), buf.size())) > 0;) h = keepfile::fnv(buf.data(), (size_t)r, h);
-  close(fd);
-  auto file = [&](const std::string& f) {
-    struct stat s{};
-    const int64_t v[3] = {stat(f.c_str(), &s) == 0 ? (int64_t)s.st_size : -1, (int64_t)s.st_mtim.tv_sec,
-                          (int64_t)s.st_mtim.tv_nsec};
-    h = keepfile::fnv(f.data(), f.size(), h);
-    h = keepfile::fnv(v, sizeof v, h);
-  };
-  file(a.weights);
-  if (!a.draft_weights.empty()) file(a.draft_weights);
-  if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
-  // --ablit: the abliteration file's bytes, as an ablit session's state depends on them; not its time,
-  // which every start's copy to the workers renews
-  if (!a.ablit.empty()) {
-    const int af = open(a.ablit.c_str(), O_RDONLY | O_CLOEXEC);
-    if (af < 0) die("run id: %s: %s", a.ablit.c_str(), std::strerror(errno));
-    for (ssize_t r; (r = read(af, buf.data(), buf.size())) > 0;) h = keepfile::fnv(buf.data(), (size_t)r, h);
-    close(af);
-  }
-  const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
-                       a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8,
-                       !a.ablit.empty()};
-  return keptid::fold(h, o, sizeof o / sizeof o[0], vision_set);
-}
-
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
 size_t mem_available() {
   FILE* f = std::fopen("/proc/meminfo", "r");
@@ -938,6 +924,7 @@ int main(int argc, char** argv) {
   mo.pool_one_line = a.mode == "serve";  // it grows to the chosen size before serving (step 6)
   mo.kv_split = a.mode == "serve" && a.kv_split;
 #ifndef PICO_OLD_RULES
+  mo.ssd_sync_ms = a.ssd_sync_ms, mo.ssd_sync_mib = a.ssd_sync_mib, mo.ssd_reserve_pct = a.ssd_reserve_pct;
   mo.imager = a.mode == "serve" && a.disk_gib > 0;  // every write to the disk tier is each Spark's own quarter, in the background (every mode)
 #endif
   mo.kv_split_mode = a.kv_split_mode;
@@ -1229,42 +1216,59 @@ int main(int argc, char** argv) {
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
     // free space less 32 GiB (its own file counted as free), at most --disk-gib; every rank takes the
-    // smallest offer (under 1 GiB: none). Kept sessions: when every rank's index of an earlier planned
-    // stop checks out (state_kept_check) with the same generation, and its file fits every offer, every
-    // rank opens that file as it is; anything else starts clean and removes the kept files, as does
-    // --keep-gib 0 (nothing kept, nothing taken back).
+    // smallest offer (under 1 GiB means none). Kept sessions: when every rank's file checks out (state_kept_check:
+    // header, sizes, version numbers, file set) and fits every offer, every rank opens it as it is and the start's
+    // scan takes the conversations back; anything else starts clean (--cache-wipe too).
     const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);
     if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
     if (disk) {
       const uint64_t fr = spill_free(disk_dir, disk_base), margin = 32ull << 30;
       size_t kbytes = 0;
       std::string why;
-      const double tk0 = now_s();
-      const uint64_t id = run_id(a, vision ? vision->digest() : 0);
       const double tk1 = now_s();
-      const uint64_t gen = a.keep_gib > 0 ? m.state_kept_check(disk_base, id, a.keep_days * 86400, &kbytes, &why) : 0;
+      uint64_t ident = 0;  // what the four files must agree on besides the size: the file set and the three version numbers
+      if (a.keep_gib_given && a.rank == 0) std::printf("serve: --keep-gib %g is ignored: the cache file is always kept, whole (remove the option)\n", a.keep_gib);
+      if (a.cache_wipe)
+        std::printf("rank %d: --cache-wipe: the cache file is made anew on all four ranks, with a new file set, and what it held is gone; remove the option after this start\n", a.rank);
+      const uint64_t fit = !a.cache_wipe ? m.state_kept_check(disk_base, &kbytes, &why, &ident) : 0;
       const double tk2 = now_s();
       if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
-      const uint64_t mine[3] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), gen,
-                                kbytes};
-      uint64_t all[4][3];
+      std::random_device rd;  // the file set of a new file: rank 0's number, used in all four files
+      const uint64_t drawn = ((uint64_t)rd() << 32 | rd()) | 1;
+      const uint64_t mine[6] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct)};
+      uint64_t all[4][6];
       ring.allgather_host(mine, all, sizeof mine, comm::kCallMain0 + 3);
-      uint64_t bytes = mine[0];
-      bool reuse = gen != 0;
-      for (const auto& x : all) bytes = std::min(bytes, x[0]), reuse = reuse && x[1] == gen && x[2] == kbytes;
-      reuse = reuse && kbytes <= bytes;
-      if (reuse) bytes = kbytes;
-      if (bytes >= (1ull << 30)) m.state_disk(disk_base, bytes, 512ull << 20, reuse, id);
+      model::startrule::Check checks[4];
+      for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3]};
+      const model::startrule::Decision decision = model::startrule::decide(checks);
+      const bool reuse = decision.reuse;
+      const uint64_t bytes = decision.bytes;
+      if (bytes >= (1ull << 30)) {
+        m.state_set_reserve((int)all[0][5]);  // rank 0's setting, so that the four ranks free the same conversations
+        m.state_disk(disk_base, bytes, 512ull << 20, reuse, all[0][4]);
+      }
       std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
                   "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
                   m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
                   all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
       if (a.rank == 0)
-        std::printf("kept sessions: %s (generations of ranks 0-3: %016llx %016llx %016llx %016llx; the run id %016llx "
-                    "in %.1f ms, this rank's index checked in %.1f ms)\n",
-                    reuse && m.state_disk_capacity() ? "the files of the last planned stop are reused" : "none, a clean start",
-                    (unsigned long long)all[0][1], (unsigned long long)all[1][1], (unsigned long long)all[2][1],
-                    (unsigned long long)all[3][1], (unsigned long long)id, 1e3 * (tk1 - tk0), 1e3 * (tk2 - tk1));
+        std::printf("kept sessions: %s (every rank's file fit to reuse: %llu %llu %llu %llu; this rank's file's header checked in %.1f ms)\n",
+                    reuse && m.state_disk_capacity() ? "the cache files of the last run are reused" : "none, new cache files",
+                    (unsigned long long)all[0][1], (unsigned long long)all[1][1], (unsigned long long)all[2][1], (unsigned long long)all[3][1], 1e3 * (tk2 - tk1));
+    }
+    if (a.rank == 0) {  // what an earlier engine left beside the cache file and nothing reads: the server's index and the ids files' directory
+      std::error_code ec;
+      std::filesystem::remove(disk_dir + "/server" + disk_tag + ".index", ec);
+      std::filesystem::remove(disk_dir + "/server" + disk_tag + ".index.new", ec);
+      const std::string dir = disk_dir + "/ids" + disk_tag;
+      std::error_code e2;
+      if (std::filesystem::is_directory(dir, e2)) {
+        for (const auto& f : std::filesystem::directory_iterator(dir, e2)) {
+          const std::string n = f.path().filename().string();
+          if (n.size() > 4 && (n.compare(n.size() - 4, 4, ".ids") == 0 || (n.size() > 8 && n.compare(n.size() - 8, 8, ".ids.new") == 0))) std::filesystem::remove(f.path(), e2);
+        }
+        std::filesystem::remove(dir, e2);  // only when empty
+      }
     }
     if (!m.state_disk_capacity()) {  // no disk tier: nothing kept stays
       std::error_code ec;
@@ -1577,15 +1581,11 @@ int main(int argc, char** argv) {
     if (a.exact) so.interleave.on = false;  // --exact reads every prompt whole
     if (so.interleave.whole_rows < std::max(a.prefill_rows, a.prefill_rows_max)) so.interleave.whole_rows = std::max(a.prefill_rows, a.prefill_rows_max);
     so.snap_thin = !a.snap_all;
-    so.keep_index = disk_dir + "/server" + disk_tag + ".index";
-    so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
     so.frame_stage_bytes = (uint64_t)a.frame_stage_mib << 20;
     so.max_image_rows = (uint64_t)a.max_image_rows;
     so.pull_timeout_s = a.pull_timeout_s;
     so.leases = a.leases && vision != nullptr, so.lease_max_bytes = (uint64_t)a.lease_max_mib << 20;
-    so.ids_dir = disk_dir.empty() ? "" : idsfile::dir_for(disk_dir, disk_tag);
-    so.ids_tag = disk_tag;
     so.ids_host_bytes = (uint64_t)a.ids_host_mib << 20;
     so.store_numbers = store_numbers;
     so.extend = a.extend;

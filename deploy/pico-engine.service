@@ -12,7 +12,7 @@ Type=exec
 WorkingDirectory=%h/dsgb10
 EnvironmentFile=%h/dsgb10/pico.env
 ExecStartPre=%h/dsgb10/bin/pico-ctl.sh prepare
-ExecStart=%h/dsgb10/bin/dsgb10_rank --rank 0 --mode serve --socket %h/dsgb10/run/engine.sock --disk-tag service --keep-gib ${KEEP_GIB} $ENGINE_ARGS
+ExecStart=%h/dsgb10/bin/dsgb10_rank --rank 0 --mode serve --socket %h/dsgb10/run/engine.sock --disk-tag service $ENGINE_ARGS
 # wait for rank 0's socket, then clear the restart delay
 ExecStartPost=%h/dsgb10/bin/pico-ctl.sh ready
 ExecStartPost=/usr/bin/systemctl --user reset-failed pico-engine.service

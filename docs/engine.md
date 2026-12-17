@@ -7,7 +7,7 @@ Contents: [Start-up](#start-up), [Sessions and the store](#sessions-and-the-stor
 forks, admission and memory given back, the disk tier, the split cache), [Long prompts](#long-prompts),
 [Context past 1M](#context-past-1m-a-yarn-factor-per-request), [The decode index scan split over the ranks](#the-decode-index-scan-split-over-the-ranks---pscan),
 [The Engram row cache in the display reservation](#the-engram-row-cache-in-the-display-reservation),
-[Kept sessions and crash checkpoints](#kept-sessions-and-crash-checkpoints), [Formats](#formats), [Tests](#tests).
+[The cache file across restarts and crashes](#the-cache-file-across-restarts-and-crashes), [Formats](#formats), [Tests](#tests).
 
 The whole memory account (what lives in the store, how its size is chosen, its tenants, what stays free) is
 [store.md](store.md); the SSD side of the cache is [split.md](split.md). The served settings are
@@ -172,12 +172,12 @@ is freed on a timer; memory goes back when a consumer asks.
 
 Every piece of a conversation, a cache entry (one chunk's four slices) or a bookmark, can have an image in the disk tier's
 file (unless `--disk-gib 0`). Each rank writes its own to its own disk: `rank<r>.spill` in `--disk-dir`, by default the fleet
-file's `RANK<r>_SPILL`. The file's mechanism (one file a rank, `O_DIRECT`, pinned staging and a writer thread, kept across a
-planned stop) is pico-dgx-ds4's; what changed is what it stores and when:
+file's `RANK<r>_SPILL`. The file's mechanism (one file a rank, `O_DIRECT`, pinned staging and a writer thread, kept when the engine
+stops) is pico-dgx-ds4's; what changed is what it stores and when:
 
 - **An image is written once while its content holds.** A turn's save writes every full entry (a chunk whose 8,192 entries
-  are all written) and the window bookmarks below it that have none; a conversation idle for `--ssd-flush-s` (30 s) gets the
-  rest written: its tail entry and its end bookmark. Eviction writes a piece only when it has no image. A read-back keeps the
+  are all written) and the window bookmarks below it that have none; a conversation on an idle line is saved to the store at most every
+  `--ssd-flush-s` (30 s) while nothing runs, which gets the rest written: its tail entry and its end bookmark. Eviction writes a piece only when it has no image. A read-back keeps the
   image, so a conversation squeezed out again writes nothing it wrote before. The holders of a shared chunk share its image. An
   image goes stale only where the conversation writes again: a cut, a drop and a cold start clear the images from the cut on,
   a turn's save clears the image of an entry it wrote into, and a bookmark taken again drops its image.
@@ -191,13 +191,17 @@ planned stop) is pico-dgx-ds4's; what changed is what it stores and when:
   restart: cache entries from the first position, then the end bookmark, then window bookmarks from the latest, as far as the
   pool has room (a conversation is cut to below the first piece that finds none), each image checked against its checksum (a
   piece that comes back different cuts the conversation to below it).
-- **Its room** is a pool of 64 KiB blocks; every rank runs the same operations on it, so every image lands at the same
-  offsets. When it is full, the least recently used conversations give up their images first (one that needs them is dropped:
+- **Its room** is a row of blocks of 786,432 B (a quarter image's size; a file's last, shorter part is not used); an image is one block,
+  or a few that need not lie side by side (the end bookmark's two). The free blocks are a queue: the one freed longest ago is taken first, so a block
+  just freed is the last to be written over. Every rank runs the same operations on it, so every image lands at the same offsets. The tier keeps 5 % of its blocks free (`--ssd-reserve-pct`; at least 2,048 blocks, at most a quarter of the file): a take that would leave fewer first gives up the least recently used conversation, except while a decoding run is going, which takes from the reserve instead. When it is full, the least recently used conversations give up their images first (one that needs them is dropped:
   `state: session … dropped from the disk tier`; a conversation that stays in memory only loses its copies); a piece is cut only when
   no conversation can give file space up. Every cut, every conversation freed and every copy given up is counted in STATS
   (`tier_*`, [protocol.md](protocol.md)) and said by rank 0's server as one line, `serve: SSD tier, since the start: …`, when the totals
   changed, at most once a minute, between two commands (never between two decode steps). Writes go through one gather buffer into the pinned staging; reads through
-  two 8 MiB pinned buffers, after the writes queued before them.
+  two 8 MiB pinned buffers, after the writes queued before them. A read-back reads a batch of up to eight blocks with four reads in flight.
+- **The cache file stays.** It is synced by a thread of its own, never by the engine's: every `--ssd-sync-ms` (5,000) when anything was written, or sooner past
+  `--ssd-sync-mib` (1,024) MiB. `serve: SSD syncs: …` says once a minute how many were made, how long they took, how long the oldest write not yet synced has
+  waited and how long the oldest finished conversation waited for its copy; `serve: SSD reserve: …` says how often the reserve gave up a conversation early.
 - **Size and expiry while serving.** The dashboard's SSD CACHE SIZE (`CONFIG` `ssd_gib`) makes the limit smaller inside the
   file made at start, or back up to it, applied when no request is in flight or paused: a smaller one gives up the images past
   the new end, every rank alike. A conversation unused for `--keep-days` (30; FORGET UNUSED AFTER, `CONFIG` `keep_days`) is
@@ -342,29 +346,30 @@ Measured on the four Sparks through rank 0's socket, freshly started, one conver
 the host kept in both; prompts of 24K, 1M, 2M and 4M processed and decoded within 0.6 % of the `off` run; outputs bit-equal
 (`server/tests/engram_vram_test.py`).
 
-## Kept sessions and crash checkpoints
+## The cache file across restarts and crashes
 
-A planned stop keeps the sessions for the next start of the same build, as pico-dgx-ds4 does
-([Kept sessions](../ds41f-4xgx10-switchless/docs/engine.md#kept-sessions)). This engine also comes back from a crash.
+The disk tier's file is the cache: nothing else is written for it. It stays when the engine stops, and the next start takes its conversations from
+it ([Kept sessions](../ds41f-4xgx10-switchless/docs/engine.md#kept-sessions) describes the stop and the start). A restart, a crash and a new engine build
+all keep them.
 
-**Checkpoints while serving.** When nothing runs, the disk tier's images changed since the last checkpoint, and `--ssd-flush-s`
-(30 s) has passed since it, rank 0's server saves every idle line's conversation as a planned stop does (its caches to its
-history's end and its end bookmark; the line keeps it) and writes its pieces, then sends `kStCheckpoint` with a new generation:
-every rank waits for its writes, `fdatasync`s its file and writes its index, naming every conversation as far as its pieces
-from position 0 on have images; then the server writes the histories of those conversations with the same generation (`serve:
-checkpoint: …`). A turn's full entries are written at its end and an idle conversation's tail and end bookmark after
-`--ssd-flush-s`, so a checkpoint holds every conversation idle that long whole. An image the latest index names keeps its file
-space until the next index is durable, so no write lands where an index on disk points. A crash comes back to the last
-checkpoint as to a planned stop: a conversation that went on after it restarts at its checkpointed position, and the turn since
-is read again from the history the client sends. The indexes stay after a start: they are the latest checkpoint until the next.
+**What a start reads.** Each rank checks its file's header and the four agree to reuse their files; each rank scans its heads; the four choose, for each
+conversation, the newest marker that is whole in every file ([split.md](split.md#formats)). The server makes its sessions of the part rank 0's record
+carries; a conversation's token ids are read from its list-3 pieces when a request uses it, each zone checked against its head's sum. The ids leave the
+server's memory (`--ids-host-mib`) only for a conversation that is wholly out of the store's memory and whose pieces hold them all. A block that comes
+back different from its checksum (`state: session …: ERROR: … differ from what was written`) cuts its conversation below it on every rank alike: each
+rank's first bad position is shared and every rank cuts at the smallest, so no turn continues from a wrong state.
 
-**What the indexes hold.** The server's index, `server.<tag>.index`, names each session's id, its restart ranges, when it was
-last used, its epoch and the history size its last DONE reported, and the count and sum of its ids file
-(`<disk-dir>/ids/<handle>.<seq>.ids`: the token ids live in that file, not in the index). A file an index names is never
-changed: every write of a conversation's ids is a new file. A file no index names goes when its conversation writes a newer one
-or is freed; the file the last index names goes once the next index is on the disk. A file written or read back 40 s ago or longer is taken
-out of the page cache once the kernel has written it (it is read once, when its conversation comes back); a few files a request's
-end and an idle moment, never on a request's way in.
+**What a crash loses.** What was not yet written and synced. The file is synced by its own thread every `--ssd-sync-ms` (5,000) or past `--ssd-sync-mib`
+(1,024) MiB. While nothing runs, at most every `--ssd-flush-s` (30 s), the server saves the conversation on each idle line (its caches to its history's end
+and its end bookmark; the line keeps it) so the imager writes it; a conversation that went on after its last write restarts at the position written, and
+the turn since is read again from the history the client sends. A freed block is the last in the queue to be written over, and the reserve (`--ssd-reserve-pct`)
+keeps a share of the blocks free, so what a conversation held stays readable as long as possible.
+
+**What drops conversations.** One of the file's three version numbers (`engine/model/cache_versions.h`) raised: the cache format or the model-results
+number makes new files; the image encoder's drops the conversations that hold images and keeps the text ones. `--cache-wipe`, for one start. A conversation
+unused for `--keep-days`. A full file: the oldest first. A file whose header is damaged, whose size or file set differs between the ranks, or that is
+larger than this start's `--disk-gib` or free space allows. Nothing looks at the engine binary, the weights or the other options: after another checkpoint
+or abliteration file start once with `--cache-wipe`.
 
 **The front-end's table.** dsfront saves its session table while serving and at its own stop (`--table-file`;
 `run/front.table` under the units): each session's cut points, with no text and no ids
@@ -372,19 +377,11 @@ end and an idle moment, never on a request's way in.
 the same session. It saves when the table has changed, at most every `--table-save-s` seconds (30; 0: only at the stop), whole
 or not at all (a temporary file, synced, renamed over it, the directory synced), off the request path.
 
-**What starts clean.** A new build (the run id hashes the binary, the weights' and Engram files' paths, sizes and times, the
-options that change what a request computes, and with `--ablit` the abliteration file's bytes); a crash before the run's first
-checkpoint or between the ranks' indexes and the server's (the generations differ); a stop that failed partway; a damaged or
-foreign file, or one older than `--keep-days` (30); `--keep-gib 0`. A block that comes back different from its checksum
-(`state: session …: ERROR: … differ from what was written`) cuts its conversation below it on every rank alike: each rank's
-first bad position is shared and every rank cuts at the smallest, so no turn continues from a wrong state.
-
 ## Formats
 
 | File | Format | Another version |
 |---|---|---|
-| each rank's kept index on its disk tier | `DSGB10K5`: a factor (16, 32 or 64) per session, every image a rank's quarter image with a trailer (a cache entry's or a window bookmark's slice 786,432 B, the end bookmark's 1,572,864 B) | an index of another layout (`DSGB10K3`, `DSGB10K4`) is not read: the engine starts clean and says so, once; the index write is agreed by the four ranks (all adopt or none) |
-| rank 0's server index | `DSGB10S3`: factor and owning conversation, the epoch and the ids file's count and sum per session | another version is refused the same way; a session whose factor the ranks' store does not confirm, or whose window exceeds `--max-ctx`, is dropped at load |
+| each rank's cache file (the disk tier) | block 0 is the file's header (two copies, generation and check, the block sizes, the file set, the rank, three version numbers); every other block is a data area and a zone of 14 pages, the first of them the block's head ([split.md](split.md#formats)) | a header with no good copy, other sizes, another rank, or another cache-format or model-results number: all four ranks make new files; another image-encoder number: the conversations that hold images go |
 | the front-end's session table | `DSFT0004`: per session its cuts (bytes of text, ids, hash), its index keys, the engine's epoch and history size, a factor word; no text and no ids | `DSFT0003`, `DSFT0002` and `DSFT0001` are read once and become cuts, with no epoch (the first request carries its whole prompt); a factor other than 16, 32 or 64 refuses the load |
 
 Images of the disk tier carry no factor: they are named by their session. `HELLO`'s `max_context` is the engine's `--max-ctx`,

@@ -18,10 +18,10 @@ with STATS quarter_slots > 0) is gone: its premise cannot be reached by any star
 before the only kStSplit); the imager is on whenever --disk-gib > 0 (server/main.cpp mo.imager), and with --disk-gib 0 there is no
 file to write a slot's image to (store_core.cpp slot_image returns without a disk tier; a tier cannot be added live: lend_pace.h
 ssd_pending_after keeps nothing for a start without one). --kv-split cache is max today (server/main.cpp). The property it stood for,
-every write to the disk tier is whole quarter images (a list piece and a window bookmark 786,432 B, the end bookmark 1,572,864 B,
+every write to the disk tier is whole quarter images (a list piece and a window bookmark 786,432 B, the end bookmark 2,359,296 B,
 no whole image), now holds in every mode with a disk tier and is proved by split_test.py --arm imager --event b (spill_bytes_total
 equal to lists + window bookmarks x 786,432, run once per --kv-split off / tiered / max) and on the host by store_core_test.cpp's
-"imager: the bytes a rank writes ... units x 786,432 + the end's 1,572,864, no whole image" rows.
+"imager: the bytes a rank writes ... units x 786,432 + the end's 2,359,296, no whole image" rows.
 """
 import argparse
 import os
@@ -80,8 +80,8 @@ def main():
     ref = e.run(A, P, max_new=12, n_top=1)
     s1 = stats(e)
     img = s1['number_bytes']
-    check(s1['spills_total'] > s0['spills_total'] and s1['spill_bytes_total'] - s0['spill_bytes_total'] >= 8 * img and s1['conv_on_disk'] == 0,
-          'A\'s turn wrote %d images (%.1f MiB) with no conversation on the disk' % (
+    check(s1['spills_total'] > s0['spills_total'] and s1['spill_bytes_total'] - s0['spill_bytes_total'] >= 8 * img and s1['conv_on_disk'] <= s0['conv_on_disk'],
+          'A\'s turn wrote %d images (%.1f MiB) and gave no conversation\'s memory up' % (
               s1['spills_total'] - s0['spills_total'], (s1['spill_bytes_total'] - s0['spill_bytes_total']) / 2 ** 20))
 
     def squeeze(round_):
@@ -127,9 +127,9 @@ def main():
         time.sleep(1.5)
         return stats(e)['disk_cap_bytes']
     small = config(1)
-    back = config(cap0 >> 30)
+    back = config((cap0 + (1 << 30) - 1) >> 30)  # the tier consists of whole 768 KiB blocks, so it is a little under its GiB
     o = e.run(S0 + 900, T[200000:202000], max_new=4)
-    check(small == 1 << 30 and back == cap0 and not o['error'],
+    check(abs(small - (1 << 30)) < 786432 and abs(back - cap0) < 786432 and not o['error'],
           'the disk tier %.1f GiB -> 1 GiB (%.1f) -> back to %.1f GiB; a request after it: %d tokens' % (
               cap0 / 2 ** 30, small / 2 ** 30, back / 2 ** 30, len(o['ids'])))
     e.release(S0 + 900)

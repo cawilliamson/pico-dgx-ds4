@@ -1,6 +1,6 @@
 // The session store's bookkeeping, as one host class (docs/engine.md "The chunk pool", "Kept sessions"): which chunk number
 // each conversation's cache entries and bookmarks hold, who shares which, the reservations, the line each conversation is on,
-// the disk tier's images and their file space, the order eviction takes pieces in, and the kept index. No CUDA header is
+// the disk tier's images and their file space, the order in which eviction takes pieces, and the start's scan. No CUDA header is
 // included below this one: everything the device does in the middle of an operation is a call on StoreDev, which the engine
 // implements (state.cu) and the host tests fake (tests/store_fake.h).
 //
@@ -26,21 +26,25 @@
 #include <vector>
 
 #include "common/die.h"
+#include "model/block_pool.h"
 #include "model/chunks.h"
 #include "model/config.h"
 #include "model/img_rows.h"
+#include "model/file_header.h"
+#include "model/head_scan.h"
+#include "model/record.h"
 #include "model/store_geom.h"
 #include "model/store_trace.h"
 
 namespace model::detail {
 
 // The ids of the store's host all-gathers (comm/host_gather.h HostCall: state.cu static_asserts they are the same numbers)
-constexpr uint32_t kSiteKeep = 20, kSiteCheckpoint = 21, kSiteDiskRoom = 22, kSiteUnspill = 23, kSiteJoin = 24;
+constexpr uint32_t kSiteDiskRoom = 22, kSiteUnspill = 23, kSiteJoin = 24, kSiteScan = 25, kSiteRecoverCount = 26, kSiteRecoverEntries = 27, kSiteRecoverMasks = 28;
 
 constexpr size_t kPoolGrain = sgeom::kPoolGrain;  // the disk tier's blocks: multiples of 64 KiB, at 64 KiB offsets
 
 // Best fit over [base, base + size); free ranges are coalesced, ties go to the lowest offset. The offsets alone (take_off,
-// give_off) serve the disk tier's file.
+// give_off) serve the disk tier's staging.
 struct Pool {
   static constexpr size_t kNone = SIZE_MAX;
   uint8_t* base = nullptr;
@@ -50,15 +54,12 @@ struct Pool {
   uint8_t* take(size_t bytes);  // nullptr when no free range holds round(bytes)
   void give(uint8_t* p, size_t bytes);
   size_t take_off(size_t bytes);  // kNone when no free range holds round(bytes)
-  bool take_at(size_t off, size_t bytes);  // [off, off + round(bytes)) when it is free (kept sessions)
   void give_off(size_t off, size_t bytes);
   size_t largest() const;
-  // The first free range, lowest offset first, whose start `ok(offset, rounded bytes)` accepts: the block goes at
-  // its start (first fit, so that the blocks stay at the bottom of the range). kNone when there is none.
-  size_t take_fit(size_t bytes, const std::function<bool(size_t, size_t)>& ok);
 };
 
 using Nums = std::vector<uint32_t>;  // chunk numbers (model/chunks.h)
+using BlockHead = ::model::blockhead::BlockHead;  // what a block of the disk tier says of itself (block_head.h)
 
 // A cache list's entry: where one piece of a conversation's cache is. 0: only on the disk tier; bit 31 clear: a chunk number;
 // bit 31 set: a quarter slot (model/chunks.h SlotMap, number << 2 | quarter). A Ref does not convert to a number: the places that
@@ -89,6 +90,18 @@ struct Ref {
 using Refs = std::vector<Ref>;
 constexpr Ref kOnSsd{};
 
+// What the start's scan of a reused file's heads found: the blocks read (after the header's), the valid heads, the distinct blocks the kept conversations name,
+// the images of a kept conversation that the scan did not find as the marker says (they are refused, as a bad head is at a read-back), the reads that failed, the next
+// save number and handle every rank agreed on, the seconds the scan took, and what the markers gave back (scan_recover.h).
+struct DiskScan {
+  size_t read = 0, valid = 0, named = 0, missing = 0, failed = 0;
+  uint64_t next_save = 0, next_handle = 0;
+  double seconds = 0;
+  size_t markers = 0, marker_zones = 0, whole = 0, rebuilt = 0, not_whole = 0, no_record = 0, unread = 0, bad_record = 0;
+  size_t marks_missing = 0, server_parts = 0, no_ids = 0, whole_no_part = 0;
+  double rebuild_seconds = 0;
+};
+
 struct Store {
   struct Sess {
     Refs lists[kKvSlots];   // compressed caches: kv source k's chunk numbers (attn.h Compressed); 0: that entry is only on
@@ -106,6 +119,7 @@ struct Store {
     int end_pos = -1;       // its position (-1: no end bookmark, in the pool or on the disk tier)
     int line = -1;          // the unit whose rows are its lists (-1: in no line)
     uint64_t used = 0;      // the clock when an operation last used the session
+    uint64_t conv = 0;      // the front end's id of the conversation (0 means not given); it is written into the heads of the blocks of the session's images, and no decision reads it
     std::map<int, size_t> dsnaps;  // window bookmarks' images in the file (a bookmark with a copy)
     size_t dend = Pool::kNone;     // the end bookmark's image
     bool kept = false;  // as an earlier run kept it, not read back since: a piece that differs is fatal
@@ -140,18 +154,30 @@ struct Store {
   // A session in a kept file's index: its pieces' images and their checksums as they went out.
   struct Kept {
     int h = 0, saved = 0, end_pos = -1, factor = 16;
-    uint64_t used = 0;
+    uint64_t used = 0, conv = 0;           // the store's clock when it was last used; the front end's conversation id
+    std::vector<uint8_t> server;           // rank 0's part of the marker's record (the server builds its session from it)
     std::vector<std::pair<size_t, uint64_t>> ents[kKvSlots];
-    std::vector<uint8_t> qents[kKvSlots];  // 1 where the entry's image is a quarter image (kDiskBytes), else a whole one
     std::map<int, std::pair<size_t, uint64_t>> snaps;
     size_t dend = Pool::kNone;
     uint64_t dend_sum = 0;
+    std::map<size_t, std::vector<size_t>> tails;  // the blocks of an image after its first (for an image that takes more than one)
+    std::map<size_t, uint64_t> saves;             // an image's save number
   };
   std::map<int, Sess> sess;
   imgrows::Ledger img;              // the running requests' image rows, by flight key (img_rows.h): numbers no session names
   bool has_disk = false;            // the disk tier is open (none: evicted sessions are freed)
-  Pool dpool;                       // its file's offsets
-  size_t dbytes = 0;                // the file's bytes in images
+  BlockPool dpool;                  // its file's blocks (block_pool.h)
+  size_t reserve = 0;               // the number of free blocks disk_take keeps (from StoreGeom reserve_pct and reserve_floor, applied to the file's blocks)
+  // An image is named by its first block's offset. An image that takes more than one block (the end bookmark's two, a whole image in the old
+  // layouts) has its other blocks here, in order; the blocks need not be neighbours.
+  std::map<size_t, std::vector<size_t>> tail;
+  // The save number: one count for every image written, and the same on every rank because it moves only with the operations every rank
+  // does in the same order (an image queued, a slot's image written). An image is named by the save it was written under, and here by its
+  // first block's offset: the head of its block records the same save, and a read refuses a block that records another (an older or a newer write
+  // of the same place). It starts at 1; a start's scan supplies the next one.
+  uint64_t save_next = 1;
+  std::map<size_t, uint64_t> dsave;
+  size_t dbytes = 0;                // the file's bytes held by images (whole blocks)
   uint64_t wseq = 0;                // the last write queued (a read-back waits for it)
   std::vector<size_t> ndisk;        // [number]: the image of its present content (Pool::kNone: none); shared holders share it
   // The split. A quarter slot is s = (number << 2) | quarter: this rank's quarter of a piece, kept in a quarter number
@@ -162,7 +188,7 @@ struct Store {
   std::vector<uint32_t> twin_s;
   std::map<uint32_t, uint32_t> twin_c;
   std::map<uint32_t, size_t> slot_disk;  // slot -> its quarter image in the file while the slot exists (immutable: never stale; one reference in drefs)
-  std::set<size_t> qimg;                 // the images that are quarter images (kDiskBytes with a trailer), not a number's whole image
+  std::set<size_t> qimg;                 // the images that are quarter images (kDiskBytes with a head) rather than a number's whole image
   std::map<uint32_t, int> slot_written;  // slot -> the entries written when it was made (a partial piece's count; 8,192 for a full one)
   uint64_t ghost_seq = 0;           // the stamp of the next ghost: a count, advanced by each number a split gives back
   // The imager (geom.imager). An image command queues a job; a later settle makes it true. A piece is plain (no
@@ -188,17 +214,23 @@ struct Store {
   std::set<int> to_mark;                          // conversations with a clean piece that is not a ghost yet and may become one
   std::map<size_t, uint32_t> dnum;  // image -> the number holding its content, while one does
   std::map<size_t, uint32_t> drefs; // image -> the entries and bookmarks naming it
-  std::string base;                 // the file is base.spill, its index base.index
-  uint64_t run_id = 0;              // what the kept sessions' state depends on (main.cpp run_id)
-  std::vector<Kept> kept;           // a kept index as kept_check read it, for disk
-  uint64_t kept_gen = 0, kept_clock = 0;  // its stop's generation and the store's clock then
-  uint64_t loaded_gen = 0;                // the generation this run's store came from (0: none)
-  // Checkpoints: the images the index on disk names keep their file space until the next index is durable (an image dropped
-  // meanwhile is retired, not freed), so no write lands where that index points.
-  std::set<size_t> named;                          // images the latest index names
-  std::vector<std::pair<size_t, size_t>> retired;  // (image, bytes) dropped while named: freed at the next checkpoint
-  uint64_t ver = 0;                                // images written or dropped since the start (a checkpoint is due when it moved)
-  std::vector<int> ckpt_sess;                      // the sessions the last checkpoint named (rank 0's server writes theirs)
+  std::string base;                 // the file is base.spill
+  uint64_t run_id = 0;              // (a trace's old run id: nothing decides by it)
+  bool encoder_stale = false;       // the reused file's image-encoder number is not this build's, so its conversations with images are dropped (the server drops them) and the header is raised
+  std::vector<Kept> kept;           // the conversations the start's scan returned, for the disk and then for the server (take_kept)
+  bool reused = false;              // this start reused the file
+  fileheader::FileHeader file_header;  // the header of the kept file, as read by kept_check (the sizes its blocks were written with, and the three version numbers)
+  uint64_t next_handle = 1;         // the first handle that no valid head on any rank names (from the start's scan; 1 means none)
+  DiskScan scan;                    // the start's scan, as disk() left it
+  // rank 0: each list-3 piece image's token ids as its zone holds them (the bytes, and the sum its head carries over the zone's pages), keyed by the image's offset; this is what a read-back of the ids checks
+  struct ZoneInfo {
+    uint32_t len = 0;
+    uint64_t sum = 0;
+    uint64_t seq = 0;  // the write of the piece's image (0 means an earlier run wrote it)
+  };
+  std::unordered_map<size_t, ZoneInfo> ids_zone;
+  std::set<size_t> recovered;                      // images (first blocks) this run did not write; no "as sent" sum is known for them, so their heads' sums decide at a read-back
+  uint64_t ver = 0;                                // the number of images written or dropped since the start (an idle save of the lines is due when it changes)
   uint64_t clock = 0;
   std::vector<int> pinned;   // the sessions the current command uses: never evicted during it
   std::vector<int> live;     // the sessions running in the slots (a running request's): never evicted either; a session on an
@@ -218,6 +250,10 @@ struct Store {
 class StoreDev {
  public:
   virtual ~StoreDev() = default;
+  static uint64_t whole_image_refused() {
+    die("state: a whole image of the disk tier was asked for: the disk tier writes quarter images only");
+    return 0;
+  }
   // the four arrays' slices of number c set to `byte` (only with poison: 0xFF when taken, 0xFD when given back)
   virtual void fill(uint32_t c, int byte) = 0;
   // entries [0, n) of the four arrays from number `from` into number `to`, queued on the stream (a fork's partial number)
@@ -226,14 +262,15 @@ class StoreDev {
   virtual void rows_set(int u, const Nums* lists) = 0;
   // n entries at the end of unit u's row of kv source k, from index i0 on, no wait
   virtual void rows_append(int u, int k, size_t i0, const uint32_t* numbers, size_t n) = 0;
-  // number c's four slices to the gather buffer, their sum to the "out" sum of `off`, the write queued; the write's sequence
-  virtual uint64_t image_out(uint32_t c, size_t off) = 0;
-  // a bookmark's bytes likewise
-  virtual uint64_t bk_out(const Nums& numbers, size_t bytes, size_t off) = 0;
-  // the image at `off` read, its sum to the "back" sum, scattered into number c
-  virtual void image_in(size_t off, uint32_t c) = 0;
-  // a bookmark's image likewise
-  virtual void bk_in(size_t off, const Nums& numbers, size_t bytes) = 0;
+  // The whole images of the layouts that precede the imager: number c's four slices go to the gather buffer and their sum to the "out" sum of `off`,
+  // the write is queued (the write's sequence); a bookmark's bytes are handled likewise; and the image at `off` is read, its sum goes to the "back" sum, and it is scattered
+  // into number c or the bookmark's numbers. Each runs on one stretch of the file at `off`, which the blocks of the disk tier do not give
+  // an image of more than one. The engine's disk tier belongs to the imager alone and writes quarters, so none of these is reached there; only a
+  // test's fake device has them.
+  virtual uint64_t image_out(uint32_t, size_t) { return whole_image_refused(); }
+  virtual uint64_t bk_out(const Nums&, size_t, size_t) { return whole_image_refused(); }
+  virtual void image_in(size_t, uint32_t) { whole_image_refused(); }
+  virtual void bk_in(size_t, const Nums&, size_t) { whole_image_refused(); }
   // the staged writes go out
   virtual void disk_flush() = 0;
   // flush, then wait for write `seq` (before a read-back)
@@ -246,9 +283,18 @@ class StoreDev {
   virtual size_t moved_differ(const Nums& from, const Nums& to) = 0;
   // the file synced; the file stays at exit
   virtual void disk_sync() = 0;
+  // ---- the file's header and the start's scan (file_header.h, head_scan.h). Neither is reached by a step.
+  // The header of the file `base`.spill, read before the file is reused. Not ok, with the reason, when the header has no good copy or its blocks were written with other sizes
+  // `mine`: the header this run would create a file with (its sizes and rank, no file set); the file's engine and rank must match these (a test's fake returns it)
+  virtual fileheader::FileRead file_header(const std::string& base, const fileheader::FileHeader& mine) = 0;
+  // Reads page 1 of every block of the open file after the header's, with many reads in flight; returns false when the file cannot be read (every image is then missing)
+  virtual bool scan_heads(blockhead::ScanResult* out) = 0;
   virtual void disk_keep() = 0;
+  // writes the file's header anew (both copies, A synced before B) with the image encoder's number raised
+  virtual void raise_header(const fileheader::FileHeader& h) { (void)h; }
   // the tier's file of `bytes` (reused as it is, or made); its size
-  virtual size_t disk_open(const std::string& base, size_t bytes, size_t staging, bool reuse) = 0;
+  // `header`: what a new file (reuse false) starts with in block 0
+  virtual size_t disk_open(const std::string& base, size_t bytes, size_t staging, bool reuse, const fileheader::FileHeader& header) = 0;
   virtual size_t disk_size() = 0;
   // the file made `bytes` long (disk_size() then says so); false, nothing changed, when the disk has no room
   virtual bool disk_grow(size_t bytes) = 0;
@@ -268,6 +314,8 @@ class StoreDev {
   virtual void agree_all(int v, uint32_t site, int all[4]) = 0;
   // four words of the inputs a decision is made from, compared by the caller across the ranks (one host all-gather): all = 4 x 4 words, rank order
   virtual void agree_words(const uint64_t mine[4], uint32_t site, uint64_t all[16]) = 0;
+  // `n` bytes (at most 65,536, the same n on every rank) from each rank, in rank order: all = 4 x n bytes (one host all-gather); with no ring, all is this rank's own bytes
+  virtual void gather_bytes(const uint8_t* mine, size_t n, uint32_t site, std::vector<uint8_t>* all) { (void)site, all->assign(mine, mine + n); }
   // unix time, seconds
   virtual std::time_t now() = 0;
   // ---- the split: a piece's quarters (model/quarter_map.h)
@@ -282,16 +330,24 @@ class StoreDev {
   virtual void compare(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& numbers, std::vector<uint8_t>* bad) = 0;
   // whether number c's whole piece, re-read, matches the whole-piece sum recorded for slot `slot` (a ghost revived, a number shared)
   virtual bool sum_exact(uint32_t c, uint32_t slot, int written) = 0;
-  // ---- a quarter's image on the disk tier: kDiskBytes = the quarter and a trailer (quarter_map.h), the file's own sum over both
-  // slot's quarter and its recorded sums, with whose piece it is (handle, list, piece, written count), to `off`; the write's sequence
-  virtual uint64_t slot_out(uint32_t slot, size_t off, int handle, int list, int piece, int written) = 0;
-  // the image at `off` read, its sum to the "back" sum, its quarter into position idx (< 8) of the batch to exchange; false: the trailer
-  // is not one (the piece is bad); *t is what the trailer says
-  virtual bool quarter_read(size_t off, int idx, ::model::quarter::Trailer* t) = 0;
+  // ---- a quarter's image on the disk tier: kDiskBytes = the quarter in the block's data area and the block's head (block_head.h); the
+  // file's own sum is taken over the data area and the head. The slot's quarter and its recorded sums, with what the block says of itself (`info`: its
+  // kind, save number, handle, list, piece, position, entries written, factor and use number; the rank and the sums come from the device), to
+  // `off`; the write's sequence is returned
+  // `zone`: the bytes of pages 3 to 14 (a list-3 piece's ids; empty means none)
+  virtual uint64_t slot_out(uint32_t slot, size_t off, const BlockHead& info, const std::vector<uint8_t>& zone) = 0;
+  // reads the image at `off`: its sum goes to the "back" sum and its quarter into position idx (< 8) of the batch to exchange; returns false if the head
+  // is not a valid head (the piece is bad); *t is what the head says
+  virtual bool quarter_read(size_t off, int idx, BlockHead* t) = 0;
+  // reads the images at offs[0..n) as quarter_read does, with idx = their place in the list and a few reads in flight at once; heads[j] is what block j says, and ok[j] says whether it is a head
+  virtual void quarter_read_batch(const std::vector<size_t>& offs, std::vector<BlockHead>* heads, std::vector<uint8_t>* ok) {
+    heads->assign(offs.size(), BlockHead()), ok->assign(offs.size(), 0);
+    for (size_t j = 0; j < offs.size(); ++j) (*ok)[j] = quarter_read(offs[j], (int)j, &(*heads)[j]);
+  }
   // the quarters read so far (positions 0 .. n - 1) exchanged with the other ranks, as exchange() does for slots
   virtual void exchange_staged(int n) = 0;
-  // bad[i] = piece numbers[i] does not match the sums its image's trailer recorded (the four quarters' and the whole piece's)
-  virtual void compare_sums(const std::vector<uint32_t>& numbers, const std::vector<::model::quarter::Trailer>& trailers, std::vector<uint8_t>* bad) = 0;
+  // bad[i] is set when piece numbers[i] does not match the sums its image's head recorded (the four quarters' and the whole piece's)
+  virtual void compare_sums(const std::vector<uint32_t>& numbers, const std::vector<BlockHead>& heads, std::vector<uint8_t>* bad) = 0;
   // a bookmark's quarter into `slots` (its numbers' bytes stay), and its return: the quarters exchanged, put into `numbers` and
   // checked against the sums recorded at the quarter; false: it arrived different
   virtual void quarter_bk(const Nums& numbers, const std::vector<uint32_t>& slots) = 0;
@@ -300,24 +356,44 @@ class StoreDev {
   // but image_wait (the broken-count fallback and a planned stop).
   // staging takes `bytes` more now (a write of them would not wait)
   virtual bool image_room(size_t bytes) = 0;
-  // piece c's first `written` entries: this rank's quarter, the five sums and the trailer built on the image stream and queued for the
-  // write at `off`; the write's sequence
-  virtual uint64_t image_quarter(uint32_t c, size_t off, int handle, int list, int piece, int written) = 0;
-  // a bookmark's bytes (the numbers' content): this rank's slice and the trailer's words, likewise; list is Store::kBkWindow or kBkEnd,
-  // piece its position
-  virtual uint64_t image_bookmark(const Nums& numbers, size_t bytes, size_t off, int handle, int list, int piece) = 0;
+  // piece c's first `written` entries: this rank's quarter, the five sums and the block's head (`info`, as for slot_out) are built on the image
+  // stream and queued for the write at `off`; the write's sequence is returned
+  // `zone`: the bytes of the block's pages 3 to 14 (a list-3 piece's token ids; empty means none), built at queue time
+  virtual uint64_t image_quarter(uint32_t c, size_t off, const BlockHead& info, const std::vector<uint8_t>& zone) = 0;
+  // a bookmark's bytes (the numbers' content) are handled likewise: this rank's slice and the heads; `info` describes the marker's first block (kind
+  // kWindow or kEnd, list Store::kBkWindow or kBkEnd, piece its position). The image occupies `offs.size()` blocks of the file, in order, that
+  // need not be neighbours: the slice is cut into the blocks' data areas, each block gets a head (the first block's is `info`, each after
+  // it the continuation of the same save) and each is written at its block's offset.
+  // `zone`: the record (record.h) in the pages 3 to 14 of the first block (empty means none), built at queue time
+  virtual uint64_t image_bookmark(const Nums& numbers, size_t bytes, const std::vector<size_t>& offs, const BlockHead& info, const std::vector<uint8_t>& zone) = 0;
+  // ---- what a block's zone carries besides its head: rank 0's host work at queue time, from memory only (it may not wait on a file, a lock or a device). Every rank but 0
+  // has no source and returns nothing. A false answer leaves `out` empty.
+  // the 4-byte ids [pos, pos + count) of conversation h's history, for a list-3 piece; returns false if they are not at hand (they are out in their file, or the history is shorter)
+  virtual bool zone_ids(int h, int pos, int count, std::vector<uint8_t>* out) { out->clear(), (void)h, (void)pos, (void)count; return false; }
+  // the server's part of a marker's record (kind blockhead::kWindow or kEnd, at position pos, the record covering `saved` positions), at most `cap` bytes; returns false if there is none
+  virtual bool zone_server(int h, uint32_t kind, int pos, int saved, size_t cap, std::vector<uint8_t>* out) {
+    out->clear(), (void)h, (void)kind, (void)pos, (void)saved, (void)cap;
+    return false;
+  }
+  // pages 3 to 14 (kAfterStampBytes bytes) of each of `blocks`, read together; ok[i] is 0 when block i is unreadable
+  virtual void zone_read(const std::vector<size_t>& blocks, std::vector<std::vector<uint8_t>>* out, std::vector<uint8_t>* ok) {
+    out->assign(blocks.size(), {}), ok->assign(blocks.size(), 0);
+  }
+  // an answer that a trace records for the scan's outcome (a replay returns the recorded one); `computed` is used when none is recorded
+  virtual int64_t trace_answer(const char* name, int64_t computed) { (void)name; return computed; }
   // ends an image command: its writes go to the writer, and `seq` (the command's count) is recorded on the image stream
   virtual void image_end(uint64_t seq) = 0;
   // the highest command count whose work on the image stream has ended; no wait
   virtual uint64_t image_done() = 0;
   // waits for the image stream
   virtual void image_wait() = 0;
-  // a bookmark's slice image at `off` read into the batch to exchange at unit idx (units: 1 for a window bookmark, 3 for the end), its sum
-  // to the "back" sum; false: the trailer is not one
-  virtual bool bookmark_read(size_t off, size_t bytes, int idx, ::model::quarter::Trailer* t) = 0;
+  // reads a bookmark's slice image (its blocks, in order) into the batch to exchange at unit idx (units: 1 for a window bookmark, 3 for the
+  // end); its sum goes to the "back" sum, which is kept at the first block's offset. Returns false if the first block's head is not a valid head, or a block after
+  // it does not continue the same save in its place; *t is the first block's head
+  virtual bool bookmark_read(const std::vector<size_t>& offs, size_t bytes, int idx, BlockHead* t) = 0;
   // the units read by bookmark_read (already exchanged, exchange_staged) laid end to end in the order of the ranks, put into `numbers`;
-  // false: the four slices' sums or the whole's differ from the trailer's
-  virtual bool bookmark_put(const Nums& numbers, size_t bytes, int idx, const ::model::quarter::Trailer& t) = 0;
+  // returns false if the four slices' sums or the whole's differ from the head's
+  virtual bool bookmark_put(const Nums& numbers, size_t bytes, int idx, const BlockHead& t) = 0;
 };
 
 class StoreCore {
@@ -337,7 +413,6 @@ class StoreCore {
     kDiskVictimAny,       // the disk tier's victims include the sessions the command pins
     kGiveIgnoresRefs,     // a number given back goes to the pool though another list names it
     kImgFreeLeaks,        // a flight's numbers are not given back
-    kKeptIgnoresRun,      // a kept index of another run is accepted
     kUnspillIgnoresCap,   // a read-back under a cap takes what fits, the cap aside
     kSplitIgnoresPin,     // a split takes a conversation a command pins or a request runs
     kNoTwinCut,           // a number handed out or written in place keeps its link to the slot it once equalled
@@ -346,8 +421,10 @@ class StoreCore {
     kSplitFullOnly,       // a split leaves every piece that is not full whole
     kBookmarksWhole,      // a split leaves the bookmarks whole
     kNoUnghost,           // a ghost whose link is cut stays a ghost
-    kQuarterTrailerUnchecked,  // a quarter image whose trailer is another rank's or another piece's is read as if it were this piece's
-    kIndexWriteUnagreed,  // a rank adopts its own index write's result, whatever the other ranks' were
+    kQuarterHeadUnchecked,  // a quarter image whose head is another rank's, another piece's or another save's is read as if it were this piece's
+    kBookmarkHeadUnchecked,  // a bookmark image whose blocks are not the same save's, in their places, is read as whole
+    kCutNotAgreed,           // a start that finds an image of its own file missing cuts the conversation on this rank alone, without asking the other ranks
+    kRoomAskedAgain,         // an image of a command whose budget was agreed is refused when this rank's own staging has no room for it (the ranks then queue different jobs)
     kJoinTakeUnpaid,      // a join takes a ghost back with no check, and an exchanged piece's take counts its own line's reservation as another's
     kJoinNoStamp,         // a join does not stamp its conversation used
     kUnspillUnbounded,    // a read-back ignores its `upto` and its piece limit J: one command for everything it can take
@@ -383,6 +460,7 @@ class StoreCore {
     kPartlyAsDisk,        // pool_stats counts a conversation with pieces on the SSD and numbers held as on the SSD
     kReleaseKeepsUnwritten, // a line that lets its conversation go keeps the numbers it mapped ahead of what it wrote
     kParkNoRoom,          // a park gives no piece of its own up to make room for the end bookmark
+    kFreedFirst,          // a take of file blocks gives the block freed last, not the one freed longest ago
   };
 #ifdef STORE_CORE_TEST_RULES
   TestRule test_rule = TestRule::kNone;
@@ -495,6 +573,20 @@ class StoreCore {
     uint64_t imaged = 0, image_cmds = 0, image_voids = 0, image_waits = 0, image_wait_ns = 0, rides = 0, returns_read = 0, marked_bk = 0;
     uint64_t join_taken = 0;  // whole numbers the joins took (the count a join command carries is counted against it)
   } split_counts;
+  // What the blocks' zones cost the engine's thread: pieces queued with their ids, pieces whose ids were not at hand, markers queued
+  // with a conversation's record or without one and why, the bytes copied, and the time, summed and longest.
+  struct ZoneCounts {
+    uint64_t piece_ids = 0, id_bytes = 0, ids_missing = 0;
+    uint64_t markers = 0, records = 0, record_bytes = 0, server_bytes = 0, rec_no_server = 0, marks_cut = 0, table_pieces = 0;
+    uint64_t no_record_piece = 0, no_record_big = 0, no_record_other = 0, tables = 0;
+    uint64_t ids_ns = 0, ids_max_ns = 0, rec_ns = 0, rec_max_ns = 0;
+    uint64_t no_record() const { return no_record_piece + no_record_big + no_record_other; }
+  } zone_counts;
+  // The disk tier's reserve of free blocks: takes, those that freed a conversation early and the blocks that gave, takes that went
+  // into the reserve, and their time on the engine's thread, summed and longest.
+  struct ReserveCounts {
+    uint64_t takes = 0, early_frees = 0, early_blocks = 0, into_reserve = 0, ns = 0, ns_max = 0;
+  } reserve_counts;
   // What the disk tier's lack cost since the start: a piece the tier has no room for is cut off its
   // conversation; a full tier gives up the oldest copies first.
   struct TierLoss {
@@ -603,10 +695,29 @@ class StoreCore {
   uint64_t image_pending() const { return store_s ? store_s->jobs.size() : 0; }  // jobs queued, not settled (a replicated count: no collective)
   int image_todo(int h) const;  // pieces of h that have no image and none queued (what the imager still has to queue for it)
   bool disk_resize(size_t bytes);
-  uint64_t kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why);
-  void disk(const std::string& base, size_t bytes, size_t staging, bool reuse, uint64_t run_id);
-  void keep(uint64_t gen);
-  void checkpoint(uint64_t gen);
+  // *ident: what the four ranks' files must agree on (the file set and the three version numbers, file_header.h identity); 0 when there is no index
+  // to reuse. The start compares it across the ranks with the generation and the size, and a difference on one rank means a clean start on all four
+  uint64_t kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why, uint64_t* ident = nullptr);
+  void recover_kept(const blockhead::ScanResult& found);
+  bool encoder_stale() const { return store_s && store_s->encoder_stale; }  // true when the file's image-encoder number differs from this build's
+  // Rank 0: the first `n` token ids of session h's history, read back from its list-3 pieces' zones (each checked against the sum its head carries). Returns false, with `why`, if a piece has no image, or
+  // no ids in it, or its zone is not what was written. This is a local read; nothing is changed.
+  bool read_ids(int h, size_t n, std::vector<int32_t>* out, std::string* why);
+  // Whether the first `n` ids of session h are on the disk tier (every list-3 piece below them has an image whose zone holds them) and the session is wholly out of the store's memory; then
+  // its history may leave the server's. Rank 0.
+  bool ids_on_disk(int h, size_t n) const;
+  // The sessions this start kept, with rank 0's part of each marker's record (the server builds its sessions from them); the parts are handed over once
+  struct KeptConv {
+    int h = 0, saved = 0, end_pos = -1;
+    uint64_t conv = 0;
+    std::vector<uint8_t> part;
+  };
+  std::vector<KeptConv> take_kept();
+  std::vector<uint8_t> zone_pad;  // scratch: a zone padded to its pages, for its sum  // disk(): the conversations that the file's blocks return, in `kept`
+  // `set`: the file set that a new file is created with (reuse false): one number drawn by rank 0, the same on all four ranks
+  void disk(const std::string& base, size_t bytes, size_t staging, bool reuse, uint64_t run_id, uint64_t set = 0);
+  // The last step of a planned stop: this rank's file is synced (every write is waited for first). The conversations were imaged by the spills before it.
+  void sync_file();
   bool img_take(int key, size_t rows, int slot);
   void img_free(int key);
   void img_trim(int key, size_t below);
@@ -684,6 +795,9 @@ class StoreCore {
   Chunks chunks() const;
   Info info(int h) const;
   int factor(int h) const;
+  // The front end's id of session h's conversation; it is written into the head of every block of the session's images from now on. It is not a traced
+  // entry and is read by no decision of the core (it is not in the digest the ranks compare); the wide digest holds it when set.
+  void set_conv(int h, uint64_t conv);
   int bookmark_numbers(int snaps) const;
   int cow_numbers(int h_src, int h_own, int pos) const;
   std::vector<int> sessions() const;
@@ -692,10 +806,13 @@ class StoreCore {
   Holders holders_from(uint32_t from) const;
   size_t disk_capacity() const;
   size_t disk_bytes() const;
+  // What the start's scan of the file's heads found (all zero when no file was reused)
+  DiskScan disk_scan() const;
+  // the first handle that no valid head of any rank's file names, or 1 when there was no scan; no handle the server gives a conversation is below it
+  uint64_t next_handle() const;
   std::string disk_path();
-  std::vector<int> checkpointed() const;
   uint64_t version() const;
-  uint64_t kept_generation() const;
+  bool reused() const { return store_s && store_s->reused; }  // this start reused the cache file
   TierStats tier_stats() const;
   PoolStats pool_stats() const;
   HeldKinds held_kinds() const;
@@ -715,7 +832,12 @@ class StoreCore {
   void release(Ref c);  // one reference to the entry's number goes
   void join_whole(int h, int upto = INT32_MAX);  // join(h, all): what no number could be found for is cut, as a read-back cuts
   size_t entry_image(const Store::Sess& x, int k, size_t i) const;  // the image an entry's piece has on the disk tier (a slot's: its own); kNone: none
-  void slot_image(int h, int k, size_t i, uint32_t slot);  // the slot's quarter image, when it has none and there is room (write-behind)
+  void slot_image(int h, int k, size_t i, uint32_t slot);
+  // a list-3 piece's token ids for its block's zone, copied now from rank 0's server (empty for the other lists, and where they are not at hand); counted
+  void piece_zone(int h, int k, int i, int written, std::vector<uint8_t>* zone);
+  // a number found by the start's scan, recorded in a trace as an answer; a replay supplies the recorded one
+  int64_t answered(const char* name, int64_t computed);
+  std::function<void(const char* name, int64_t value)> answer_sink;  // a test's seam: every answer the store takes, as it takes it (a trace's rewrite collects those an old recording lacks)  // the slot's quarter image, written when it has none and there is room (write-behind)
   void qsnap_drop(Store::Sess& x, int pos);  // the slots of a split window bookmark go (its key stays only if the caller keeps it)
   void qend_drop(Store::Sess& x);            // likewise the end bookmark's
   size_t bk_slots(size_t bytes) const;       // quarter slots a bookmark of `bytes` stands on: a quarter of it, in slots
@@ -738,18 +860,24 @@ class StoreCore {
   bool grow(int s, int upto);
   void ensure_more(int s, int upto);
   size_t disk_take(int h, size_t bytes, bool victims = true);  // victims false: no other conversation's images are dropped for the space
-  void img_drop(size_t off, size_t bytes);
-  void space_free(size_t off, size_t bytes);
+  void img_drop(size_t off);
+  void space_free(size_t off);
+  void image_blocks(size_t off, std::vector<size_t>* out) const;  // the blocks of the image at off, in order
+  size_t take_blocks(size_t bytes);                               // takes the file blocks for an image of `bytes` (kNone when not enough are free); the first block is the image's name
+  // the head fields of a block written now that the host knows: the next save number, the writer's handle, factor and use number
+  BlockHead head_info(int h, uint32_t kind, int list, int piece, int pos, int written);
+  uint64_t save_of(size_t off) const;  // the save the image at `off` was written under (0 means none)
+  size_t end_units() const { return BlockPool::blocks_for(end_ibytes()); }    // the number of blocks the end bookmark's image costs a ride's budget
+  size_t snap_units() const { return BlockPool::blocks_for(snap_ibytes()); }  // the same for a window bookmark's image
   void drop_images(int h);
   void free_lists(int h);
   size_t img_write(int h, uint32_t c);
   size_t bk_write(int h, const Nums& b, size_t bytes);
   void write_sealed(int h);
   void cut_at(int h, int pos);
-  std::vector<uint8_t> kept_index(uint64_t gen, bool all, std::vector<int>* hs, std::set<size_t>* names);
   // the imager's pieces
-  size_t snap_ibytes() const { return g.imager ? sgeom::kBookmarkImageBytes : snap_bytes(); }  // a window bookmark's image on the disk tier
-  size_t end_ibytes() const { return g.imager ? sgeom::kEndImageBytes : end_bytes(); }        // the end bookmark's
+  size_t snap_ibytes() const { return g.imager ? sgeom::bookmark_image_bytes(snap_bytes()) : snap_bytes(); }  // a window bookmark's image on the disk tier
+  size_t end_ibytes() const { return g.imager ? sgeom::bookmark_image_bytes(end_bytes()) : end_bytes(); }     // the end bookmark's image on the disk tier
   bool link_proven(uint32_t c, size_t off) const;  // number c's content is image `off` (ndisk, dnum and a held image agree)
   bool has_clean(const Store::Sess& x) const;      // a piece with an image that is held in the pool (eviction can give it back, writing nothing)
   // how an image job gets its file space and staging: in a decoding run (no other conversation's images are dropped, no wait for staging), when
@@ -757,6 +885,20 @@ class StoreCore {
   static constexpr int kQRide = 0, kQIdle = 1, kQNow = 2;
   bool queue_piece(int h, int k, int i, int written, int mode);  // a list piece's job; false: no file space or no staging room
   bool queue_bookmark(int h, int k, int pos, const Nums& b, int mode);
+  // the marker's zone: the store's table (every rank) and the server's part (rank 0), encoded; empty when a piece it names has no image yet or the pieces do not fit
+  void refresh_reserve();  // recomputes the reserve from the file's blocks (at a start or a resize)
+  void marker_zone(int h, uint32_t kind, int pos, const std::vector<size_t>& offs, std::vector<uint8_t>* zone);
+  // the image of piece (k, i) of conversation x: its own, its quarter slot's, or the one queued and not yet settled; kNone when there is none
+  size_t piece_image(const Store::Sess& x, int k, size_t i) const;
+  // the table of one conversation, built once for the markers a pass queues (any piece queued or imaged in between makes it be built again)
+  struct TableCache {
+    int h = -1, saved = -1;
+    std::vector<record::PieceRef> pieces[4];  // by list, the leading pieces that have an image
+    std::vector<record::MarkRef> marks;       // the window markers' images, settled or queued, oldest first
+  } table_cache;
+  bool table_pass = false;  // true inside image_impl, where the cache above belongs to the pass; elsewhere a marker builds its own table
+  // the pieces a marker of `covered` positions names, each given an image now when it has none (an eviction that images a marker leaves no piece without one when there is room); returns false if some piece has none
+  bool images_for_marker(int h, int covered);
   int image_impl(int h, int budget, const std::vector<int>& live, int mode);
   int mark_conv(int h, const std::vector<int>& live);  // conversation h's clean pieces become ghosts (a line or a request in flight: none)
   void ghost_group_dissolve(size_t off, uint32_t except);  // a bookmark's ghost group: every block of it becomes plain free

@@ -172,9 +172,9 @@ imager_mod = importlib.util.module_from_spec(importlib.util.spec_from_file_locat
 importlib.util.spec_from_file_location('split_test_b', FILE).loader.exec_module(imager_mod)
 # row b's expectation, offline, on recorded numbers: the lists' pieces and 36 window bookmarks of a conversation still on its line are
 # 345 x 786,432 = 271,319,040 B written; the end bookmark's 1,572,864 B comes only when a line lets its conversation go into the store. Row b judges the first (no release: a
-# client RELEASE deletes the conversation); the full figure 272,891,904 is for a conversation that left its line.
-report('rowb', 345 * 786432 == 271319040 and imager_mod.imager_expected_bytes(1000000, 36) == 271319040 and imager_mod.imager_expected_bytes(1000000, 36, True) == 272891904,
-       'row b\'s expectation for a conversation on its line is the recorded 271,319,040 B (345 x 786,432); with the end bookmark 272,891,904')
+# client RELEASE deletes the conversation); the full figure 273,678,336 is for a conversation that left its line.
+report('rowb', 345 * 786432 == 271319040 and imager_mod.imager_expected_bytes(1000000, 36) == 271319040 and imager_mod.imager_expected_bytes(1000000, 36, True) == 273678336,
+       'row b\'s expectation for a conversation on its line is the recorded 271,319,040 B (345 x 786,432); with the end bookmark 273,678,336')
 ts = open(FILE, errors='replace').read()
 bi = ts[ts.index("elif a.event == 'b':"):ts.index('else:  # qi / qw / qd / qs')]
 report('rowb', 'e.release(' not in bi and 'imager_expected_bytes(a.size, snaps0)' in bi and 'imager_expected_bytes(a.size, snaps, True)' not in bi, 'event b releases nothing and judges no end bookmark')

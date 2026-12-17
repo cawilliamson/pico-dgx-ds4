@@ -1,5 +1,5 @@
 // Sessions' saved state (model.h state_*, state.h): the device's side. The bookkeeping (which chunk number holds what, the
-// disk tier's images, the order eviction takes pieces in, the kept index) is detail::StoreCore (store_core.h, host only); this
+// disk tier's images, the order eviction takes pieces in, the start's scan) is detail::StoreCore (store_core.h, host only); this
 // file is what the core asks of the device in the middle of an operation (EngineDev: StoreDev) and the device copies that
 // follow one. Every copy is queued on the model's stream, so a block freed on the host can be handed out again at once. Blocks
 // come from the pool reserved at startup (state.h): taking a snapshot inside the decode loop allocates nothing.
@@ -22,6 +22,7 @@
 #include "model/spec.h"
 #include "model/ev_pool.h"
 #include "model/image_ends.h"
+#include "model/disk_file.h"
 #include "model/spill.h"
 
 namespace model {
@@ -50,9 +51,14 @@ double wall_s() { return std::chrono::duration<double>(std::chrono::steady_clock
 // A window snapshot's block and an end snapshot's: the draft module's windows follow the layers' rows
 size_t snap_bytes(bool spec) { return kSnapBytes + (spec ? kSpecSnapBytes : 0); }
 size_t end_bytes(bool spec) { return kEndBytes + (spec ? kSpecEndBytes : 0); }
-// A bookmark's image is this rank's slice and the trailer's used words in one block: with the draft module's windows too, by the compiler's word
-static_assert(qm::bk_trailer_off(kSnapBytes + kSpecSnapBytes) + qm::kTrailerUsed <= sgeom::kBookmarkImageBytes, "a window bookmark's slice and trailer fit its image block");
-static_assert(qm::bk_trailer_off(kEndBytes + kSpecEndBytes) + qm::kTrailerUsed <= sgeom::kEndImageBytes, "the end bookmark's slice and trailer fit its image block");
+// A bookmark's image is this rank's slice of its bytes, kept in the data areas of as many blocks as it needs, each block with its head: with the
+// draft module's windows too, as the static_asserts below check. A window bookmark is one block and the end bookmark three (two without the draft module).
+static_assert(qm::bk_blocks(kSnapBytes + kSpecSnapBytes) == 1 && qm::bk_blocks(kSnapBytes) == 1, "a window bookmark's slice is one block");
+static_assert(qm::bk_blocks(kEndBytes + kSpecEndBytes) == 3 && qm::bk_blocks(kEndBytes) == 2, "the end bookmark's slice is three blocks with the draft module's windows, two without");
+static_assert(qm::bk_blocks(kEndBytes + kSpecEndBytes) <= blockhead::kMaxMarkerBlocks && sgeom::kMaxEndImageBytes == blockhead::kMaxMarkerBlocks * qm::kDiskBytes, "the most blocks a marker has");
+// the start table's ledger (pool_rules.h) counts the imager's buffers by these sizes: a block, and the largest number of blocks an end marker's image can have
+static_assert(model::rules::kImageBlockBytes == qm::kDiskBytes && model::rules::kEndImageBlockBytes == sgeom::kMaxEndImageBytes,
+              "the start table's imager buffers are a block and the end marker's most blocks");
 
 // A block's checksum for the disk tier's round trip: every 8-byte word mixed with its index, summed.
 // kSumCtas CTAs each sum a stride of it; the last one to finish adds their partial sums in order and
@@ -92,12 +98,17 @@ __global__ void block_sum(const uint64_t* p, size_t n, uint64_t* out) {
 void sum_block(const void* p, size_t bytes, uint64_t* out, cudaStream_t st) {
   block_sum<<<kSumCtas, 1024, 0, st>>>((const uint64_t*)p, Pool::round(bytes) / 8, out);
 }
-
-// the byte offset of array a's slice in a cache entry's image
-size_t img_slice(int a) {
-  size_t o = 0;
-  for (int j = 0; j < a; ++j) o += (size_t)attn::kChunkEntries * kArr[j];
-  return o;
+// the file's sum of a quarter image's block (or of a marker's first block): its data area only. The zone has its own words (the head's
+// check, the zone's sum) and is made by the writer thread after this kernel ran; the same kernel
+void sum_data_block(const void* p, uint64_t* out, cudaStream_t st) {
+  block_sum<<<kSumCtas, 1024, 0, st>>>((const uint64_t*)p, blockhead::kDataBytes / 8, out);
+}
+// a block's zone is made by the writer thread (spill.h): the fields the host gives, and the five sums which the stream puts into the zone's page 1
+// (blockhead::kSumsInPage) of the source behind the work that made them
+std::shared_ptr<const blockhead::ZoneFill> zone_for(const BlockHead& head, bool take_sums, const std::vector<uint8_t>& payload = {}) {
+  auto f = std::make_shared<blockhead::ZoneFill>();
+  f->head = head, f->take_sums = take_sums, f->payload = payload;
+  return f;
 }
 
 }  // namespace
@@ -107,8 +118,9 @@ size_t img_slice(int a) {
 // The device work the store does in the middle of an operation. The disk tier's file and its staging are made at the first disk_open; `gather` is the one image
 // at a time between the pool and the file (state_reserve).
 
-static_assert(kSiteKeep == comm::kCallKeepIndex && kSiteCheckpoint == comm::kCallCheckpointIndex && kSiteDiskRoom == comm::kCallDiskRoom && kSiteUnspill == comm::kCallUnspill &&
-                  kSiteJoin == comm::kCallJoin, "the store's sites are the host all-gather's ids");
+static_assert(kSiteDiskRoom == comm::kCallDiskRoom && kSiteUnspill == comm::kCallUnspill &&
+                  kSiteJoin == comm::kCallJoin && kSiteScan == comm::kCallScan && kSiteRecoverCount == comm::kCallRecoverCount &&
+                  kSiteRecoverEntries == comm::kCallRecoverEntries && kSiteRecoverMasks == comm::kCallRecoverMasks, "the store's sites are the host all-gather's ids");
 
 class EngineDev : public StoreDev {
  public:
@@ -146,31 +158,6 @@ class EngineDev : public StoreDev {
     for (size_t i = 0; i < n; ++i) m.lists_h[row + i0 + i] = numbers[i];  // an entry no queued copy reads yet (rewrites wait: rows_set)
     CUDA_CHECK(cudaMemcpyAsync(m.lists_d + row + i0, m.lists_h + row + i0, n * sizeof(uint32_t), cudaMemcpyHostToDevice, m.st));
   }
-  uint64_t image_out(uint32_t c, size_t off) override {
-    const size_t bytes = m.chunk_image();
-    for (int a = 0; a < 4; ++a)
-      CUDA_CHECK(cudaMemcpyAsync(gather + img_slice(a), m.pool_arr[a] + ((size_t)c << attn::kChunkShift) * kArr[a],
-                                 (size_t)attn::kChunkEntries * kArr[a], cudaMemcpyDeviceToDevice, m.st));
-    sum_block(gather, bytes, file->sum(off, false), m.st);
-    return file->write(gather, bytes, off, m.st);
-  }
-  uint64_t bk_out(const Nums& numbers, size_t bytes, size_t off) override {
-    m.bk_copy(numbers, 0, gather, bytes, false);
-    sum_block(gather, bytes, file->sum(off, false), m.st);
-    return file->write(gather, bytes, off, m.st);
-  }
-  void image_in(size_t off, uint32_t c) override {
-    file->read(gather, m.chunk_image(), off, m.st);
-    sum_block(gather, m.chunk_image(), file->sum(off, true), m.st);
-    for (int a = 0; a < 4; ++a)
-      CUDA_CHECK(cudaMemcpyAsync(m.pool_arr[a] + ((size_t)c << attn::kChunkShift) * kArr[a], gather + img_slice(a),
-                                 (size_t)attn::kChunkEntries * kArr[a], cudaMemcpyDeviceToDevice, m.st));
-  }
-  void bk_in(size_t off, const Nums& numbers, size_t bytes) override {
-    file->read(gather, bytes, off, m.st);
-    sum_block(gather, bytes, file->sum(off, true), m.st);
-    m.bk_copy(numbers, 0, gather, bytes, true);
-  }
   // the writes not yet flushed leave on the stream they were queued on (the image stream's, or the model's under PICO_OLD_RULES)
   void flush_pending() { file->flush(file->pending_stream() ? file->pending_stream() : m.st); }
   void disk_flush() override { flush_pending(); }
@@ -206,11 +193,38 @@ class EngineDev : public StoreDev {
   }
   void disk_sync() override { file->sync(); }
   void disk_keep() override { file->keep(); }
-  size_t disk_open(const std::string& base, size_t bytes, size_t staging, bool reuse) override {
-    file = std::make_unique<SpillFile>(base, bytes, staging, reuse);
+  void raise_header(const model::fileheader::FileHeader& h) override { file->raise_header(h); }
+  size_t disk_open(const std::string& base, size_t bytes, size_t staging, bool reuse, const model::fileheader::FileHeader& header) override {
+    file = std::make_unique<SpillFile>(base, bytes, staging, reuse, header);
+    // the bytes between two syncs stay under half the free-block reserve, so a freed block is reused only after a sync has covered the writes that replaced it
+    size_t bound = (size_t)m.opt.ssd_sync_mib << 20;
+    if (m.opt.ssd_reserve_pct > 0 && bound) bound = std::max<size_t>(std::min(bound, file->size() / 100 * (size_t)m.opt.ssd_reserve_pct / 2), 4 * model::sgeom::kQuarterDiskBytes);
+    file->start_sync(m.opt.ssd_sync_ms, bound);
     return file->size();
   }
   size_t disk_size() override { return file->size(); }
+  model::fileheader::FileRead file_header(const std::string& base, const model::fileheader::FileHeader&) override { return model::diskfile::read_header(base + ".spill"); }
+  // the zone's sources: rank 0's server (Model::state_set_zone_sources), none elsewhere
+  Model::ZoneIds ids_src;
+  Model::ZoneServer server_src;
+  bool zone_ids(int h, int pos, int count, std::vector<uint8_t>* out) override {
+    out->clear();
+    return ids_src && ids_src(h, pos, count, out);
+  }
+  bool zone_server(int h, uint32_t kind, int pos, int saved, size_t cap, std::vector<uint8_t>* out) override {
+    out->clear();
+    return server_src && server_src(h, kind, pos, saved, cap, out);
+  }
+  void zone_read(const std::vector<size_t>& blocks, std::vector<std::vector<uint8_t>>* out, std::vector<uint8_t>* ok) override {
+    std::string why;
+    model::diskfile::read_zones(file->path(), blocks, 32, out, ok, &why);
+  }
+  bool scan_heads(blockhead::ScanResult* out) override {
+    std::string why;
+    if (model::diskfile::scan(file->path(), file->size(), 32, out, &why)) return true;
+    std::printf("state: the file's heads cannot be read: %s\n", why.c_str());
+    return false;
+  }
   // free space of the file's directory less the 32 GiB margin the start keeps (server/main.cpp)
   size_t disk_room() override {
     const std::string p = file->path();
@@ -252,6 +266,10 @@ class EngineDev : public StoreDev {
     for (int r = 0; r < 4; ++r) all[r] = a[r];
   }
   void agree_words(const uint64_t mine[4], uint32_t site, uint64_t all[16]) override { m.host_ring->allgather_host(mine, all, 4 * sizeof(uint64_t), site); }
+  void gather_bytes(const uint8_t* mine, size_t n, uint32_t site, std::vector<uint8_t>* all) override {
+    all->assign(4 * n, 0);
+    m.host_ring->allgather_host(mine, all->data(), n, site);
+  }
   std::time_t now() override { return std::time(nullptr); }
 
   // ---- the split: a piece's quarters. Slot s = (number << 2) | quarter lives in the quarter number's four slices, at
@@ -273,7 +291,7 @@ class EngineDev : public StoreDev {
   // reads are the ones the steps wrote), and nothing on the model's stream waits for it.
   cudaStream_t sg = nullptr;
   cudaEvent_t ev_m = nullptr;        // recorded on the model's stream at the first call of a command; sg waits for it
-  uint8_t* gq = nullptr;             // a quarter and its trailer: kDiskBytes; kept after the start only with DSGB10_IMAGE_SCRATCH=1
+  uint8_t* gq = nullptr;             // a quarter and its head: kDiskBytes; kept after the start only with DSGB10_IMAGE_SCRATCH=1
   uint8_t* gather_g = nullptr;       // a bookmark's bytes, then its image block
   size_t gather_g_bytes = 0;
   uint64_t* d_five = nullptr;        // the five sum words of the image being made
@@ -297,7 +315,7 @@ class EngineDev : public StoreDev {
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_m, cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc(&gq, qm::kDiskBytes));
     CUDA_CHECK(cudaMalloc(&d_five, 5 * sizeof(uint64_t)));
-    gather_g_bytes = Pool::round(std::max(end_bytes(true), snap_bytes(true))) + sgeom::kEndImageBytes;
+    gather_g_bytes = Pool::round(std::max(end_bytes(true), snap_bytes(true))) + sgeom::kMaxEndImageBytes;
     CUDA_CHECK(cudaMalloc(&gather_g, gather_g_bytes));
     CUDA_CHECK(cudaMalloc(&qbuf, qm::kQuarterBytes));
     CUDA_CHECK(cudaMalloc(&qpack, (size_t)kBatch * qm::kQuarterBytes));
@@ -382,36 +400,47 @@ class EngineDev : public StoreDev {
         CUDA_CHECK(cudaMemcpyAsync(exbuf + (i * 4 + r) * qm::kQuarterBytes, gat + ((size_t)r * B + i) * qm::kQuarterBytes, qm::kQuarterBytes,
                                    cudaMemcpyDeviceToDevice, m.st));
   }
-  // ---- a quarter's image on the disk tier: the quarter (laid out as a slot holds it) and the trailer, kDiskBytes in all
-  uint64_t slot_out(uint32_t slot, size_t off, int handle, int list, int piece, int written) override {
+  // ---- a quarter's image on the disk tier: the quarter (laid out as a slot holds it) in the data area and the block's head, kDiskBytes in all
+  uint64_t slot_out(uint32_t slot, size_t off, const BlockHead& info, const std::vector<uint8_t>& zone_bytes) override {
     need_scratch();
     slot_get(slot, gather);
-    uint64_t rec[5];
-    qm::sums_read(d_sums + (size_t)slot * 5, rec, m.st);  // on the stream: the sums kernel was queued there, and the stream is non-blocking
-    qm::Trailer t;
-    for (int q = 0; q < 4; ++q) t.qsum[q] = rec[q];
-    t.wsum = rec[4], t.rank = (uint32_t)m.rank, t.handle = (uint32_t)handle, t.list = (uint32_t)list, t.piece = (uint32_t)piece, t.written = (uint32_t)written;
-    uint8_t tb[qm::kTrailerBytes];
-    qm::trailer_pack(t, tb);
-    CUDA_CHECK(cudaMemcpyAsync(gather + qm::kQuarterBytes, tb, qm::kTrailerBytes, cudaMemcpyHostToDevice, m.st));
-    sum_block(gather, qm::kDiskBytes, file->sum(off, false), m.st);
-    return file->write(gather, qm::kDiskBytes, off, m.st);
+    // the slot's recorded sums go with the block, in its zone's first page, to the writer thread, as a copy on the stream; nothing waits for them here
+    CUDA_CHECK(cudaMemcpyAsync(gather + blockhead::kHeadOff + blockhead::kSumsInPage, d_sums + (size_t)slot * 5, blockhead::kSumsBytes,
+                               cudaMemcpyDeviceToDevice, m.st));
+    BlockHead t = info;
+    t.rank = (uint32_t)m.rank, t.count = 1, t.index = 0, t.data = (uint32_t)qm::kQuarterBytes;
+    sum_data_block(gather, file->sum(off, false), m.st);
+    return file->write(gather, qm::kDiskBytes, off, m.st, zone_for(t, true, zone_bytes));
   }
-  bool quarter_read(size_t off, int idx, qm::Trailer* t) override {
+  bool quarter_read(size_t off, int idx, BlockHead* t) override {
     need_scratch();
     file->read(gather, qm::kDiskBytes, off, m.st);
-    sum_block(gather, qm::kDiskBytes, file->sum(off, true), m.st);
+    sum_data_block(gather, file->sum(off, true), m.st);
     CUDA_CHECK(cudaMemcpyAsync(qpack + (size_t)idx * qm::kQuarterBytes, gather, qm::kQuarterBytes, cudaMemcpyDeviceToDevice, m.st));
-    uint8_t tb[qm::kTrailerBytes];
-    CUDA_CHECK(cudaMemcpyAsync(tb, gather + qm::kQuarterBytes, qm::kTrailerBytes, cudaMemcpyDeviceToHost, m.st));
+    uint8_t page[blockhead::kAtomicBytes];
+    CUDA_CHECK(cudaMemcpyAsync(page, gather + blockhead::kHeadOff, sizeof page, cudaMemcpyDeviceToHost, m.st));
     CUDA_CHECK(cudaStreamSynchronize(m.st));
-    return qm::trailer_unpack(tb, t);
+    return blockhead::head_unpack(page, t) == blockhead::Reading::kOk;
+  }
+  // the same for a batch (at most kJoinBatch images): the reads go out together (spill.h read_many), each block is then checked and packed as quarter_read does
+  void quarter_read_batch(const std::vector<size_t>& offs, std::vector<BlockHead>* heads, std::vector<uint8_t>* ok) override {
+    need_scratch();
+    heads->assign(offs.size(), BlockHead()), ok->assign(offs.size(), 0);
+    file->read_many(offs.data(), offs.size(), qm::kDiskBytes, m.st, [&](size_t j, const uint8_t* host) {
+      CUDA_CHECK(cudaMemcpyAsync(gather, host, Pool::round(qm::kDiskBytes), cudaMemcpyHostToDevice, m.st));
+      sum_data_block(gather, file->sum(offs[j], true), m.st);
+      CUDA_CHECK(cudaMemcpyAsync(qpack + j * qm::kQuarterBytes, gather, qm::kQuarterBytes, cudaMemcpyDeviceToDevice, m.st));
+      uint8_t page[blockhead::kAtomicBytes];
+      CUDA_CHECK(cudaMemcpyAsync(page, gather + blockhead::kHeadOff, sizeof page, cudaMemcpyDeviceToHost, m.st));
+      CUDA_CHECK(cudaStreamSynchronize(m.st));
+      (*ok)[j] = blockhead::head_unpack(page, &(*heads)[j]) == blockhead::Reading::kOk;
+    });
   }
   void exchange_staged(int n) override {
     need_scratch();
     gather_batch((size_t)n);
   }
-  void compare_sums(const std::vector<uint32_t>& numbers, const std::vector<qm::Trailer>& trailers, std::vector<uint8_t>* bad) override {
+  void compare_sums(const std::vector<uint32_t>& numbers, const std::vector<BlockHead>& heads, std::vector<uint8_t>* bad) override {
     need_scratch();
     bad->assign(numbers.size(), 0);
     for (size_t i = 0; i < numbers.size(); ++i) qm::piece_sums(piece_of(numbers[i]), (int)attn::kChunkEntries, d_tmp + i * 5, m.st);
@@ -419,8 +448,8 @@ class EngineDev : public StoreDev {
     CUDA_CHECK(cudaMemcpyAsync(now.data(), d_tmp, now.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost, m.st));
     CUDA_CHECK(cudaStreamSynchronize(m.st));
     for (size_t i = 0; i < numbers.size(); ++i) {
-      bool eq = now[i * 5 + 4] == trailers[i].wsum;
-      for (int q = 0; q < 4; ++q) eq = eq && now[i * 5 + q] == trailers[i].qsum[q];
+      bool eq = now[i * 5 + 4] == heads[i].wsum;
+      for (int q = 0; q < 4; ++q) eq = eq && now[i * 5 + q] == heads[i].qsum[q];
       (*bad)[i] = !eq;
     }
   }
@@ -508,31 +537,37 @@ class EngineDev : public StoreDev {
 
   // ---- the imager's calls (store_core.h): every one is queued on sg
   bool image_room(size_t bytes) override { return file->room(bytes); }
-  // piece c's quarter (the layout a slot holds), its five sums, and the trailer built on the device from them: no read of the sums by the host
-  uint64_t image_quarter(uint32_t c, size_t off, int handle, int list, int piece, int written) override {
+  // piece c's quarter (the layout a slot holds), its five sums, and the block's head built on the device from them and from what the host
+  // knows (`info`), with no read of the sums by the host
+  uint64_t image_quarter(uint32_t c, size_t off, const BlockHead& info, const std::vector<uint8_t>& zone_bytes) override {
     need_scratch();
     begin_cmd();
-    // The image is made in its staging slot: the quarter's gather, the trailer and the block's sum write and read the pinned memory the
+    // The image is made in its staging slot: the quarter's gather, the head and the block's sum write and read the pinned memory the
     // writer thread writes from, so no copy to staging follows (measured on a GB10: 0.49 ms for 64 units against 2.15 through
     // device scratch and a copy). DSGB10_IMAGE_SCRATCH=1 (a test control): the path of before, through gq and a copy.
     const bool scratch = image_scratch();
     uint64_t seq = 0;
-    uint8_t* blk = scratch ? gq : static_cast<uint8_t*>(file->stage(qm::kDiskBytes, off, sg, &seq));
-    qm::quarter(piece_of(c), blk, m.rank, written, sg);
-    qm::piece_sums(piece_of(c), written, d_five, sg);
-    qm::trailer_device(d_five, (uint32_t)m.rank, (uint32_t)handle, (uint32_t)list, (uint32_t)piece, (uint32_t)written, blk + qm::kQuarterBytes,
-                       qm::kTrailerBytes, sg);
-    sum_block(blk, qm::kDiskBytes, file->sum(off, false), sg);
-    return scratch ? file->write(gq, qm::kDiskBytes, off, sg) : seq;
+    BlockHead b = info;
+    b.rank = (uint32_t)m.rank, b.count = 1, b.index = 0, b.data = (uint32_t)qm::kQuarterBytes;
+    const auto zone = zone_for(b, true, zone_bytes);
+    uint8_t* blk = scratch ? gq : static_cast<uint8_t*>(file->stage(qm::kDiskBytes, off, sg, &seq, zone));
+    qm::quarter(piece_of(c), blk, m.rank, (int)info.written, sg);
+    qm::piece_sums(piece_of(c), (int)info.written, d_five, sg);
+    // the sums go with the block, in its zone's first page, to the writer thread (host memory in the staging path: a copy on this stream, behind the sums)
+    CUDA_CHECK(cudaMemcpyAsync(blk + blockhead::kHeadOff + blockhead::kSumsInPage, d_five, blockhead::kSumsBytes,
+                               scratch ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, sg));
+    sum_data_block(blk, file->sum(off, false), sg);
+    return scratch ? file->write(gq, qm::kDiskBytes, off, sg, zone) : seq;
   }
-  // a bookmark's bytes through gather_g; this rank's slice [r * Q, (r + 1) * Q) and the trailer's words after it, in one image block
-  uint64_t image_bookmark(const Nums& numbers, size_t bytes, size_t off, int handle, int list, int piece) override {
+  // a bookmark's bytes through gather_g; this rank's slice [r * Q, (r + 1) * Q), cut into the data areas of the image's blocks, each block with
+  // its head: the first block's head says what `info` says and has the sums, and each block after it says it continues the same save
+  uint64_t image_bookmark(const Nums& numbers, size_t bytes, const std::vector<size_t>& offs, const BlockHead& info, const std::vector<uint8_t>& zone_bytes) override {
     need_scratch();
     begin_cmd();
-    const size_t Q = qm::bk_slice(bytes), imgb = list == Store::kBkEnd ? sgeom::kEndImageBytes : sgeom::kBookmarkImageBytes;
+    const size_t Q = qm::bk_slice(bytes), n = qm::bk_blocks(bytes), imgb = n * qm::kDiskBytes;
+    if (offs.size() != n || n > blockhead::kMaxMarkerBlocks) die("state: a bookmark image of %zu blocks is given %zu", n, offs.size());
     uint8_t* img = gather_g + Pool::round(bytes);
-    if (qm::bk_trailer_off(bytes) + qm::kTrailerUsed > imgb || Pool::round(bytes) + imgb > gather_g_bytes)
-      die("state: a bookmark of %zu bytes does not fit its image block", bytes);
+    if (Pool::round(bytes) + imgb > gather_g_bytes) die("state: a bookmark of %zu bytes does not fit its image blocks", bytes);
     m.bk_copy(numbers, 0, gather_g, bytes, false, sg);
     for (int r = 0; r < 4; ++r) {  // the four slices' sums (the slice's owner is the seed), then the whole's
       const size_t from = (size_t)r * Q, len = from < bytes ? std::min(Q, bytes - from) & ~(size_t)7 : 0;
@@ -541,11 +576,21 @@ class EngineDev : public StoreDev {
     }
     qm::sum_exact(gather_g, bytes & ~(size_t)7, qm::kWholeSeed, d_five + 4, sg);
     CUDA_CHECK(cudaMemsetAsync(img, 0, imgb, sg));
-    const size_t mine = (size_t)m.rank * Q, len = mine < bytes ? std::min(Q, bytes - mine) : 0;
-    if (len) CUDA_CHECK(cudaMemcpyAsync(img, gather_g + mine, len, cudaMemcpyDeviceToDevice, sg));
-    qm::trailer_device(d_five, (uint32_t)m.rank, (uint32_t)handle, (uint32_t)list, (uint32_t)piece, (uint32_t)bytes, img + qm::bk_trailer_off(bytes), 0, sg);
-    sum_block(img, imgb, file->sum(off, false), sg);
-    return file->write(img, imgb, off, sg);
+    // the five sums go with the first block, in its zone's first page, to the writer thread
+    CUDA_CHECK(cudaMemcpyAsync(img + blockhead::kHeadOff + blockhead::kSumsInPage, d_five, blockhead::kSumsBytes, cudaMemcpyDeviceToDevice, sg));
+    for (size_t i = 0; i < n; ++i) {  // the slice in the data areas
+      const qm::Move mv = qm::bk_cut(bytes, m.rank, i);
+      if (mv.len) CUDA_CHECK(cudaMemcpyAsync(img + mv.dst, gather_g + mv.src, mv.len, cudaMemcpyDeviceToDevice, sg));
+    }
+    sum_data_block(img, file->sum(offs[0], false), sg);  // the image's sum is kept at its first block, over its data area
+    uint64_t seq = 0;
+    for (size_t i = 0; i < offs.size(); ++i) {  // the writer takes them in this order; each block's zone is made by it
+      BlockHead b = info;
+      b.rank = (uint32_t)m.rank, b.count = (uint32_t)n, b.index = (uint32_t)i, b.data = (uint32_t)qm::bk_cut(bytes, m.rank, i).len;
+      if (i) b.kind = blockhead::kContinuation;
+      seq = file->write(img + i * qm::kDiskBytes, qm::kDiskBytes, offs[i], sg, i == 0 ? zone_for(b, true, zone_bytes) : zone_for(b, false));
+    }
+    return seq;
   }
   void image_end(uint64_t seq) override {
     cmd_open = false;
@@ -579,40 +624,41 @@ class EngineDev : public StoreDev {
   void image_wait() override {
     if (sg) CUDA_CHECK(cudaStreamSynchronize(sg));
   }
-  // a bookmark's slice image read into the batch at unit idx (the units are consecutive quarters of the batch buffer)
-  bool bookmark_read(size_t off, size_t bytes, int idx, qm::Trailer* t) override {
+  // a bookmark's slice image read into the batch at unit idx (the units are consecutive quarters of the batch buffer: unit j is block j's data area)
+  bool bookmark_read(const std::vector<size_t>& offs, size_t bytes, int idx, BlockHead* t) override {
     need_scratch();
-    const size_t Q = qm::bk_slice(bytes), imgb = bytes == m.core->end_bytes() ? sgeom::kEndImageBytes : sgeom::kBookmarkImageBytes;
-    const int units = (int)((Q + qm::kQuarterBytes - 1) / qm::kQuarterBytes);
+    const size_t n = qm::bk_blocks(bytes);
+    if (offs.size() != n || n > blockhead::kMaxMarkerBlocks) return false;  // an image with a different number of blocks than this build gives the bookmark (a file of another layout) is refused, never read
+    const int units = (int)n;
     if (idx + units > kBatch) die("state: a bookmark of %d units at %d of a batch of %d", units, idx, kBatch);
-    file->read(gather, imgb, off, m.st);
-    sum_block(gather, imgb, file->sum(off, true), m.st);
+    for (size_t i = 0; i < n; ++i) file->read(gather + i * qm::kDiskBytes, qm::kDiskBytes, offs[i], m.st);
+    sum_data_block(gather, file->sum(offs[0], true), m.st);
     CUDA_CHECK(cudaMemsetAsync(qpack + (size_t)idx * qm::kQuarterBytes, 0, (size_t)units * qm::kQuarterBytes, m.st));
-    CUDA_CHECK(cudaMemcpyAsync(qpack + (size_t)idx * qm::kQuarterBytes, gather, Q, cudaMemcpyDeviceToDevice, m.st));
-    uint8_t tb[qm::kTrailerUsed];
-    CUDA_CHECK(cudaMemcpyAsync(tb, gather + qm::bk_trailer_off(bytes), sizeof tb, cudaMemcpyDeviceToHost, m.st));
+    uint8_t page[blockhead::kMaxMarkerBlocks][blockhead::kAtomicBytes];
+    for (size_t i = 0; i < n; ++i) {
+      const qm::Move mv = qm::bk_unit(bytes, i);
+      if (mv.len) CUDA_CHECK(cudaMemcpyAsync(qpack + (size_t)idx * qm::kQuarterBytes + mv.dst, gather + mv.src, mv.len, cudaMemcpyDeviceToDevice, m.st));
+      CUDA_CHECK(cudaMemcpyAsync(page[i], gather + i * qm::kDiskBytes + blockhead::kHeadOff, blockhead::kAtomicBytes, cudaMemcpyDeviceToHost, m.st));
+    }
     CUDA_CHECK(cudaStreamSynchronize(m.st));
-    uint8_t full[qm::kTrailerBytes] = {};
-    std::memcpy(full, tb, sizeof tb);
-    return qm::trailer_unpack(full, t);
+    if (blockhead::head_unpack(page[0], t) != blockhead::Reading::kOk) return false;
+    for (size_t i = 1; i < n; ++i) {  // each block after the first is the continuation of the same save, in its place
+      BlockHead c;
+      if (blockhead::head_unpack(page[i], &c) != blockhead::Reading::kOk || !blockhead::continues(*t, c, (uint32_t)i, (uint32_t)(offs[i] / qm::kDiskBytes))) return false;
+    }
+    return true;
   }
   // the four ranks' slices (units idx.. of the exchanged batch, rank by rank) laid end to end, put into `numbers`, and checked against the
-  // trailer's four slice sums and the whole's
-  bool bookmark_put(const Nums& numbers, size_t bytes, int idx, const qm::Trailer& t) override {
+  // head's four slice sums and the whole's
+  bool bookmark_put(const Nums& numbers, size_t bytes, int idx, const BlockHead& t) override {
     need_scratch();
     const size_t Q = qm::bk_slice(bytes);
-    const int units = (int)((Q + qm::kQuarterBytes - 1) / qm::kQuarterBytes);
-    for (int r = 0; r < 4; ++r) {
-      const size_t from = (size_t)r * Q;
-      if (from >= bytes) continue;
-      const size_t len = std::min(Q, bytes - from);
-      for (int j = 0; j < units; ++j) {
-        const size_t o = (size_t)j * qm::kQuarterBytes;
-        if (o >= len) break;
-        CUDA_CHECK(cudaMemcpyAsync(gather + from + o, exbuf + ((size_t)(idx + j) * 4 + r) * qm::kQuarterBytes, std::min(qm::kQuarterBytes, len - o),
-                                   cudaMemcpyDeviceToDevice, m.st));
+    const size_t units = qm::bk_blocks(bytes);
+    for (int r = 0; r < 4; ++r)
+      for (size_t j = 0; j < units; ++j) {
+        const qm::Move mv = qm::bk_join(bytes, r, j);
+        if (mv.len) CUDA_CHECK(cudaMemcpyAsync(gather + mv.dst, exbuf + (size_t)idx * 4 * qm::kQuarterBytes + mv.src, mv.len, cudaMemcpyDeviceToDevice, m.st));
       }
-    }
     m.bk_copy(numbers, 0, gather, bytes, true);
     uint64_t* five = d_tmp;
     for (int r = 0; r < 4; ++r) {
@@ -639,6 +685,7 @@ void Model::Impl::make_store() {
   g.image_bytes = chunk_image(), g.snap_bytes = snap_bytes(false), g.end_bytes = end_bytes(false);
   g.poison = pool_poison;
   g.split = opt.kv_split;
+  g.reserve_pct = opt.ssd_reserve_pct, g.reserve_floor = 2048;
 #ifndef PICO_OLD_RULES
   g.end_own = opt.imager;  // the end bookmark may take the numbers of the conversation's own oldest window bookmarks (store_core.cpp own_bookmarks_out)
   g.imager = opt.imager, g.mark = opt.imager && opt.kv_split;  // every write is a quarter in the background; a split mode also marks
@@ -967,19 +1014,23 @@ void Model::state_copy_snaps(int src, int dst, int upto) { d_->core->copy_snaps(
 void Model::state_drop_snap(int h, int pos) { d_->core->drop_snap(h, pos); }
 void Model::state_flush(int h) { d_->core->flush(h); }
 bool Model::state_disk_resize(size_t bytes) { return d_->core->disk_resize(bytes); }
-uint64_t Model::state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes,
-                                 std::string* why) {
-  return d_->core->kept_check(base, run_id, max_age_s, bytes, why);
+uint64_t Model::state_kept_check(const std::string& base, size_t* bytes, std::string* why, uint64_t* ident) {
+  return d_->core->kept_check(base, 0, 0, bytes, why, ident);  // (the trace's old run id and age: nothing decides by them)
 }
-void Model::state_disk(const std::string& base, size_t bytes, size_t staging, bool reuse, uint64_t run_id) {
-  d_->core->disk(base, bytes, staging, reuse, run_id);
-}
-void Model::state_keep(uint64_t gen) { d_->core->keep(gen); }
-void Model::state_checkpoint(uint64_t gen) { d_->core->checkpoint(gen); }
-std::vector<int> Model::state_checkpointed() const { return d_->core->checkpointed(); }
+void Model::state_disk(const std::string& base, size_t bytes, size_t staging, bool reuse, uint64_t set) { d_->core->disk(base, bytes, staging, reuse, 0, set); }
+void Model::state_sync() { d_->core->sync_file(); }
 uint64_t Model::state_version() const { return d_->core->version(); }
-uint64_t Model::state_kept() const { return d_->core->kept_generation(); }
+bool Model::state_reused() const { return d_->core->reused(); }
+std::vector<Model::KeptConv> Model::state_take_kept() {
+  std::vector<Model::KeptConv> v;
+  for (StoreCore::KeptConv& c : d_->core->take_kept()) v.push_back({c.h, c.saved, c.end_pos, c.conv, std::move(c.part)});
+  return v;
+}
+bool Model::state_read_ids(int h, size_t n, std::vector<int32_t>* out, std::string* why) { return d_->core->read_ids(h, n, out, why); }
+bool Model::state_ids_on_disk(int h, size_t n) const { return d_->core->ids_on_disk(h, n); }
+bool Model::state_encoder_stale() const { return d_->core->encoder_stale(); }
 std::vector<int> Model::state_sessions() const { return d_->core->sessions(); }
+uint64_t Model::state_next_handle() const { return d_->core->next_handle(); }
 size_t Model::state_disk_capacity() const { return d_->core->disk_capacity(); }
 size_t Model::state_disk_bytes() const { return d_->core->disk_bytes(); }
 std::string Model::state_disk_path() const { return d_->core->disk_path(); }
@@ -1052,6 +1103,33 @@ void Model::state_unspill(int h, int max_numbers, int upto) {
 }
 int Model::state_unspill_left(int h, int upto) const { return d_->core->unspill_left(h, upto); }
 void Model::state_set_factor(int h, int factor) { d_->core->set_factor(h, factor); }
+void Model::state_set_conv(int h, uint64_t conv) { d_->core->set_conv(h, conv); }
+void Model::state_set_zone_sources(ZoneIds ids, ZoneServer server) {
+  EngineDev& d = static_cast<EngineDev&>(*d_->store_dev);
+  d.ids_src = std::move(ids), d.server_src = std::move(server);
+}
+void Model::state_set_reserve(int pct) { d_->core->g.reserve_pct = pct; }
+Model::ReserveCounts Model::reserve_counts() const {
+  const StoreCore::ReserveCounts& c = d_->core->reserve_counts;
+  return {c.takes, c.early_frees, c.early_blocks, c.into_reserve, c.ns, c.ns_max};
+}
+Model::SyncStats Model::sync_stats() const {
+  SyncStats r;
+  const EngineDev& d = static_cast<const EngineDev&>(*d_->store_dev);
+  if (!d.file) return r;
+  const SpillFile::SyncStats s = d.file->sync_stats();
+  r.syncs = s.syncs, r.ns_sum = s.ns_sum, r.ns_max = s.ns_max, r.bytes_sum = s.bytes_sum, r.bytes_max = s.bytes_max, r.synced_seq = s.synced_seq, r.oldest_unsynced_s = s.oldest_unsynced_s;
+  return r;
+}
+Model::ZoneCounts Model::zone_counts() const {
+  const StoreCore::ZoneCounts& c = d_->core->zone_counts;
+  ZoneCounts r;
+  r.piece_ids = c.piece_ids, r.id_bytes = c.id_bytes, r.ids_missing = c.ids_missing, r.markers = c.markers, r.records = c.records, r.no_record = c.no_record();
+  r.no_record_piece = c.no_record_piece, r.no_record_big = c.no_record_big, r.no_record_other = c.no_record_other, r.rec_no_server = c.rec_no_server, r.tables = c.tables;
+  r.record_bytes = c.record_bytes, r.server_bytes = c.server_bytes, r.marks_cut = c.marks_cut, r.table_pieces = c.table_pieces;
+  r.ids_ns = c.ids_ns, r.ids_max_ns = c.ids_max_ns, r.rec_ns = c.rec_ns, r.rec_max_ns = c.rec_max_ns;
+  return r;
+}
 int Model::state_factor(int h) const { return d_->core->factor(h); }
 Model::StateInfo Model::state_info(int h) const {
   const StoreCore::Info i = d_->core->info(h);

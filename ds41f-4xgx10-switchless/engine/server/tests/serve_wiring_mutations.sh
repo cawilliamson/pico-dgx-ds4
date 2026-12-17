@@ -82,6 +82,12 @@ MUTS = [
     ("a second rendezvous in main's start vote", 'server/main.cpp', '      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n',
      '      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n'),
     ("a rank that does not call the off vote after a verdict", 'server/main.cpp', '        m.vision_beside_off(ring);\n', ''),
+    ("a session made for a request is not told its conversation", 'server/serve.cpp', '      ad.new_session = true;', '      ad.new_session = false;'),
+    ("a kept session is told the key, not the owner's conversation", 'server/serve.cpp', 'const uint64_t conv = s.owner ? s.owner : id;', 'const uint64_t conv = id;'),
+    ("the zone's sources are given after the kept sessions load", 'server/serve.cpp', '  s.install_zone_sources();\n  s.load_kept();', '  s.load_kept();\n  s.install_zone_sources();'),
+    ("the session is looked up for every piece", 'server/serve.cpp', 'if (zone_s_ && zone_gen_ == sess_gen_ && zone_h_ == h && zone_s_->h == h) return zone_s_;', 'if (false) return zone_s_;'),
+    ("the ids are read from their file", 'server/serve.cpp', 'if (!x || x->ids_out || pos < 0', 'if (!x || pos < 0'),
+    ("a thread started outside the socket's class", 'server/serve.cpp', '  void sweep() {', '  void sweep_threaded() { std::thread([] {}).detach(); }\n  void sweep() {'),
     ("the verdict is not decided from the votes", 'server/main.cpp', 'const startvote::Verdict verdict = startvote::decide(all);', 'const startvote::Verdict verdict = startvote::Verdict::Ok;'),
 ]
 

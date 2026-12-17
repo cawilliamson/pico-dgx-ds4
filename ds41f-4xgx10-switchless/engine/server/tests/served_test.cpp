@@ -24,7 +24,7 @@ static const std::map<std::string, std::string> kFlagValues = {
     {"--max-ctx", "4194304"}, {"--slots", "32"},         {"--big-slots", "0"},           {"--pool-free-gib", "6.3"},
     {"--prefill-rows-max", "16384"}, {"--engram-vram", "on"}, {"--disk-gib", "512"},     {"--engram-cache-mib", "2032"},
     {"--front-mib", "840"},   {"--media-mib", "2048"},   {"--pscan", "all"},             {"--kv-split", "tiered"},
-    {"--keep-gib", "64"},     {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock"},
+    {"--memlimit-socket", "~/dsgb10/run/pico-memlimit.sock"},
 };
 static const std::vector<std::string> kSwitches = {"--draft-head4", "--draft-markov8", "--leases"};
 static const std::map<std::string, std::string> kEnvValues = {

@@ -2,6 +2,7 @@
 // only (no CUDA header), so the bookkeeping builds and runs on the host. Each constant is checked against the header that owns
 // it in state.cu (static_assert), so the two cannot drift.
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -17,11 +18,27 @@ constexpr size_t kPoolGrain = 64 << 10;                             // the disk 
 constexpr size_t kBk = (size_t)kChunkEntries * 256;                 // a bookmark number's bytes: its KV slice, 2 MiB
 constexpr int kSlotShift = 2;                                       // a quarter slot is (number << 2) | quarter
 constexpr size_t kQuarterBytes = quarter::kQuarterBytes;            // a quarter slot's bytes: a quarter of a number in every array
-constexpr size_t kQuarterDiskBytes = quarter::kDiskBytes;           // a quarter's image on the disk tier: 12 grains, its trailer after it
-// An image of a window bookmark and of the end bookmark under the imager: this rank's slice of its bytes and the trailer's used words,
-// in one block of whole quarter images (a quarter's disk bytes, twice for the end)
-constexpr size_t kBookmarkImageBytes = kQuarterDiskBytes, kEndImageBytes = 2 * kQuarterDiskBytes;
+constexpr size_t kQuarterDiskBytes = quarter::kDiskBytes;           // a quarter's image on the disk tier: 12 grains, the quarter, then the zone with its head
+// An image of a bookmark under the imager is this rank's slice of its bytes in the data areas of as many blocks as the slice needs (a block
+// is a quarter image's size), each block with its head: one for a window bookmark, two or three for the end bookmark, by its size (with the
+// draft module's windows three). `kMaxEndImageBytes` is the largest size the end bookmark's image can have, for the buffers made before the settings
+// are known.
+constexpr size_t kBookmarkImageBytes = kQuarterDiskBytes;
+constexpr size_t kMaxEndImageBytes = blockhead::kMaxMarkerBlocks * kQuarterDiskBytes;
+constexpr size_t bookmark_image_bytes(size_t bookmark_bytes) { return quarter::bk_blocks(bookmark_bytes) * kQuarterDiskBytes; }
 static_assert(quarter::kEntries == (1u << kChunkShift) && kQuarterDiskBytes % kPoolGrain == 0, "a quarter's block is whole grains");
+
+// the entries of list k's piece i that hold saved positions when `saved` positions are saved: all of them for a full piece, the written count for the last
+inline int piece_entries(int saved, int k, size_t i) {
+  const int ratio = k < 3 ? 2 : 1, total = (saved + ratio - 1) / ratio;
+  return std::min(kChunkEntries, total - (int)i * kChunkEntries);
+}
+
+// the pieces of list k that hold saved positions when `saved` positions are saved (the entries the step reaches past them are not pieces of the conversation)
+inline int pieces_holding(int saved, int k) {
+  const int ratio = k < 3 ? 2 : 1, total = (saved + ratio - 1) / ratio;
+  return total <= 0 ? 0 : (total + kChunkEntries - 1) / kChunkEntries;
+}
 
 // What the engine tells the store about itself once, when it makes it.
 struct StoreGeom {
@@ -42,6 +59,9 @@ struct StoreGeom {
   // kept index is K5. The engine sets it (state.cu make_store); a host test that tests the old rules leaves it false.
   bool imager = false;
   bool mark = false;                      // with the imager: a settle marks the idle conversations (--kv-split tiered | max); off images and marks nothing
+  // The disk tier keeps this share of its blocks free (percent, and at least `reserve_floor` blocks): a take that would leave fewer first frees the least recently used conversation, so a block
+  // freed is not written over soon. It is the same on every rank (the first rank's value). 0 means none.
+  int reserve_pct = 0, reserve_floor = 0;
   bool end_own = false;                   // with the imager: the end bookmark's take may send the conversation's own window bookmarks to their images
                                           // (a store with nothing else to give). A trace recorded before the setting replays without it
 };

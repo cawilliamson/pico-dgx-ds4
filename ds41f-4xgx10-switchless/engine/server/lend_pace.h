@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "model/store_geom.h"
+
 namespace lendpace {
 
 struct State {
@@ -154,13 +156,19 @@ inline bool setting_now(bool differs, bool idle, bool running) {
 #endif
 }
 
+// The size the disk tier has when `asked` GiB is set: the tier is made of whole blocks (model/block_pool.h), so the size in force is a multiple of a block,
+// the GiB asked for, rounded down, never exactly it.
+inline uint64_t ssd_tier_bytes(int64_t asked) {
+  return ((uint64_t)asked << 30) / model::sgeom::kQuarterDiskBytes * model::sgeom::kQuarterDiskBytes;
+}
+
 // The disk tier's size waiting for a moment with no request in flight, after a CONFIG asks for `asked` GiB: `pending` the size already waiting
 // (0: none), `cap_bytes` the size in force (0: no disk tier). A field outside 1..131071 (not sent) changes nothing; a size other than the one in
 // force waits; the size in force takes back the one waiting, so the last size asked for is the one the tier ends at.
 // PICO_OLD_RULES: the size in force was ignored, and the size waiting was applied later all the same.
 inline int64_t ssd_pending_after(int64_t asked, uint64_t cap_bytes, int64_t pending) {
   if (asked < 1 || asked > 131071 || cap_bytes == 0) return pending;
-  if ((uint64_t)asked << 30 != cap_bytes) return asked;
+  if (ssd_tier_bytes(asked) != cap_bytes) return asked;
 #ifdef PICO_OLD_RULES
   return pending;
 #else

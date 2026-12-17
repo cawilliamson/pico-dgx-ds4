@@ -536,9 +536,8 @@ prefill's log-probability); at the defaults it passes 17 of 17, and `--exact` 9 
 by default the fleet file's `RANK<r>_SPILL`: `/data/dsgb10/spill` on rank 0 (its USB4 SSD) and `~/dsgb10/spill` on the others (NVMe).
 - At startup each rank removes any earlier file and offers its free space less 32 GiB, at most
   `--disk-gib` (default 32). Every rank makes a file of the smallest offer (none under 1 GiB) with
-  `posix_fallocate`, opened `O_DIRECT`, mode 0600 in a directory of mode 0700. The file is removed
-  at exit, unless a planned stop keeps it, with its sessions, for the next start, which then opens it
-  as it is ([Kept sessions](#kept-sessions)).
+  `posix_fallocate`, opened `O_DIRECT`, mode 0600 in a directory of mode 0700. The file stays at
+  exit: the next start opens it as it is and takes its conversations from it ([Kept sessions](#kept-sessions)).
   On 2026-10-12 the boxes had 209 GiB, 178 GiB, 1.3 TiB and 831 GiB free, so the cap could go to
   about 145 GiB.
   32 GiB holds about 170 thinned sessions of 128k, or 110 of 250k.
@@ -549,6 +548,10 @@ by default the fleet file's `RANK<r>_SPILL`: `/data/dsgb10/spill` on rank 0 (its
   model's stream, after whatever wrote the block, and frees the block in the store at once. A writer
   thread waits for the copies' event and writes them out. A spill waits for the disk only when the
   staging is full.
+- A sync thread makes the writes durable: `fdatasync` every `--ssd-sync-ms` (5,000) when anything was written since the last
+  one, or at once when `--ssd-sync-mib` (1,024) MiB were. It holds no lock while it waits for the disk, and it is stopped before the
+  file is closed. `serve: SSD syncs:` says once a minute how many syncs were made, their time (mean and longest), the bytes written
+  before one, how long the oldest write that is not yet durable has waited, and how long the oldest finished turn waits for its copy.
 - Eviction is otherwise unchanged. Between requests, the server spills least recently used sessions
   down to its budget (`serve: spill session …`). Inside a request, an allocation that finds the store
   full spills its victim.
@@ -711,10 +714,8 @@ the design, steps B1 and B2).
   febc7dc54ee40a39 at k = 1 and with drafts, 16k CED 81f772ab79a950e4, long28k CED 14650fb0739d0383, until
   2026-10-13 the hash's seed, see [Golden check](#golden-check); now 8f08a153d415c5c8) at 17.90, 9.21 and
   18.00 ms per token (1k at k = 1, 1k with drafts, 16k CED), against the release's
-  17.93, 9.21 and 17.96. With `--slots 4`, kept sessions come back after a planned stop and not after a
-  crash, an age past `--keep-days` or another run id (kept_test, as with one slot); and disk_test
-  passes on a spilling server (14 sessions spilled, 10 back from the disk) and a store-only one, 4 of 4
-  checks against cold each, their 12 requests equal.
+  17.93, 9.21 and 17.96. With `--slots 4`, disk_test passes on a spilling server (14 sessions spilled, 10 back from the
+  disk) and a store-only one, 4 of 4 checks against cold each, their 12 requests equal.
 - **Steps.** A batch step's median: 23.0–23.4 ms at two rows, 27.1–28.2 at three, 33.2–33.9 at four,
   against 17.9 ms for one ([batching.md](batching.md) estimated 23.2, 27.8 and 32.4).
 - **Throughput.** Four requests together made 1,056 tokens in 11.49 s from the first submit, their
@@ -800,7 +801,7 @@ session store can be a few GiB. `run4.sh stop` sends SIGTERM to rank 0 only and 
 server ends the request in flight (one that has sent no token ends UNAVAILABLE, "the server is
 stopping"; one that has sent tokens ends CANCELLED, and dsfront ends that reply with a 503 or, in a
 stream, its error event), keeps its
-sessions for the next start when `--keep-gib` is above 0 ([Kept sessions](#kept-sessions)), sends
+sessions for the next start (every conversation written out and the cache file synced: [Kept sessions](#kept-sessions)), sends
 `kCmdStop`, and all four ranks leave the ring together; then whatever is still running on any box is
 killed. Killing a worker first
 failed the others in the middle of that (`socket read: peer closed`, a core dump, in every server log
@@ -874,7 +875,6 @@ Settings come from the environment of `start`, which writes them to `run/setting
 | `MIN_AVAIL_GIB` | 100 GiB | the MemAvailable every box needs before the engine starts |
 | `DSGB10_YIELD_IDLE_S` | 600 s | the ring is lent to a job that waits for it once dsfront has had no request for this long ([Borrowing the ring](#borrowing-the-ring)) |
 | `DSGB10_HOLD_S` | 600 s | while the engine is down (lent, or restarting), dsfront holds a request this long, then answers 503 with `Retry-After: 60` |
-| `DSGB10_KEEP_GIB` | 4 | an engine stop (`stop`, `restart`, a lend) keeps the sessions for the next start: those in the disk tier, and those in device memory, the most recently used first, up to this many GiB written at the stop. 0: nothing is kept, nor taken back ([Kept sessions](#kept-sessions)) |
 | `FLEET` | `fleet/homelab.conf` | the fleet file: the workers, the ring lock, `SERVICE_DIR` and each rank's files. It is read from the environment of every command, `stop` and `status` too, not from `run/settings`; `start` copies it beside the engine on every box as `bin/fleet.conf` |
 | `DSGB10_HOME`, `DSGB10_MOCK` | the fleet's `SERVICE_DIR` (`~/dsgb10/service`), 0 | a test instance: `DSGB10_MOCK=1` runs dsfront's mock engine in place of the four ranks, on rank 0 alone, and touches no rank, worker or page cache. It must have its own `DSGB10_HOME` and `RING_LOCK` (the script refuses otherwise) and a free port, set for every command, `stop` and `status` too |
 
@@ -1193,67 +1193,71 @@ before `ring_run`):
 
 ### Kept sessions
 
-A planned stop of the engine keeps its sessions for the next start. After a lend, a `restart` or a
-deploy of the same build, a conversation's next turn finds its state on disk rather than prefilling
-the whole conversation again. A crash keeps nothing.
+The cache file is the cache: the disk tier's file stays when the engine stops, and the next start takes its conversations from it. After a lend, a
+`restart` or a deploy, a conversation's next turn finds its state on disk rather than prefilling the whole conversation again. A crash keeps what
+was written and synced (a sync thread syncs every `--ssd-sync-ms`, 5,000, or past `--ssd-sync-mib`, 1,024); the conversations not yet written are lost.
 
 ```
-engine/server/service.sh stop --forget                  # stop, then remove what stops kept, on every box, and dsfront's table
-engine/server/service.sh forget                         # the same while stopped (refused while it runs: its stop would keep them again)
-DSGB10_KEEP_GIB=0 engine/server/service.sh restart      # from then on nothing is kept, nor taken back
+engine/server/service.sh stop --forget                  # stop, then remove the cache files on every box, and dsfront's table
+engine/server/service.sh forget                         # the same while stopped (refused while it runs)
+engine/server/service.sh restart                        # with --cache-wipe given to the engine: one start with a new, empty cache
 ```
 
-**The stop.** On SIGTERM (`service.sh stop` and `restart`, a lend, `run4.sh stop`), with `--keep-gib
-N` above 0 and a disk tier, rank 0's server ends the requests in flight (paused ones and those
-waiting for their turn too: "the server is stopping"), then:
+**The stop.** On SIGTERM (`service.sh stop` and `restart`, a lend, `run4.sh stop`) rank 0's server ends the requests in flight (paused ones and
+those waiting for their turn too: "the server is stopping"), then:
 - moves every slot's session's state into the store, as taking its slot for another session would;
-- frees the sessions unused for `--keep-days` (7);
-- spills the sessions still in device memory to the disk tier, the most recently used first, as far
-  as N GiB (the service's `DSGB10_KEEP_GIB`, 4), and frees the rest. That bounds the stop's writes.
-  Sessions already on disk stay. When the file is full, a spill drops its least recently used
-  sessions, as any spill does;
-- sends `kStKeep` with a random generation. Every rank waits for its writes, `fdatasync`s its file
-  and writes its index, `rank<r>.<tag>.index`: each session's blocks and their checksums, the store's
-  layout, the run id (below), the generation and the time;
-- writes the kept sessions' histories, `server.<tag>.index`: each session's id, the tokens its state
-  holds, the images among them (where each starts, its rows, its hash: without them the next start
-  would reuse an image conversation only up to its first image), its restart ranges and when it was
-  last used. Same generation. Then the ranks stop together
-  (`kCmdStop`).
+- writes every conversation out, nothing trimmed: one in device memory is spilled (what has no image gets one, then it leaves memory), one
+  already out gets the images it still lacks (its window and end markers). When the file is full, the least recently used conversations
+  go for room, as at any time;
+- sends `kStSync`: every rank waits for its writes and `fdatasync`s its file.
+Nothing else is written: no index of the sessions, no file of token ids. `--keep-gib` is accepted and ignored (one line at the start says so).
+dsfront saves its session table at its own stop (`--table-file`; the service's is `run/front.table`): each session's text and token ids, by which a
+restarted dsfront sends a conversation's next turn to the same session. During a lend dsfront keeps running, and its table stays in memory.
 
-dsfront saves its session table at its own stop (`--table-file`; the service's is `run/front.table`):
-each session's text and token ids, by which a restarted dsfront sends a conversation's next turn to
-the same session. During a lend dsfront keeps running, and its table stays in memory.
+**The start.** Each rank checks its file: a regular file of this user, mode 0600, whole blocks, with a header that is whole, written with this
+build's sizes and for this rank. The four ranks share what they found (one all-gather: the offer of space, whether the file is fit, its size and
+the header's identity: the file set and the three version numbers) and reuse their files only when every one is fit, the sizes and identities are
+the same and the file fits the smallest offer; otherwise every rank makes a new file. Then the scan below chooses the conversations.
 
-**The start.** Each rank reads its index and checks:
-- the magic, its rank, the run id, the store's layout, and a hash over the records;
-- the age: an index written more than `--keep-days` ago is cleared;
-- every record: handles unique, blocks on the 64 KiB grain, inside the file, none overlapping;
-- the file beside it: a regular file of this user, mode 0600, of the size the index names.
+Anything else makes new files, and every rank starts empty:
+- **A new build keeps everything.** Nothing about the program, the weights, the abliteration file or the options decides: only the
+  file's layout and the three version numbers in its header (`model/cache_versions.h`). A raised cache-format or model-results number
+  makes new files; a raised image-encoder number drops the conversations that hold images and keeps the text ones (the header is
+  then written anew with the build's number). A developer raises a number in the commit that makes the old bytes wrong.
+- **`--cache-wipe`** makes the cache file anew on all four ranks (a new file set) at that start, and says so in one line. It is for
+  one start: remove it afterwards, or every start empties the cache.
+- **A missing, damaged or foreign file** on any rank, or two ranks' files of different sizes or file sets: every rank starts empty.
 
-The ranks then share their generations and file sizes (an allgather). If every rank's index checks
-out with the same generation, and the file fits every rank's offer, every rank opens its file as it
-is. Its sessions become spilled sessions of the disk tier. They come back on demand like any other,
-each block checked against its checksum. Rank 0's server takes the histories of the same generation,
-and frees any session of the store they do not name. So the front-end's session ids find their
-sessions as before the stop. The indexes are removed once read, so a crash from then on starts clean.
+A conversation's age is not looked at at a start: `--keep-days` (30) drops a conversation unused that long while serving.
+A kept block that comes back different from its checksum cuts its conversation at that piece, the same on every rank, and says so
+(`state: session …`).
 
-Anything else starts clean, and every rank removes the kept files:
-- **A new build.** The run id is a hash of the binary's bytes, of the weights' and the Engram files'
-  paths, sizes and times, and of the options that change what a request computes (`--max-ctx`,
-  `--exact`, drafts, the drafter head's FP8, `--prefill-rows`, `--small-rows`, `--snap-every`,
-  `--no-engram`, `--layers`, `--first`, `--ring-cap`, `--draft-head4`, `--draft-markov8`). So a deploy with a new engine binary fails the
-  check and starts clean. That is meant: the old build's state need not be the new one's.
-- **A crash** (`kill -9`, a dead peer, an OOM) writes nothing. The indexes of the last planned stop
-  went when that start read them.
-- **A stop that failed partway**: a rank died, or could not write its index. The generations then
-  differ, or an index is missing.
-- **A damaged or foreign file**, or one older than `--keep-days`.
-- **`--keep-gib 0`**: nothing is kept, and nothing is taken back.
+**What the file's blocks say about the conversations (the start's rebuild).** Every block of the disk tier's file is a head, a
+data area and a zone of 14 pages (`model/block_head.h`); the head says whose block it is. Besides the data:
 
-A kept block that comes back different from its checksum stops the engine (`state: session …, kept
-by an earlier run, came back different from the disk`), so that no turn continues from a wrong state.
-The next start is clean.
+- a **list-3 piece** carries its token ids in its zone (4 bytes an entry, at most 8,192), copied from rank 0's server when the
+  image is queued, never read from a file or waited for; a piece whose ids are out in their file is written without them;
+- a **window marker or the end marker** carries a record (`model/record.h`): the conversation's id, its positions, the table of
+  pieces (list, piece, block and save number: a pointer is exact) and the images of the older window markers. The table is
+  the same bytes on every rank but for the flag that says rank 0's part is there (the blocks and save numbers are the store's
+  replicated state); the server's part (owner, epoch, images, restart points) is rank 0's alone.
+
+The conversation's id (the front end's session id, or its owner's when the entry is an alternate) reaches every rank in the
+state operation `kStConv`, with the attach of a new session and for each kept session at a start. The record is at most 47,668
+bytes at 4,194,304 positions with 600 images and the most restart snapshots read back; when it would be more, the oldest window
+markers leave the table, then the oldest encoder snapshots, and never a piece (a conversation whose pieces alone do not fit
+has no record). A window marker's record describes the conversation at its own position, with no end bookmark and no count above it. `serve: SSD zones:` says, once a minute, how many ids and records were made and what it cost the engine's thread.
+
+**A start keeps what the file's blocks say.** Each rank scans its file's heads, and the four agree on one marker for each
+conversation id: the newest that is whole in every rank's file (its zone's sum, its record, its further blocks, every piece it
+names with the save number it names; on rank 0 also the ids in the list-3 pieces and the server's part). The ranks make the same
+calls whatever the file holds: a count, the candidates in chunks of at most 64 KiB, then each rank's mask of the candidates that
+are whole in its file; a conversation none of whose candidates is whole in all four files gets the next ones, until it has one. A
+rank whose file is missing or differs makes all four start clean. `state: the conversations the file's blocks give back (rank
+r): ...` says what each rank found. No index is read; a recovered image has no "as sent" checksum, so a read-back is checked by
+its head's sums. The server makes its sessions of the part rank 0's record carries, and a conversation's ids are read from its
+list-3 pieces when a request uses it (each zone checked against its head's sum); ids leave the server's memory only for a
+conversation that is wholly out of the store's memory and whose pieces hold them.
 
 **What is kept, where, and for how long.** The kept files hold what the conversations left: the token
 histories are the conversations themselves, and dsfront's table holds their text.
@@ -1261,8 +1265,6 @@ histories are the conversations themselves, and dsfront's table holds their text
 | file | where | holds |
 |---|---|---|
 | `rank<r>.service.spill` | every box's spill directory (`RANK<r>_SPILL`): `/data/dsgb10/spill` on rank 0, `~/dsgb10/spill` on the others | rank r's slice of each session's state: compressed caches, window and end snapshots. It is the disk tier's file (`--disk-gib`, 32 GiB), reused as it is |
-| `rank<r>.service.index` | beside it | each session's blocks and checksums |
-| `server.service.index` | beside rank 0's, on rank 0 | each session's id and token history |
 | `front.table` | `~/dsgb10/service/run` on rank 0 | each dsfront session's text and token ids |
 
 - **Private.** Every one is mode 0600, in a directory of mode 0700. The engine makes its spill
@@ -1274,14 +1276,13 @@ histories are the conversations themselves, and dsfront's table holds their text
   any checkout.
 - **Never in the logs.** They give counts, sizes and times, never tokens or text.
 - **The service's own.** The service runs the engine with `--disk-tag service`, so its files are
-  `rank<r>.service.*` and `server.service.index`. A development run uses no tag (`rank<r>.spill`) or
+  `rank<r>.service.spill`. A development run uses no tag (`rank<r>.spill`) or
   one of its own, and never touches them.
 - **How long.**
-  - The indexes and dsfront's table last until the next start, which reads and removes them.
-  - The sessions last as long as the disk tier keeps them. A session unused for `--keep-days` (7) is
-    neither kept at a stop nor taken back at a start; dsfront's `--table-days` is 7 too. When the
+  - dsfront's table lasts until the next start, which reads and removes it.
+  - The conversations last as long as the disk tier keeps them. A session unused for `--keep-days` is
+    dropped while serving (not looked at at a start); dsfront's `--table-days` is 7. When the
     file is full, its least recently used sessions are dropped.
-  - An index written more than 7 days before the start is cleared whole.
   - `forget` removes them all.
 - **Forgetting.** `service.sh forget`, or `stop --forget`, removes the four kinds of file on every
   box. It refuses while the service runs, since the service would keep them again at its stop. It
@@ -1291,51 +1292,10 @@ histories are the conversations themselves, and dsfront's table holds their text
   rm -f /data/dsgb10/spill/*.service.* ~/dsgb10/service/run/front.table*; for h in 10.0.0.4 10.0.0.3 10.0.0.2; do ssh $h 'rm -f ~/dsgb10/spill/*.service.*'; done
   ```
 
-Tested against the mock engine ([tests/yield_test.sh](../engine/server/tests/yield_test.sh), 42
-of 42): dsfront saved its table at the stop (mode 600) and took it back at the next start, and the file
-was gone; `forget` was refused while the service ran, and `stop --forget` stopped it and removed the
-table. The table's round trip and its refusals (damaged, mode 0644, too old) are dsfront's unit tests.
+dsfront saves its table at the stop (mode 600) and takes it back at the next start, and the file is then gone; `forget` is refused while the
+service runs, and `stop --forget` stops it and removes the table. The table's round trip and its refusals (damaged, mode 0644, too old) are
+dsfront's unit tests ([tests/yield_test.sh](../engine/server/tests/yield_test.sh) runs the service against a mock engine).
 
-**Measured on the ring, 2026-10-12.** The engine was f737e73's build (sha256 9203dcdf…, which master
-d7b33ce builds the same), driven by `tests/kept_test.py` through rank 0's socket (`--session-gib 0.4
---disk-gib 8`). Its files had their own tags, kref and ktest, and were wiped afterwards. Production's
-request preempted the first window after three steps at 10:02:58; the rest ran in the next lend.
-- **The stop.** Three sessions were kept: A (64.6k positions), B (20k) and C (2k). Two were written at
-  the stop (0.13 GiB); the third was on disk already. The ranks' files were synced and indexed in 0.12 s,
-  and the histories (338 KiB) were written in 2.4 ms. The whole stop took 5.1 s; the window's six stops
-  took 4.8–5.5 s.
-- **The start.** Rank 0 put the kept sessions in its store in 196–201 ms: the index read and checked,
-  and the file opened as it is. The run id took 23 ms; it hashes the binary and the weights. The
-  server's histories took 0.1–0.5 ms. The engine was up in 46.7 s, the same as a clean start
-  (46.2–47.2 s).
-- **A turn after the restart**, against the same turns on one engine with no restart (kept_test's
-  after-phase, client TTFT):
-
-  | turn | after the restart | no restart | cold |
-  |---|---|---|---|
-  | A: 64.6k + 300 (CED) | 0.347 s | 0.230 s | 6.89 s |
-  | B: 20k + 40 (exact) | 0.224 s | 0.227 s | |
-  | C: 2k, regenerated | 0.358 s | 0.358 s | |
-  | D: a fork of B at 10k | 0.454 s | 0.428 s | |
-
-  - All four turns were equal to the run with no restart, bit for bit: tokens, log-probabilities, and
-    the prefix each reused.
-  - A came back from disk in 108 ms (126 ms without the restart, where it had been spilled too). The
-    restart's extra 0.12 s is in A's prefill, 347 ms against 229. A was the new process's first request.
-- **The bound.** A stop with `--keep-gib 0.05` spilled the two most recently used sessions (0.05 GiB)
-  and freed the third past it. The session already on disk stayed.
-- **Clean starts.**
-  - Another run id (`--max-ctx 131072`): `none reused (…: of another engine binary, weights or
-    options)`. C came back cold.
-  - `kill -9` of rank 0: no index was left, because the start had read and removed it. The next start
-    was clean, and C cold.
-  - Too old: `--keep-days 0.0001` (8.6 s) against an index written 68 s before. Clean, and C cold.
-  - The next planned stop and start with the usual settings: C came back warm (cached 1,024, the
-    snapshot a regeneration restarts from).
-- No file was left on any box after the wipe.
-- The reference hashes from the same binary: decode 1k febc7dc54ee40a39 with and without drafts, 16k
-  through CED 81f772ab79a950e4, and long28k with CED (tf) 14650fb0739d0383 (until 2026-10-13 the hash's
-  seed, see [Golden check](#golden-check); now 8f08a153d415c5c8).
 
 ## Golden check
 

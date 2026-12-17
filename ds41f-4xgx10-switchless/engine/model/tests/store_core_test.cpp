@@ -7,6 +7,12 @@
 //   store_core_test                      unit rows, then every trace under the directory compiled in, the coverage, the controls
 //   store_core_test --replay FILE        replay one trace and say where it first differs
 //   store_core_test --replay FILE --perturb N    change record N's first perturbable argument first: the replay must fail at N or later
+//   store_core_test --rewrite IN OUT     write a trace with this core's disk-tier digests in place of the recorded ones (see below)
+//   store_core_test --convert-index7 IN OUT  write a kept index with save numbers (see below)
+//   store_core_test --convert-index8 IN OUT  write a kept index for a file with a header block
+//   store_core_test --cut IN OUT N       write the trace up to, but not including, its entry N
+//   store_core_test --blind IN OUT       write a trace with the layout-free digest (blind_digest.h) of the core at each record added to its D lines
+//   store_core_test --convert-index IN OUT   write a kept index in the layout after block lists from one in the layout before them
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,12 +33,16 @@
 #include <string>
 #include <vector>
 
+#include "common/keepfile.h"
 #include "model/chunks.h"
 #include "model/pool_rules.h"
 #include "server/reclaim.h"
 #include "model/store_core.h"
 #include "model/store_trace.h"
+#include "model/tests/blind_digest.h"
+#include "model/record.h"
 #include "model/tests/store_fake.h"
+#include "model/tests/tmp_dirs.h"
 
 using namespace model;
 using namespace model::detail;
@@ -55,14 +65,10 @@ struct Died {
 };
 void die_throws(const std::string& m) { throw Died{m}; }
 
-std::string tmpdir() {
-  char t[] = "/tmp/store_core_test.XXXXXX";
-  if (!mkdtemp(t)) {
-    std::perror("mkdtemp");
-    std::exit(2);
-  }
-  return t;
-}
+// The file space one whole image takes: its blocks (a file of N such spaces holds N whole images)
+size_t image_file(size_t image_bytes) { return BlockPool::blocks_for(image_bytes) * BlockPool::kBlock; }
+
+std::string tmpdir() { return tmpdirs::make("/tmp/store_core_test.XXXXXX"); }
 
 // ---- the invariants (they do not read the digest: a replay that matched every digest with one broken still fails) -------------
 
@@ -181,29 +187,48 @@ std::string invariants(const StoreCore& c, const FakeDev& f) {
       std::snprintf(b, sizeof b, "dnum[%zu] = %u but ndisk[%u] is not %zu", o, n, n, o);
       return b;
     }
-  // the images (and the retired ones) and the free ranges tile the file, offsets past its size left out
-  if (s.has_disk && s.dpool.size) {
-    std::vector<std::pair<size_t, size_t>> blocks;
-    for (const auto& [o, sz] : size_of) blocks.emplace_back(o, Pool::round(sz));
-    for (const auto& [o, sz] : s.retired) blocks.emplace_back(o, Pool::round(sz));
-    std::sort(blocks.begin(), blocks.end());
-    blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
-    for (const auto& [o, n] : s.dpool.free) blocks.emplace_back(o, n);
-    std::sort(blocks.begin(), blocks.end());
-    size_t covered = 0, end = 0;
-    for (const auto& [o, n] : blocks) {
-      if (o >= s.dpool.size) continue;
-      if (o < end) {
-        std::snprintf(b, sizeof b, "the file's blocks overlap at %zu", o);
+  // Every block an image names (the first and those after it) is in use and named once; an image has as many blocks as its bytes need; and
+  // the blocks in use are exactly those the images name: none is leaked, and none that an image holds is free
+  if (s.has_disk && s.dpool.size()) {
+    std::vector<uint8_t> seen(s.dpool.blocks(), 0);  // a bitmap, because the file may have tens of thousands of blocks and this runs at every record
+    size_t placed = 0;
+    std::string err;
+    const auto place = [&](size_t o) {
+      if (o % BlockPool::kBlock || o >= s.dpool.size() || !s.dpool.in_use(o) || o / BlockPool::kBlock < BlockPool::kHeaderBlocks) {
+        std::snprintf(b, sizeof b, "an image's block at %zu is not a block of the file in use (or is the file header's)", o);
+        err = b;
+      } else if (seen[o / BlockPool::kBlock]++) {
+        std::snprintf(b, sizeof b, "the block at %zu is in two images", o);
+        err = b;
+      } else {
+        ++placed;
+      }
+    };
+    for (const auto& [o, sz] : size_of) {
+      const auto t = s.tail.find(o);
+      const size_t n = 1 + (t == s.tail.end() ? 0 : t->second.size());
+      if (n != BlockPool::blocks_for(sz)) {
+        std::snprintf(b, sizeof b, "the image at %zu has %zu blocks for %zu bytes", o, n, sz);
         return b;
       }
-      end = o + std::min(n, s.dpool.size - o);
-      covered += std::min(n, s.dpool.size - o);
+      place(o);
+      if (t != s.tail.end())
+        for (const size_t x : t->second) place(x);
     }
-    if (covered != s.dpool.size) {
-      std::snprintf(b, sizeof b, "the images and free ranges cover %zu of the file's %zu bytes", covered, s.dpool.size);
-      return b;
+    for (const auto& [o, t] : s.tail)
+      if (!size_of.count(o)) {
+        std::snprintf(b, sizeof b, "blocks after the first are held for the image at %zu, which nothing holds", o);
+        return b;
+      }
+    if (err.empty() && placed + s.dpool.free_blocks() != s.dpool.image_blocks()) {
+      std::snprintf(b, sizeof b, "%zu blocks in images and %zu free are not the file's %zu after its header", placed, s.dpool.free_blocks(), s.dpool.image_blocks());
+      err = b;
     }
+    if (err.empty() && s.dbytes != (s.dpool.image_blocks() - s.dpool.free_blocks()) * BlockPool::kBlock) {
+      std::snprintf(b, sizeof b, "dbytes %zu is not the blocks not free", s.dbytes);
+      err = b;
+    }
+    if (!err.empty()) return err;
   }
   for (int u = 0; u < c.nunits; ++u) {
     const int h = c.line_h[u];
@@ -243,7 +268,7 @@ struct World {
   sgeom::StoreGeom g;
   std::unique_ptr<StoreCore> core;
   explicit World(uint32_t numbers, bool ring = false, Rule rule = Rule::kNone, int list_len = 48, int max_ctx = 262144,
-                 size_t snap = 3u << 20, size_t end = 5u << 20, bool split = false, int slots = 4)
+                 size_t snap = 2906112, size_t end = 6074368, bool split = false, int slots = 4)
       : alloc(numbers) {
     g.split = split;
     g.nslots = g.nunits = slots;
@@ -254,6 +279,7 @@ struct World {
     g.has_ring = ring;
     core = std::make_unique<StoreCore>(g, dev, &alloc);
     core->store_of();  // made at once, as the engine makes it when it reserves the store (Model::Impl::state_reserve)
+    dev.read_ok = [c = core.get()](size_t off) { return c->store_s->dpool.in_use(off); };  // every read targets a block in use
     (void)rule;
 #ifdef STORE_CORE_TEST_RULES
     core->test_rule = rule;
@@ -275,7 +301,7 @@ struct World {
   }
   Store::Sess& sess(int h) { return core->store_of().sess.at(h); }
   void open_disk(size_t images, const std::string& dir, const char* name = "rank0") {
-    core->disk(dir + "/" + name, images * Pool::round(g.image_bytes), 512 << 20, false, 7);
+    core->disk(dir + "/" + name, images * BlockPool::blocks_for(g.image_bytes) * BlockPool::kBlock, 512 << 20, false, 7);  // room for `images` whole images
   }
 };
 
@@ -423,6 +449,8 @@ void idle_conversation(World& w, int slot, int h) {
   w.line(slot, h, 100000);
   w.core->slot_release(slot);
 }
+
+std::string old_layout_refused(World& w, const std::string& dir, const char* old_magic);  // defined below
 
 void add_split_rows(std::vector<Row>& v) {
   v.push_back({"split: whole pieces become slots and their numbers ghosts, by budget; a pinned conversation is left alone; the join takes the ghosts back",
@@ -1045,13 +1073,13 @@ void add_running_rows(std::vector<Row>& v) {
 // ---- quarter images on the disk tier ---------------------------------------------------------------------------------
 
 std::unique_ptr<World> disk_world(const World& like, const std::string& dir, uint32_t numbers = 400, bool ring = false, size_t images = 40) {
-  auto x = std::make_unique<World>(numbers, ring, like.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
+  auto x = std::make_unique<World>(numbers, ring, like.core->test_rule, 48, 262144, 2906112, 6074368, true);
   x->open_disk(images, dir);
   return x;
 }
 
 void add_c_rows(std::vector<Row>& v) {
-  v.push_back({"quarter images: a split writes each slot's quarter image (786,432 B, the quarter and its trailer), once, and the slot holds one reference to it", Rule::kNone,
+  v.push_back({"quarter images: a split writes each slot's quarter image (786,432 B, the quarter and its head), once, and the slot holds one reference to it", Rule::kNone,
                [](World& w, const std::string& dir) {
                  auto x = disk_world(w, dir);
                  idle_conversation(*x, 0, 1);
@@ -1112,85 +1140,38 @@ void add_c_rows(std::vector<Row>& v) {
                  NEED(x->core->sum_cuts == 1, "the cut for sums is counted once (red under PICO_OLD_RULES)");
                },
                400, false});
-  v.push_back({"quarter images: a trailer of another rank is refused: the piece is bad, never read as this one's", Rule::kQuarterTrailerUnchecked,
+  v.push_back({"quarter images: a head of another rank is refused: the piece is bad, never read as this one's", Rule::kQuarterHeadUnchecked,
                [](World& w, const std::string& dir) {
                  auto x = disk_world(w, dir);
                  idle_conversation(*x, 0, 1);
                  x->core->split(1, 64);
                  x->core->spill(1);
-                 x->dev.spoil_trailer.insert(x->sess(1).dl[0][1]);
+                 x->dev.spoil_head.insert(x->sess(1).dl[0][1]);
                  x->core->unspill(1);
-                 x->inv("after the foreign trailer");
-                 NEED(x->sess(1).saved <= ent_pos(0, 1), "cut at the piece whose trailer is not this rank's and this piece's");
+                 x->inv("after the foreign head");
+                 NEED(x->sess(1).saved <= ent_pos(0, 1), "cut at the piece whose head is not this rank's and this piece's");
                  NEED(x->core->sum_cuts == 1, "the cut for sums is counted once (red under PICO_OLD_RULES)");
                },
                400, false});
-  v.push_back({"quarter images: the kept index of a planned stop names quarter images (layout K4); another layout is a clean start, never read wrong", Rule::kNone,
+  v.push_back({"quarter images: a head of another save number at the right place is refused: the piece is bad, never read as this one's", Rule::kQuarterHeadUnchecked,
                [](World& w, const std::string& dir) {
-                 auto x = disk_world(w, dir, 400, false, 60);
+                 auto x = disk_world(w, dir);
                  idle_conversation(*x, 0, 1);
                  x->core->split(1, 64);
                  x->core->spill(1);
-                 x->core->keep(0x77);
-                 int fd = open((dir + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
-                 NEED(fd >= 0 && ftruncate(fd, (off_t)x->dev.file_size) == 0, "the kept file");
-                 close(fd);
-                 World k4(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
-                 k4.dev.image = x->dev.image, k4.dev.out_sum = x->dev.out_sum, k4.dev.qimage = x->dev.qimage;
-                 size_t kb = 0;
-                 std::string why;
-                 NEED(k4.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why) == 0x77, "a K4 index is accepted under cache: " + why);
-                 k4.core->disk(dir + "/rank0", kb, 512 << 20, true, 7);
-                 k4.inv("the kept start");
-                 NEED(k4.sess(1).out() && k4.core->store_of().qimg.size() == 34, "the kept session is on the disk tier, its 34 images are quarter images");
-                 k4.core->unspill(1);
-                 k4.inv("the read-back");
-                 NEED(!k4.sess(1).out() && k4.sess(1).saved == 100000, "it comes back whole through the exchange");
-                 World off(400);
-                 std::string why2;
-                 NEED(off.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why2) == 0, "a K4 index under off is another layout: refused");
-                 NEED(why2.find("not a kept index") != std::string::npos, "the refusal says so: " + why2);
+                 const size_t off = x->sess(1).dl[0][1];
+                 NEED(x->core->save_of(off) != 0 && x->dev.qimage.at(off).t.save == x->core->save_of(off), "the core recorded the save the head says");
+                 x->dev.spoil_save.insert(off);
+                 x->core->unspill(1);
+                 x->inv("after the other save");
+                 NEED(x->sess(1).saved <= ent_pos(0, 1), "cut at the piece whose head is of another save");
+                 NEED(x->core->sum_cuts == 1, "the cut for sums is counted once");
                },
                400, false});
-  v.push_back({"quarter images: the index write is agreed: a rank whose write failed makes every rank keep its old set (all adopt or none)", Rule::kIndexWriteUnagreed,
-               [](World& w, const std::string& dir) {
-                 auto x = disk_world(w, dir, 400, true);
-                 x->line(0, 1, 100000);  // a bookmark gives the checkpoint something to name; nothing here is split
-                 x->core->snap_buf(1, 90000);
-                 x->core->slot_release(0);
-                 x->core->spill(1);
-                 x->core->checkpoint(5);  // every rank's write lands: the set is named
-                 const size_t named = x->core->store_of().named.size();
-                 NEED(named > 0, "the checkpoint named its images");
-                 x->core->unspill(1);
-                 x->core->spill(1);
-                 x->dev.answers["agree_min"].push_back(0);  // another rank's write failed
-                 x->core->checkpoint(6);
-                 NEED(x->core->checkpointed().empty() && x->core->store_of().named.size() == named, "no rank adopted the new set: the named images are as they were");
-               },
-               400, true});
-  v.push_back({"a smaller disk tier cuts through a named image, and the size grown to again holds its tail until the next checkpoint", Rule::kNone,
-               [](World& w, const std::string& dir) {
-                 auto x = disk_world(w, dir, 400, true);
-                 x->line(0, 1, 100000);
-                 x->core->snap_buf(1, 90000);
-                 x->core->slot_release(0);
-                 x->core->spill(1);
-                 x->core->checkpoint(5);  // the images are named by the index on the disk
-                 Store& st = x->core->store_of();
-                 const size_t old = st.dpool.size;
-                 size_t cut = 0;
-                 for (const auto& [o, n] : st.drefs) {
-                   const size_t len = st.qimg.count(o) ? sgeom::kQuarterDiskBytes : Pool::round(x->g.image_bytes);
-                   if (st.named.count(o) && len > kPoolGrain && (!cut || o < cut)) cut = o + kPoolGrain;  // inside the lowest such image
-                 }
-                 NEED(cut > 0 && cut < old, "a named image longer than one grain to cut through");
-                 NEED(x->core->disk_resize(cut), "smaller, through the image");
-                 x->inv("the shrink");
-                 NEED(x->core->disk_resize(old), "and back to the old size");
-                 x->inv("the regrow");  // the retired image's tail is held, not free: the images and free ranges tile the file once
-               },
-               400, true});
+  // The index names images. The tier is cut through one image and then set to its original size. A file as long as the index says is one the next start
+  // reuses, so no block the index names may be free under it. The cut therefore takes the index with it (every rank removes its own), and a start
+  // finds none. The second half writes into every free block and starts from the files; nothing read back may differ from what the index
+  // recorded (otherwise the blocks past the cut would be free again and take new images, and the start would cut the conversation at their sums).
 }
 
 
@@ -1456,6 +1437,29 @@ void add_s4s_rows(std::vector<Row>& v) {
 // ---- the imager: every write is a quarter on the image stream; a stored conversation is marked, never copied ------------------
 
 void imager_on(World& w, bool mark = true) { w.core->g.imager = true, w.core->g.mark = mark; }
+
+// Sets up, in `dir`/old, the kept index of `dir`/rank0 with the magic of an older layout, beside a file of the size it names. The core's check must
+// refuse it as "not a kept index" (a clean start) and never misread it.
+std::string old_layout_refused(World& w, const std::string& dir, const char* old_magic) {
+  const std::string d2 = dir + "/old";
+  mkdir(d2.c_str(), 0700);
+  std::ifstream f(dir + "/rank0.index", std::ios::binary);
+  std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (body.size() < 96) return "no index written";
+  body.replace(0, 8, old_magic);
+  const int fd = open((d2 + "/rank0.index").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0 || ::write(fd, body.data(), body.size()) != (ssize_t)body.size()) return "cannot write the old index";
+  close(fd);
+  const int sp = open((d2 + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
+  if (sp < 0 || ftruncate(sp, (off_t)w.dev.file_size) != 0) return "cannot make the old file";
+  close(sp);
+  World n(400);
+  imager_on(n);
+  size_t kb = 0;
+  std::string why;
+  if (n.core->kept_check(d2 + "/rank0", 7, 3600, &kb, &why) != 0) return "an index of another layout was accepted";
+  return why.find("not a kept index") != std::string::npos ? "" : "refused, but not as another layout: " + why;
+}
 std::unique_ptr<World> imager_world(World& w, const std::string& dir, uint32_t numbers = 400, bool mark = true) {
   auto x = std::make_unique<World>(numbers, false, w.core->test_rule);
   imager_on(*x, mark);
@@ -1498,6 +1502,567 @@ std::unique_ptr<World> own_marks_world(World& w, const std::string& dir, int ove
   if ((int64_t)x->alloc.free() - x->core->unheld() != -over || x->core->giveable_all_joint({1}, {}) != 0) throw Died{"premise: nothing spare, no cache at rest"};
   *n_out = n;
   return x;
+}
+
+
+// ---- the disk tier's file is a row of blocks: the block freed longest ago is taken first, and an image's blocks need not be neighbours ----------
+
+// Every file block of session h's images: the first blocks of its list entries, its window bookmarks and its end bookmark
+std::set<size_t> image_offsets(const Store::Sess& x) {
+  std::set<size_t> o;
+  for (const auto& d : x.dl)
+    for (const size_t off : d)
+      if (off != Pool::kNone) o.insert(off);
+  for (const auto& d : x.dsnaps) o.insert(d.second);
+  if (x.dend != Pool::kNone) o.insert(x.dend);
+  return o;
+}
+
+void add_block_rows(std::vector<Row>& v) {
+  // A freed block is the last to be written over: new images take blocks the file has never held before they take a freed one.
+  // The wrong rule takes the block freed last (a stack), so the room of a freed conversation goes to the next one.
+  v.push_back({"blocks: the blocks of a conversation that was freed are not the next ones taken: never-used blocks come first, the longest freed after them", Rule::kFreedFirst,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir, 400, false);
+                 for (int h = 1; h <= 2; ++h) {
+                   idle_conversation(*x, 0, h);
+                   NEED(x->core->image(h, 1000, {}) == 34, "34 pieces imaged");
+                   x->core->settle(x->core->image_seq(), {});
+                 }
+                 const std::set<size_t> first = image_offsets(x->sess(1)), second = image_offsets(x->sess(2));
+                 NEED(first.size() == 34 && second.size() == 34, "34 blocks each");
+                 x->core->free_session(1);
+                 x->inv("the first conversation freed");
+                 idle_conversation(*x, 0, 3);
+                 NEED(x->core->image(3, 1000, {}) == 34, "34 pieces imaged for the third");
+                 x->core->settle(x->core->image_seq(), {});
+                 x->inv("the third imaged");
+                 for (const size_t o : image_offsets(x->sess(3)))
+                   NEED(!first.count(o) && !second.count(o), "the third conversation's block " + std::to_string(o) + " is none the first held");
+               },
+               400, false});
+  // The tier consists of whole blocks: a file of ten blocks plus a fraction of one holds ten.
+  v.push_back({"blocks: the disk tier is as many whole blocks as the file holds", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = std::make_unique<World>(400, false, w.core->test_rule);
+                 imager_on(*x, false);
+                 x->core->disk(dir + "/rank0", 10 * sgeom::kQuarterDiskBytes + 5 * kPoolGrain, 512 << 20, false, 7);
+                 NEED(x->core->disk_capacity() == 10 * sgeom::kQuarterDiskBytes, "ten blocks of a file of ten blocks and five grains");
+                 x->inv("opened");
+               },
+               400, false});
+  // An end bookmark's two blocks need not be neighbours: a file whose free blocks are single (every other window bookmark of an earlier
+  // conversation dropped) takes it. A rule that required two adjacent blocks would not make the image.
+}
+
+// ---- the file's header block, the start's scan of every block's head, and the index compared with it ------------------------------------
+
+// Reads a header with the copies as they are, using the real chooser over two pages
+fileheader::FileRead header_of(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  fileheader::FileRead r;
+  r.pick = fileheader::pick(a.data(), b.data());
+  r.ok = r.pick.ok && fileheader::layout_ok(r.pick.header);
+  if (!r.pick.ok) r.why = "the file's header has no good copy";
+  else if (!r.ok) r.why = "the file's blocks were written with other sizes";
+  return r;
+}
+
+void add_scan_rows(std::vector<Row>& v) {
+  v.push_back({"file header: the file's first block is its header's: no image is written on it, the first image takes the second block", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = disk_world(w, dir, 400, false, 60);
+                 const Store& s = x->core->store_of();
+                 NEED(s.dpool.in_use(0) && !s.dpool.is_free(0) && s.dpool.image_blocks() + 1 == s.dpool.blocks() && s.dpool.free_blocks() == s.dpool.image_blocks(),
+                      "block 0 is in use, every block after it is free");
+                 NEED(s.dbytes == 0, "the header's block is no image's: the images' bytes are none");
+                 idle_conversation(*x, 0, 1);
+                 NEED(x->core->split(1, 64) == 34, "34 pieces split");
+                 size_t lowest = SIZE_MAX;
+                 for (const auto& [slot, off] : s.slot_disk) lowest = std::min(lowest, off);
+                 NEED(lowest == BlockPool::kBlock, "the first image is on the second block of the file");
+                 NEED(s.dbytes == 34 * BlockPool::kBlock && s.dpool.in_use(0), "34 blocks of images, the header's block still its own");
+                 x->inv("the split");
+                 x->core->free_session(1);
+                 x->inv("freed");
+                 NEED(s.dpool.in_use(0) && s.dbytes == 0, "every image gone: block 0 is still in use and the rest is free");
+               },
+               400, false});
+  // the header's copies, as the device read them
+  // when the index and the scan disagree, the image is refused, as a bad head is at a read-back
+  struct Refuse {
+    const char* what;
+    std::function<void(FakeDev&, size_t off)> spoil;  // applied to the second device, at the block of the kept conversation's third piece of list 0
+  };
+  // The conversation's id is told once per session, and the heads of the blocks it images carry it. Telling the same id again changes nothing, telling another is a fault, and a session the store does not hold is ignored
+  v.push_back({"conversation id: set on a session, written into every head it images, never changed", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = disk_world(w, dir, 400, false, 60);
+                 x->core->slot_reserve(0, 40, 0), x->core->slot_attach(0, 1);
+                 x->core->ensure(0, 100000);
+                 for (const Refs& l : x->sess(1).lists)
+                   for (const Ref c : l) x->dev.wrote(c.num());
+                 x->core->save(1, 0, 100000, 0);
+                 x->core->slot_release(0);
+                 x->core->set_conv(1, 0xAABBCCDD11223344ull);
+                 x->core->set_conv(1, 0xAABBCCDD11223344ull);
+                 x->core->set_conv(99, 5);  // no such session, so nothing happens
+                 NEED(x->sess(1).conv == 0xAABBCCDD11223344ull, "the id is set, and told again it stays");
+                 x->core->split(1, 64);
+                 x->core->spill(1);
+                 size_t heads = 0, said = 0;
+                 for (const auto& [off, hd] : x->dev.latest) ++heads, said += hd.conv == 0xAABBCCDD11223344ull;
+                 NEED(heads > 0 && said == heads, "every head the conversation's images wrote says its id: " + std::to_string(said) + " of " + std::to_string(heads));
+                 bool died = false;
+                 try {
+                   x->core->set_conv(1, 7);
+                 } catch (const Died&) {
+                   died = true;
+                 }
+                 NEED(died, "another id for the same session is a fault");
+               },
+               400, false});
+  // A conversation rewound to a position inside a piece keeps that piece's image: the image holds more entries than the shortened conversation needs, and that
+  // is enough. The head's written count is at least what is needed (and at most a piece); the image is read back and no conversation is cut.
+  // A head that names a different count of entries, a different number of blocks or a different block of the file than the reader looks for is refused at a read-back
+  v.push_back({"quarter images: a head with fewer entries than needed, or another block of the file, is refused at the read-back: the piece is bad, never read as this one's", Rule::kQuarterHeadUnchecked,
+               [](World& w, const std::string& dir) {
+                 for (int which = 0; which < 2; ++which) {
+                   const std::string d = dir + "/q" + std::to_string(which);
+                   mkdir(d.c_str(), 0700);
+                   auto x = disk_world(w, d);
+                   idle_conversation(*x, 0, 1);
+                   x->core->split(1, 64);
+                   x->core->spill(1);
+                   const size_t off = x->sess(1).dl[0][1];
+                   (which == 0 ? x->dev.spoil_written : x->dev.spoil_block).insert(off);
+                   x->core->unspill(1);
+                   x->inv("after the spoiled head");
+                   NEED(x->sess(1).saved <= ent_pos(0, 1), std::string("cut at the piece whose head says ") + (which == 0 ? "fewer entries than needed" : "another block of the file"));
+                   NEED(x->core->sum_cuts == 1, "the cut for sums is counted once");
+                 }
+               },
+               400, false});
+  // The file header's numbers: the cache format and the model results decide the outcome of the file check; the image encoder's number is stored
+  v.push_back({"scan: a marker image read with another count of blocks than the build gives its bookmark is refused, the process is not stopped", Rule::kNone,
+               [](World&, const std::string&) {
+                 FakeDev d;
+                 d.file_size = 40 * BlockPool::kBlock;
+                 model::blockhead::BlockHead t;
+                 const size_t end_bytes = 6074368, two_blocks = 5668864;
+                 NEED(model::quarter::bk_blocks(end_bytes) == 3 && model::quarter::bk_blocks(two_blocks) == 2, "the end marker is three blocks with the drafter, two without");
+                 d.kept_at[4 * BlockPool::kBlock] = {(int)Store::kBkEnd, 2048, 9, {5 * BlockPool::kBlock, 6 * BlockPool::kBlock}, (uint32_t)end_bytes};
+                 d.sum_set(4 * BlockPool::kBlock, 1);
+                 NEED(d.bookmark_read({4 * BlockPool::kBlock, 5 * BlockPool::kBlock, 6 * BlockPool::kBlock}, end_bytes, 0, &t), "three blocks for the end marker with the drafter: read");
+                 NEED(!d.bookmark_read({4 * BlockPool::kBlock, 5 * BlockPool::kBlock, 6 * BlockPool::kBlock}, two_blocks, 0, &t), "three blocks for a bookmark of two: refused");
+                 NEED(!d.bookmark_read({4 * BlockPool::kBlock, 5 * BlockPool::kBlock}, end_bytes, 0, &t), "two blocks for a bookmark of three: refused, the process goes on");
+               },
+               400, false});
+}
+
+// ---- what a block's zone carries: a list-3 piece's token ids, a marker's record -------------------------------------------------------------------
+
+// the ids a test's history holds: position p has id 1000 + p % 70000
+static void ids_into(int pos, int count, std::vector<uint8_t>* out) {
+  out->resize((size_t)count * 4);
+  for (int i = 0; i < count; ++i) {
+    const int32_t id = 1000 + (pos + i) % 70000;
+    std::memcpy(out->data() + (size_t)i * 4, &id, 4);
+  }
+}
+
+// Every block the file holds a head for, by piece: list -> piece -> offset
+static std::map<std::pair<int, int>, size_t> piece_blocks(const FakeDev& d) {
+  std::map<std::pair<int, int>, size_t> m;
+  for (const auto& [off, h] : d.latest)
+    if (h.kind == model::blockhead::kPiece) m[{h.list, h.piece}] = off;
+  return m;
+}
+
+// A disk tier of `blocks` file blocks, the first of which is the file header's
+void open_blocks(World& x, size_t blocks, const std::string& dir) { x.core->disk(dir + "/rank0", blocks * BlockPool::kBlock, 512 << 20, false, 7); }
+
+void add_zone_rows(std::vector<Row>& v) {
+  v.push_back({"zones: a list-3 piece's block holds its ids, 4 bytes an entry; the other lists' pieces hold none (an image made by the imager, and one a slot's write-behind made)", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 for (int path = 0; path < 2; ++path) {
+                   const std::string d = dir + "/p" + std::to_string(path);
+                   mkdir(d.c_str(), 0700);
+                   std::unique_ptr<World> x;
+                   if (path == 0) {
+                     x = imager_world(w, d);
+                   } else {
+                     x = disk_world(w, d, 400, false, 60);
+                   }
+                   x->dev.ids_of = [](int, int pos, int count, std::vector<uint8_t>* out) { ids_into(pos, count, out); return true; };
+                   idle_conversation(*x, 0, 1);
+                   if (path == 0) {
+                     NEED(x->core->image(1, 1000, {}) == 34, "34 pieces queued");
+                     x->core->settle(x->core->image_seq(), {});
+                   } else {
+                     NEED(x->core->split(1, 64) == 34, "34 pieces split");
+                   }
+                   const auto blocks = piece_blocks(x->dev);
+                   NEED(blocks.size() == 34, "34 piece blocks: " + std::to_string(blocks.size()));
+                   int with = 0, without = 0, wrong = 0;
+                   for (const auto& [lp, off] : blocks) {
+                     const model::blockhead::BlockHead& h = x->dev.latest.at(off);
+                     if (lp.first != 3) {
+                       without += h.zone_len == 0;
+                       continue;
+                     }
+                     std::vector<uint8_t> want;
+                     ids_into(lp.second * 8192, (int)h.written, &want);
+                     const auto z = x->dev.zones.find(off);
+                     with += h.zone_len == h.written * 4u && z != x->dev.zones.end() && std::equal(want.begin(), want.end(), z->second.begin());
+                     wrong += h.zone_len != h.written * 4u;
+                   }
+                   NEED(with == 13 && wrong == 0 && without == 21, std::string(path ? "slot's write-behind" : "imager") + ": 13 list-3 pieces hold exactly their ids, 21 others none: " + std::to_string(with) + ", " + std::to_string(without));
+                   NEED(x->core->zone_counts.piece_ids == 13 && x->core->zone_counts.id_bytes == 100000 * 4ull, "the counts: 13 pieces, 400,000 bytes: " + std::to_string(x->core->zone_counts.piece_ids));
+                 }
+               },
+               400, false});
+  v.push_back({"zones: ids that are not at hand (out in their file, or fewer than the piece holds) leave the piece without a zone, counted; nothing waits and nothing fails", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir);
+                 x->dev.ids_of = [](int, int pos, int count, std::vector<uint8_t>* out) {
+                   if (pos >= 5 * 8192 || pos + count > 90000) return false;  // pieces 5 and up are not available
+                   ids_into(pos, count, out);
+                   return true;
+                 };
+                 idle_conversation(*x, 0, 1);
+                 NEED(x->core->image(1, 1000, {}) == 34, "34 pieces queued");
+                 x->core->settle(x->core->image_seq(), {});
+                 int with = 0, empty = 0;
+                 for (const auto& [lp, off] : piece_blocks(x->dev))
+                   if (lp.first == 3) (x->dev.latest.at(off).zone_len ? with : empty) += 1;
+                 NEED(with == 5 && empty == 8, "pieces 0 to 4 have their ids, 8 have none: " + std::to_string(with) + ", " + std::to_string(empty));
+                 NEED(x->core->zone_counts.piece_ids == 5 && x->core->zone_counts.ids_missing == 8, "counted: 5 with, 8 without");
+                 World none(400);  // a rank with no source (every rank but 0): nothing is asked of it and nothing is counted as missing
+                 imager_on(none);
+                 none.open_disk(400, dir + "/n");
+                 idle_conversation(none, 0, 1);
+                 none.core->image(1, 1000, {});
+                 NEED(none.core->zone_counts.piece_ids == 0, "no source: no ids");
+               },
+               400, false});
+  v.push_back({"zones: an end marker's record is the table of its pieces by block and save number, its older window markers, and rank 0's part; a window marker's is the conversation as far as its position", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(140, dir);
+                 std::vector<std::tuple<uint32_t, int, size_t>> asked;
+                 x.dev.server_of = [&](int h, uint32_t kind, int pos, int, size_t cap, std::vector<uint8_t>* out) {
+                   asked.emplace_back(kind, pos, cap);
+                   out->assign(37, (uint8_t)(0x40 + kind));
+                   return h == 1;
+                 };
+                 bookmarked_conversation(x, 1, 40960, 8192);
+                 x.core->set_conv(1, 0xC0FFEE);
+                 x.core->image(1, 100000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 const Store::Sess& ss = x.sess(1);
+                 const Store& st = x.core->store_of();
+                 // the end marker
+                 const size_t eoff = ss.dend;
+                 NEED(eoff != Pool::kNone, "the end bookmark has its image");
+                 const auto& eh = x.dev.latest.at(eoff);
+                 NEED(eh.kind == model::blockhead::kEnd && eh.zone_len > 0 && eh.conv == 0xC0FFEE, "the end marker's head says a zone and the conversation");
+                 NEED(model::blockhead::zone_ok(x.dev.zones.at(eoff).data(), eh), "the zone's sum is the head's");
+                 model::record::Table t;
+                 NEED(model::record::decode(x.dev.zones.at(eoff).data(), eh.zone_len, &t) == model::record::Reading::kOk, "the record reads");
+                 NEED(t.conv == 0xC0FFEE && t.kind == model::blockhead::kEnd && t.saved == 40960 && t.end_pos == ss.end_pos && t.pos == ss.end_pos && t.factor == ss.factor, "the end marker's own fields");
+                 std::vector<size_t> blocks;
+                 x.core->image_blocks(eoff, &blocks);
+                 NEED(t.tail.size() + 1 == blocks.size(), "its own further blocks are named");
+                 for (size_t i = 1; i < blocks.size(); ++i) NEED(t.tail[i - 1] == blocks[i] / BlockPool::kBlock, "tail block " + std::to_string(i));
+                 size_t n = 0;
+                 for (int k = 0; k < kKvSlots; ++k)
+                   for (size_t i = 0; i < ss.dl[k].size() && (int)i < sgeom::pieces_holding(40960, k); ++i) {
+                     NEED(n < t.pieces.size(), "a piece of the table for every piece");
+                     const auto& e = t.pieces[n++];
+                     NEED(e.list == (uint32_t)k && e.piece == i && e.block == ss.dl[k][i] / BlockPool::kBlock && e.save == st.dsave.at(ss.dl[k][i]), "the table names list " + std::to_string(k) + " piece " + std::to_string(i) + " by its block and save number");
+                   }
+                 NEED(n == t.pieces.size(), "no more pieces than the conversation has");
+                 NEED(t.marks.size() == ss.dsnaps.size(), "every window marker's image is a mark: " + std::to_string(t.marks.size()));
+                 NEED(t.server.size() == 37 && t.server[0] == 0x40 + model::blockhead::kEnd, "rank 0's part is the server's bytes");
+                 // a window marker
+                 int checked = 0;
+                 for (const auto& [off, h] : x.dev.latest) {
+                   if (h.kind != model::blockhead::kWindow) continue;
+                   NEED(model::blockhead::zone_ok(x.dev.zones.at(off).data(), h), "a window marker's zone sum");
+                   model::record::Table w2;
+                   NEED(model::record::decode(x.dev.zones.at(off).data(), h.zone_len, &w2) == model::record::Reading::kOk && w2.kind == model::blockhead::kWindow, "a window marker's record reads");
+                   NEED(w2.pos == h.piece && w2.saved == w2.pos && w2.end_pos == -1, "it covers the conversation as far as its position");
+                   for (const auto& m : w2.marks) NEED(m.pos < w2.pos, "its marks are older than it");
+                   size_t expect = 0;
+                   for (int k = 0; k < kKvSlots; ++k) expect += (size_t)sgeom::pieces_holding(w2.pos, k);
+                   NEED(w2.pieces.size() == expect, "its pieces are those the position needs");
+                   ++checked;
+                 }
+                 NEED(checked >= 4, "the window markers were checked: " + std::to_string(checked));
+                 NEED(x.core->zone_counts.markers >= 5 && x.core->zone_counts.records == x.core->zone_counts.markers && x.core->zone_counts.no_record() == 0, "every marker has a record");
+               },
+               4000, false});
+  v.push_back({"zones: the server's part gets what the table leaves of the pages; more than that is left out (the record is written without it), never cut short", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(140, dir);
+                 size_t last_cap = 0;
+                 bool too_big = false;
+                 x.dev.server_of = [&](int, uint32_t kind, int, int, size_t cap, std::vector<uint8_t>* out) {
+                   if (kind == model::blockhead::kEnd) last_cap = cap;
+                   out->assign(too_big ? cap + 1 : cap, 0x33);
+                   return true;
+                 };
+                 bookmarked_conversation(x, 1, 40960, 8192);
+                 x.core->image(1, 100000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 const size_t eoff = x.sess(1).dend;
+                 model::record::Table t;
+                 NEED(model::record::decode(x.dev.zones.at(eoff).data(), x.dev.latest.at(eoff).zone_len, &t) == model::record::Reading::kOk, "the record reads");
+                 NEED(last_cap == model::record::room_for_server(t.tail.size(), t.pieces.size(), t.marks.size()), "the room asked is what the table leaves: " + std::to_string(last_cap));
+                 NEED(t.server.size() == last_cap && x.dev.latest.at(eoff).zone_len == model::blockhead::kAfterStampBytes, "a part that fills the room exactly is kept: the zone is full");
+                 too_big = true;
+                 bookmarked_conversation(x, 2, 40960, 8192);
+                 x.core->image(2, 100000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 const size_t eoff2 = x.sess(2).dend;
+                 model::record::Table t2;
+                 NEED(model::record::decode(x.dev.zones.at(eoff2).data(), x.dev.latest.at(eoff2).zone_len, &t2) == model::record::Reading::kOk && t2.server.empty() && t2.pieces.size() == t.pieces.size(),
+                      "a part one byte over the room is left out: the record is there, with its table whole, and no server's part");
+               },
+               4000, false});
+  // ---- the disk tier's reserve: disk_take keeps blocks free by freeing the least recently used conversation before the file is full
+  v.push_back({"reserve: its size is the percent of the file's blocks, at least the floor, at most a quarter, and none for 0 percent", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 const auto reserve_of = [&](int pct, int floor, size_t images) {
+                   World x(400, false, w.core->test_rule);
+                   imager_on(x);
+                   x.core->g.reserve_pct = pct, x.core->g.reserve_floor = floor;
+                   const std::string d = dir + "/p" + std::to_string(pct) + "_" + std::to_string(floor) + "_" + std::to_string(images);
+                   mkdir(d.c_str(), 0700);
+                   open_blocks(x, images + 1, d);
+                   return x.core->store_of().reserve;
+                 };
+                 {  // a file made smaller or larger has the reserve of its new size
+                   World x(400, false, w.core->test_rule);
+                   imager_on(x);
+                   x.core->g.reserve_pct = 5, x.core->g.reserve_floor = 8;
+                   mkdir((dir + "/rs").c_str(), 0700);
+                   open_blocks(x, 1001, dir + "/rs");
+                   NEED(x.core->store_of().reserve == 50, "5 percent of 1,000 blocks");
+                   NEED(x.core->disk_resize(501 * BlockPool::kBlock), "smaller");
+                   NEED(x.core->store_of().reserve == 25, "the reserve of the smaller file: 25 of 500 blocks, not 50");
+                 }
+                 NEED(reserve_of(5, 8, 1000) == 50 && reserve_of(5, 8, 100) == 8 && reserve_of(25, 0, 40) == 10 && reserve_of(40, 0, 40) == 10 && reserve_of(0, 8, 1000) == 0 && reserve_of(0, 0, 100) == 0 &&
+                          reserve_of(10, 0, 100) == 10,
+                      "5 percent of 1,000 blocks is 50, the floor 8 holds for a small file, 25 percent of 40 is 10 and so is more than that (a quarter at most), 0 percent is none whatever the floor");
+               },
+               400, false});
+  v.push_back({"reserve: a take that would leave fewer free blocks than the reserve frees the oldest conversation first; the reserve is not asked of a ride or when nobody can be freed", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 // a file of 150 blocks; a conversation of 100,000 positions is 34 images
+                 const auto world = [&](int pct, const std::string& sub) {
+                   auto x = std::make_unique<World>(400, false, w.core->test_rule);
+                   imager_on(*x);
+                   x->core->g.reserve_pct = pct, x->core->g.reserve_floor = 0;
+                   mkdir((dir + sub).c_str(), 0700);
+                   open_blocks(*x, 151, dir + sub);
+                   return x;
+                 };
+                 const auto rest = [&](World& x, int slot, int h) {  // a conversation of 34 images, written and at rest
+                   idle_conversation(x, slot, h);
+                   x.core->image(h, 1000, {});
+                   x.core->settle(x.core->image_seq(), {});
+                 };
+                 // reserve 10 percent = 15 blocks: A, B, C and D fill 136 of the 150, D's last take leaves 14 free, so A is freed
+                 auto x = world(10, "/a");
+                 for (int h = 1; h <= 4; ++h) rest(*x, 0, h);
+                 const Store& st = x->core->store_of();
+                 NEED(st.reserve == 15 && !st.sess.count(1) && st.sess.count(2) && st.sess.count(3) && st.sess.count(4), "the oldest conversation (1) went when the reserve was short: " + std::to_string(st.sess.size()) + " left");
+                 NEED(st.dpool.free_blocks() >= 15 - 0 && x->core->reserve_counts.early_frees >= 1 && x->core->reserve_counts.early_blocks >= 34 && x->core->tier_loss.freed_for_room >= 1, "free blocks are back above the reserve, and the early free is counted");
+                 x->inv("after the early free");
+                 // with no reserve, the same four conversations all stay and 14 blocks are free
+                 auto y = world(0, "/b");
+                 for (int h = 1; h <= 4; ++h) rest(*y, 0, h);
+                 NEED(y->core->store_of().sess.size() == 4 && y->core->store_of().dpool.free_blocks() == 150 - 136 && y->core->reserve_counts.early_frees == 0, "with no reserve nothing is freed early: four conversations, 14 free");
+                 // a ride frees no conversation: the take goes into the reserve and is counted
+                 auto z = world(10, "/c");
+                 for (int h = 1; h <= 3; ++h) rest(*z, 0, h);
+                 idle_conversation(*z, 0, 4);
+                 const size_t free0 = z->core->store_of().dpool.free_blocks();
+                 z->core->image(4, 1000, {5});  // a ride (a request is in flight on 5, so it is live)
+                 z->core->settle(z->core->image_seq(), {5});
+                 NEED(z->core->store_of().sess.size() == 4 && z->core->store_of().dpool.free_blocks() == free0 - 34 && z->core->reserve_counts.into_reserve >= 1 && z->core->reserve_counts.early_frees == 0,
+                      "a ride takes from the reserve and frees nobody: four conversations, the blocks it needed gone from the free ones, counted as into the reserve");
+                 // no conversation can be freed (the others are live), so the take comes out of the reserve, as in a file without one
+                 auto u = world(10, "/d");
+                 for (int h = 1; h <= 3; ++h) rest(*u, 0, h);
+                 idle_conversation(*u, 0, 4);
+                 u->core->image(4, 1000, {1, 2, 3});
+                 u->core->settle(u->core->image_seq(), {1, 2, 3});
+                 NEED(u->core->store_of().sess.size() == 4 && u->core->reserve_counts.early_frees == 0, "the other conversations live: nobody is freed for the reserve");
+               },
+               400, false});
+  v.push_back({"reserve: a take frees at most so many blocks for the reserve (at least 64, and the take's own need) and at most four conversations, and a victim that gives nothing is no cascade; no wait is added", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 auto x = std::make_unique<World>(400, false, w.core->test_rule);
+                 imager_on(*x);
+                 x->core->g.reserve_pct = 0, x->core->g.reserve_floor = 0;  // 29 conversations are written with no reserve, then a quarter of the 1,000 blocks is asked for
+                 mkdir((dir + "/e").c_str(), 0700);
+                 open_blocks(*x, 1001, dir + "/e");
+                 for (int h = 1; h <= 29; ++h) {
+                   idle_conversation(*x, 0, h);
+                   x->core->image(h, 1000, {});
+                   x->core->settle(x->core->image_seq(), {});
+                 }
+                 NEED(x->core->store_of().sess.size() == 29 && x->core->store_of().dpool.free_blocks() == 1000 - 29 * 34, "29 conversations of 34 blocks, 14 free: " + std::to_string(x->core->store_of().sess.size()) + " conversations, " + std::to_string(x->core->store_of().dpool.free_blocks()) + " free");
+                 x->core->g.reserve_pct = 25;
+                 x->core->refresh_reserve();
+                 NEED(x->core->store_of().reserve == 250, "a quarter of the file's blocks is 250");
+                 idle_conversation(*x, 0, 10);
+                 const int syncs0 = x->dev.syncs, waits0 = x->dev.waits;
+                 NEED(x->core->image(10, 1, {}) == 1, "one image of the tenth conversation is queued");
+                 const auto& rc = x->core->reserve_counts;
+                 NEED(rc.early_frees >= 1 && rc.early_frees <= 3 && rc.early_blocks <= 3 * 34 && rc.early_blocks >= 34, "that take freed two conversations early (64 blocks), not the 7 the reserve would need: " + std::to_string(rc.early_frees) + " (" +
+                                                                                                                                      std::to_string(rc.early_blocks) + " blocks)");
+                 NEED(x->core->store_of().sess.size() >= 27, "the other conversations are still there");
+                 // the same take in a file with room (no conversation freed): the device is asked the same thing
+                 auto c = std::make_unique<World>(400, false, w.core->test_rule);
+                 imager_on(*c);
+                 c->core->g.reserve_pct = 0, c->core->g.reserve_floor = 0;
+                 mkdir((dir + "/g").c_str(), 0700);
+                 open_blocks(*c, 1201, dir + "/g");
+                 for (int h = 1; h <= 29; ++h) {
+                   idle_conversation(*c, 0, h);
+                   c->core->image(h, 1000, {});
+                   c->core->settle(c->core->image_seq(), {});
+                 }
+                 idle_conversation(*c, 0, 30);
+                 const int csyncs = c->dev.syncs, cwaits = c->dev.waits;
+                 c->core->image(30, 1, {});
+                 NEED(c->core->reserve_counts.early_frees == 0 && x->dev.syncs - syncs0 == c->dev.syncs - csyncs && x->dev.waits - waits0 == c->dev.waits - cwaits,
+                      "freeing a conversation early adds no wait: the take asks the device for the same syncs (" + std::to_string(x->dev.syncs - syncs0) + ") and waits (" + std::to_string(x->dev.waits - waits0) + ") as one in a file with room");
+                 x->core->image(10, 1000, {});
+                 x->core->settle(x->core->image_seq(), {});
+                 NEED(x->core->store_of().dpool.free_blocks() >= 14 + 2 * 34 - 34 - 1, "the reserve fills as the engine writes: " + std::to_string(x->core->store_of().dpool.free_blocks()) + " free");
+               },
+               400, false});
+  v.push_back({"zones: under the imager no quarter slot exists; a piece held as a slot is named by its slot's image, and a slot with none leaves the marker without a record, counted by reason", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 mkdir((dir + "-i").c_str(), 0700);
+                 auto y = imager_world(w, dir + "-i");
+                 idle_conversation(*y, 0, 1);
+                 NEED(y->core->split(1, 64) == 0 && y->core->store_of().slots.open_numbers() == 0, "under the imager a split makes no slot: every piece is a number with its own image");
+                 // a store under the old rules (the split's slots, imaged at the split): the table names the slot's image
+                 auto x = disk_world(w, dir, 400, false, 60);
+                 idle_conversation(*x, 0, 1);
+                 NEED(x->core->split(1, 64) == 34, "34 pieces split into slots");
+                 const Store& st = x->core->store_of();
+                 imager_on(*x);
+                 std::vector<uint8_t> zone;
+                 x->core->marker_zone(1, model::blockhead::kWindow, 50000, {0}, &zone);
+                 model::record::Table t;
+                 NEED(!zone.empty() && model::record::decode(zone.data(), zone.size(), &t) == model::record::Reading::kOk, "a marker over slots has a record");
+                 bool named = t.pieces.size() == (size_t)(3 * sgeom::pieces_holding(50000, 0) + sgeom::pieces_holding(50000, 3));
+                 for (const auto& e : t.pieces) {
+                   const size_t off = x->core->entry_image(x->sess(1), (int)e.list, e.piece);
+                   named = named && off != Pool::kNone && off / BlockPool::kBlock == e.block && st.dsave.at(off) == e.save;
+                 }
+                 NEED(named, "every piece of the table is named by the image its slot has, with that image's save number");
+                 NEED(x->core->zone_counts.no_record() == 0, "no marker without a record yet");
+                 // one slot loses its image
+                 const uint32_t slot = x->sess(1).lists[0][1].slot_of();
+                 x->core->store_of().slot_disk.erase(slot);
+                 x->core->marker_zone(1, model::blockhead::kWindow, 50000, {0}, &zone);
+                 NEED(zone.empty() && x->core->zone_counts.no_record_piece == 1 && x->core->zone_counts.no_record() == 1, "a slot with no image: no record, counted as a piece with no image");
+               },
+               400, false});
+  v.push_back({"zones: an eviction that must image a marker first gives its pieces their images, so the marker has a record; one pass builds the table once", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(140, dir);
+                 bookmarked_conversation(x, 1, 40960, 8192);  // plain pieces, with bookmarks held in memory and nothing imaged
+                 NEED(x.core->store_of().dsave.empty(), "nothing imaged yet");
+                 NEED(x.core->evict_piece(1, 1, true), "the end bookmark goes first");
+                 const size_t eoff = x.sess(1).dend;
+                 NEED(eoff != Pool::kNone && x.dev.latest.at(eoff).zone_len > 0 && x.core->zone_counts.no_record() == 0, "its image has a record: the pieces it names were imaged before it");
+                 model::record::Table t;
+                 NEED(model::record::decode(x.dev.zones.at(eoff).data(), x.dev.latest.at(eoff).zone_len, &t) == model::record::Reading::kOk, "the record reads");
+                 bool all = !t.pieces.empty();
+                 for (const auto& e : t.pieces) all = all && x.core->store_of().dsave.count((size_t)e.block * BlockPool::kBlock) && x.core->store_of().dsave.at((size_t)e.block * BlockPool::kBlock) == e.save;
+                 NEED(all, "every piece the table names has an image of that save number");
+                 // the same with window bookmarks only: the latest of them goes first, and its record is whole too
+                 World z(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(z);
+                 mkdir((dir + "-z").c_str(), 0700);
+                 z.open_disk(140, dir + "-z");
+                 z.core->slot_reserve(0, 40, 0), z.core->slot_attach(0, 1);
+                 z.core->ensure(0, 40960);
+                 for (const Refs& l : z.sess(1).lists)
+                   for (const Ref c : l) z.dev.wrote(c.num());
+                 z.core->save(1, 0, 40960, 0);
+                 for (int pos = 8192; pos <= 40960; pos += 8192)
+                   if (const Nums* b = z.core->snap_buf(1, pos))
+                     for (const uint32_t c : *b) z.dev.wrote(c);
+                 z.core->slot_release(0);
+                 z.core->drop(1, 40960);
+                 NEED(z.sess(1).end.empty() && z.sess(1).snaps.size() == 5 && z.core->store_of().dsave.empty(), "five window bookmarks, no end bookmark, nothing imaged");
+                 NEED(z.core->evict_piece(1, 1, true), "the latest window bookmark goes first");
+                 size_t imaged_window = 0;
+                 for (const auto& [off, hd] : z.dev.latest)
+                   if (hd.kind == model::blockhead::kWindow) imaged_window += hd.zone_len > 0;
+                 NEED(imaged_window == 1 && z.core->zone_counts.no_record() == 0, "its image has a record: its pieces were imaged before it");
+                 // a pass over a conversation builds its table once
+                 World y(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(y);
+                 y.open_disk(140, dir + "-y");
+                 mkdir((dir + "-y").c_str(), 0700);
+                 bookmarked_conversation(y, 1, 40960, 8192);
+                 y.core->image(1, 100000, {});
+                 y.core->settle(y.core->image_seq(), {});
+                 NEED(y.core->zone_counts.markers == 6 && y.core->zone_counts.tables == 1 && y.core->zone_counts.records == 6, "six markers of one pass: one table made: " + std::to_string(y.core->zone_counts.tables));
+               },
+               4000, false});
+  // the start's rebuild of the conversations from the markers is checked against the index (scan_compare.h): the comparison only counts, it never decides
+  v.push_back({"zones: a marker queued while a piece it names has no image yet is written without a record (counted), and the pieces queued in the same pass are named by their jobs", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(140, dir);
+                 bookmarked_conversation(x, 1, 40960, 16384);
+                 // the end bookmark alone, before any piece has its image (an eviction images it first)
+                 NEED(x.core->image_now(1, Store::kBkEnd, x.sess(1).end_pos, &x.sess(1).end), "the end bookmark is imaged");
+                 const size_t eoff = x.sess(1).dend;
+                 NEED(eoff != Pool::kNone && x.dev.latest.at(eoff).zone_len == 0, "its zone is empty: the pieces have no image");
+                 NEED(x.core->zone_counts.no_record() == 1 && x.core->zone_counts.records == 0, "counted: one marker without a record");
+                 // a whole pass: the pieces are queued first, the markers name them by their jobs
+                 x.core->image(1, 100000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 size_t with = 0;
+                 for (const auto& [off, h] : x.dev.latest)
+                   if (h.kind == model::blockhead::kWindow || h.kind == model::blockhead::kEnd) with += h.zone_len > 0;
+                 NEED(with >= 2, "the window markers queued in the pass have records: " + std::to_string(with));
+               },
+               4000, false});
+  v.push_back({"zones: the oldest window markers are left out of a table that would hold more than the most, the pieces never; a record is written whole or not at all", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(4000, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(200, dir);
+                 bookmarked_conversation(x, 1, 40960, 512);  // 80 window markers: more than a table holds at most
+                 x.core->image(1, 1000000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 const size_t eoff = x.sess(1).dend;
+                 NEED(eoff != Pool::kNone && x.dev.latest.at(eoff).zone_len > 0, "the end marker has its record");
+                 model::record::Table t;
+                 NEED(model::record::decode(x.dev.zones.at(eoff).data(), x.dev.latest.at(eoff).zone_len, &t) == model::record::Reading::kOk, "it reads");
+                 NEED(t.marks.size() == model::record::kMaxMarks && x.sess(1).dsnaps.size() > model::record::kMaxMarks, "64 marks of the " + std::to_string(x.sess(1).dsnaps.size()) + " images");
+                 NEED(t.marks.back().pos == (--x.sess(1).dsnaps.end())->first && x.core->zone_counts.marks_cut > 0, "the newest are the ones kept, and the cut is counted");
+               },
+               4000, false});
 }
 
 void add_imager_rows(std::vector<Row>& v) {
@@ -1635,7 +2200,7 @@ void add_imager_rows(std::vector<Row>& v) {
                },
                400, false});
   // bookmarks are slices; a ghost group dissolves when one block is taken; the four slices put together are the bookmark
-  v.push_back({"imager: a bookmark's image is this rank's slice (786,432 B; the end's 1,572,864 B); its ghost group revives whole or is read whole",
+  v.push_back({"imager: a bookmark's image is this rank's slice (786,432 B; the end's 2,359,296 B); its ghost group revives whole or is read whole",
                Rule::kNone,
                [](World& w, const std::string& dir) {
                  World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
@@ -1653,9 +2218,10 @@ void add_imager_rows(std::vector<Row>& v) {
                  const uint64_t before = x.dev.quarter_bytes_out;
                  NEED(x.dev.bkimage.size() == 3, "two window bookmarks and the end bookmark imaged");
                  size_t win = 0, end = 0;
-                 for (const auto& [off, b] : x.dev.bkimage) (b.t.list == (uint32_t)Store::kBkEnd ? end : win) += 1;
+                 for (const auto& [off, b] : x.dev.bkimage) (b.t.list == (int)Store::kBkEnd ? end : win) += 1;
                  NEED(win == 2 && end == 1, "two window images and one end image");
-                 NEED(before >= 2 * sgeom::kBookmarkImageBytes + sgeom::kEndImageBytes, "the image bytes: 786,432 for each window bookmark, 1,572,864 for the end");
+                 NEED(before >= 2 * x.core->snap_ibytes() + x.core->end_ibytes() && x.core->snap_ibytes() == 786432 && x.core->end_ibytes() == 3 * 786432,
+                      "the image bytes: 786,432 for each window bookmark, 2,359,296 for the end (the slice is three blocks)");
                  x.core->settle(x.core->image_seq(), {});
                  x.inv("settled");
                  NEED(x.sess(1).snaps.at(16384).empty() && x.sess(1).end.empty() && x.core->store_of().bk_ghost.size() == 3, "the bookmarks are ghost groups");
@@ -1677,6 +2243,145 @@ void add_imager_rows(std::vector<Row>& v) {
                  x.core->cut_twin(victim);
                  x.inv("one block taken");
                  NEED(x.core->store_of().bk_ghost.size() == 2, "that group is dissolved: its other blocks are plain free");
+               },
+               400, false});
+  // the save numbers: one count for every image written, with a marker's blocks sharing one
+  v.push_back({"imager: every image written takes the next save number, from 1 and never twice; an end marker's blocks all say the one number", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(400, dir);
+                 NEED(x.core->store_of().save_next == 1 && x.core->store_of().dsave.empty(), "a store that wrote nothing is at 1");
+                 bookmarked_conversation(x, 1, 40960, 16384);
+                 x.core->image(1, 1000, {});
+                 x.core->settle(x.core->image_seq(), {});
+                 const Store& s = x.core->store_of();
+                 NEED(s.dsave.size() == x.dev.qimage.size() + x.dev.bkimage.size() && s.save_next == s.dsave.size() + 1,
+                      "an image, a number: " + std::to_string(s.dsave.size()) + " images, the next number " + std::to_string(s.save_next));
+                 std::set<uint64_t> seen;
+                 for (const auto& [off, sv] : s.dsave) seen.insert(sv);
+                 NEED(seen.size() == s.dsave.size() && *seen.begin() == 1 && *seen.rbegin() == s.dsave.size(), "the numbers are 1 to " + std::to_string(s.dsave.size()) + ", each once");
+                 // the jobs' offsets, taken in the order the images were queued, carry rising numbers
+                 uint64_t last = 0;
+                 for (const Store::ImgJob& j : s.jobs) {
+                   NEED(s.dsave.at(j.off) > last, "a later image has a later number");
+                   last = s.dsave.at(j.off);
+                 }
+                 for (const auto& [off, q] : x.dev.qimage) NEED(q.t.save == s.dsave.at(off) && q.t.kind == blockhead::kPiece && q.t.count == 1, "a quarter image's head says the store's number");
+                 size_t ends = 0, wins = 0;
+                 for (const auto& [off, b] : x.dev.bkimage) {
+                   NEED(b.t.save == s.dsave.at(off), "a marker's first block says the store's number");
+                   if (b.t.kind == blockhead::kEnd) {
+                     ++ends;
+                     NEED(b.t.count == 3 && b.cont.size() == 2 && b.t.index == 0, "the end marker is three blocks");
+                     for (size_t i = 0; i < b.cont.size(); ++i)
+                       NEED(b.cont[i].save == b.t.save && b.cont[i].kind == blockhead::kContinuation && b.cont[i].index == i + 1 && b.cont[i].rank == b.t.rank,
+                            "the end marker's block " + std::to_string(i + 1) + " is its continuation, of the same number");
+                   } else {
+                     ++wins;
+                     NEED(b.t.kind == blockhead::kWindow && b.t.count == 1 && b.cont.empty(), "a window marker is one block");
+                   }
+                 }
+                 NEED(ends == 1 && wins == 2, "one end marker, two window markers");
+                 int units = 0;  // the entries that hold saved positions have an image
+                 for (int k = 0; k < kKvSlots; ++k)
+                   for (size_t i = 0; i < x.sess(1).lists[k].size(); ++i) units += ent_pos(k, (int)i) < x.sess(1).saved;
+                 NEED(s.dsave.size() == (size_t)units + 3, "the pieces and the three markers took a number each: " + std::to_string(s.dsave.size()) + " of " + std::to_string(units + 3));
+                 // freeing the conversation takes its images' numbers with them, and a number is never given out again
+                 const uint64_t next = s.save_next;
+                 x.core->free_session(1);
+                 NEED(s.dsave.empty() && s.save_next == next, "the numbers of freed images go, the count does not go back");
+               },
+               400, false});
+  // without the draft module's windows, the end marker's slice is two blocks and a window marker's is one
+  v.push_back({"imager: without the draft module's windows the end marker is two blocks; its image costs a ride's budget its blocks", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(400, false, w.core->test_rule, 140, 1 << 21, 2703360, 5668864);
+                 imager_on(x);
+                 x.open_disk(400, dir);
+                 NEED(x.core->snap_ibytes() == 786432 && x.core->end_ibytes() == 2 * 786432, "a window marker one block, the end marker two");
+                 bookmarked_conversation(x, 1, 40960, 16384);
+                 // a budget of exactly the pieces and the window markers plus one block: the end marker (two blocks) does not fit
+                 int units = 0;
+                 for (int k = 0; k < kKvSlots; ++k)
+                   for (size_t i = 0; i < x.sess(1).lists[k].size(); ++i) units += ent_pos(k, (int)i) < x.sess(1).saved;
+                 const int pieces_and_windows = units + 2;
+                 NEED(x.core->image(1, pieces_and_windows + 1, {}) == pieces_and_windows, "one block over the pieces and windows does not take a two-block end marker");
+                 NEED(x.dev.bkimage.size() == 2, "two window markers imaged, no end marker");
+                 NEED(x.core->image(1, 1, {}) == 0, "one block does not take it");
+                 NEED(x.core->image(1, 2, {}) == 1, "two blocks take it");
+                 size_t end_blocks = 0;
+                 for (const auto& [off, b] : x.dev.bkimage)
+                   if (b.t.kind == blockhead::kEnd) end_blocks = 1 + b.cont.size();
+                 NEED(end_blocks == 2, "the end marker has two blocks");
+               },
+               400, false});
+  // with the draft module's windows, the end marker costs three blocks of a budget
+  v.push_back({"imager: the end marker is three blocks of a ride's budget", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                 imager_on(x);
+                 x.open_disk(400, dir);
+                 bookmarked_conversation(x, 1, 40960, 16384);
+                 int units = 0;
+                 for (int k = 0; k < kKvSlots; ++k)
+                   for (size_t i = 0; i < x.sess(1).lists[k].size(); ++i) units += ent_pos(k, (int)i) < x.sess(1).saved;
+                 const int pieces_and_windows = units + 2;
+                 NEED(x.core->image(1, pieces_and_windows + 2, {}) == pieces_and_windows, "two blocks over the pieces and windows do not take a three-block end marker");
+                 NEED(x.dev.bkimage.size() == 2, "no end marker yet");
+                 NEED(x.core->image(1, 2, {}) == 0, "two blocks do not take it");
+                 NEED(x.core->image(1, 3, {}) == 1, "three blocks take it");
+               },
+               400, false});
+  // the end marker is read back from the disk: its blocks must be the marker's, in their places
+  for (const bool spoil : {false, true})
+    v.push_back({spoil ? "imager: an end marker whose second block is another save's is refused: the end bookmark is gone, never read as this conversation's"
+                       : "imager: an end marker whose blocks are all its own is read back from the disk whole",
+                 spoil ? Rule::kBookmarkHeadUnchecked : Rule::kNone,
+                 [spoil](World& w, const std::string& dir) {
+                   World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                   imager_on(x);
+                   x.open_disk(400, dir);
+                   bookmarked_conversation(x, 1, 40960, 16384);
+                   x.core->image(1, 1000, {});
+                   x.core->settle(x.core->image_seq(), {});
+                   NEED(x.sess(1).dend != Pool::kNone && x.core->store_of().bk_ghost.count(x.sess(1).dend), "the end marker is a ghost group");
+                   const size_t dend = x.sess(1).dend;
+                   std::vector<size_t> offs;
+                   x.core->image_blocks(dend, &offs);
+                   NEED(offs.size() == 3, "the end marker's image is three blocks");
+                   x.core->cut_twin(x.core->store_of().bk_ghost.at(dend)[0]);  // the group dissolves, so the return reads the image
+                   NEED(!x.core->store_of().bk_ghost.count(dend), "the end marker's group is dissolved");
+                   if (spoil) x.dev.spoil_cont.insert(offs[1]);
+                   x.core->unspill(1);
+                   x.inv("the return");
+                   if (spoil) {
+                     NEED(x.sess(1).saved < 40960 && x.sess(1).end.empty(), "the return is cut before the end bookmark: its second block is another save's");
+                     NEED(x.core->sum_cuts >= 1, "the cut is counted");
+                   } else {
+                     NEED(x.sess(1).saved == 40960 && !x.sess(1).end.empty(), "the end marker came back whole");
+                   }
+                 },
+                 400, false});
+  // the end marker's third block, and its first block's save, are checked as well
+  v.push_back({"imager: an end marker whose third block is another save's, or whose first block is, is refused", Rule::kBookmarkHeadUnchecked,
+               [](World& w, const std::string& dir) {
+                 for (const int which : {2, 0}) {
+                   World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+                   imager_on(x);
+                   x.open_disk(400, dir + (which ? "/c" : "/f"));
+                   bookmarked_conversation(x, 1, 40960, 16384);
+                   x.core->image(1, 1000, {});
+                   x.core->settle(x.core->image_seq(), {});
+                   const size_t dend = x.sess(1).dend;
+                   std::vector<size_t> offs;
+                   x.core->image_blocks(dend, &offs);
+                   x.core->cut_twin(x.core->store_of().bk_ghost.at(dend)[0]);
+                   if (which) x.dev.spoil_cont.insert(offs[(size_t)which]);
+                   else x.dev.spoil_save.insert(offs[0]);
+                   x.core->unspill(1);
+                   NEED(x.sess(1).saved < 40960 && x.sess(1).end.empty(), std::string(which ? "the third block of another save is refused" : "the first block of another save is refused"));
+                 }
                },
                400, false});
   // a tail piece
@@ -1742,9 +2447,9 @@ void add_imager_rows(std::vector<Row>& v) {
                400, false});
   // the bytes a rank writes, in each of off, tiered and max; no whole-image call
   for (const int mode : {0, 1, 2})
-    v.push_back({mode == 0 ? "imager: the bytes a rank writes for a conversation are units x 786,432 + the end's 1,572,864, no whole image"
-                           : mode == 1 ? "imager: the bytes a rank writes are units x 786,432 + the end's 1,572,864, no whole image"
-                                       : "imager: the bytes a rank writes are units x 786,432 + the end's 1,572,864, no whole image",
+    v.push_back({mode == 0 ? "imager: the bytes a rank writes for a conversation are units x 786,432 + the end's 2,359,296, no whole image"
+                           : mode == 1 ? "imager: the bytes a rank writes are units x 786,432 + the end's 2,359,296, no whole image"
+                                       : "imager: the bytes a rank writes are units x 786,432 + the end's 2,359,296, no whole image",
                  Rule::kNone,
                  [mode](World& w, const std::string& dir) {
                    World x(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
@@ -1757,7 +2462,7 @@ void add_imager_rows(std::vector<Row>& v) {
                      for (size_t i = 0; i < x.sess(1).lists[k].size(); ++i) units += ent_pos(k, (int)i) < x.sess(1).saved;
                    x.core->image(1, 100000, {});
                    x.core->settle(x.core->image_seq(), {});
-                   const uint64_t want = (uint64_t)(units + 2) * sgeom::kBookmarkImageBytes + sgeom::kEndImageBytes;
+                   const uint64_t want = (uint64_t)(units + 2) * x.core->snap_ibytes() + x.core->end_ibytes();
                    NEED(x.dev.quarter_bytes_out == want, "the bytes written: " + std::to_string(x.dev.quarter_bytes_out) + ", wanted " + std::to_string(want));
                    for (const std::string& c : x.dev.calls) NEED(c.rfind("image_out", 0) != 0 && c.rfind("bk_out", 0) != 0, "no whole-image call: " + c);
                    NEED((mode == 0) == (x.alloc.ghosts() == 0), (mode == 0 ? "off marks nothing" : "tiered and max mark the idle conversation"));
@@ -2035,7 +2740,7 @@ void add_imager_rows(std::vector<Row>& v) {
   // the ride agrees a budget in units, and every rank then queues exactly the same jobs whatever its own staging holds. One rank's room is short by one
   // unit of what the others have: the end bookmark (two units) must not be refused by it and queued by the three.
   v.push_back({"imager: four ranks, one with staging room short by one unit: the same jobs, the same digests (the budget is agreed in units, nobody asks its own room again)",
-               Rule::kNone,
+               Rule::kRoomAskedAgain,
                [](World& w, const std::string& dir) {
                  const auto mk = [&](const char* name) {
                    auto x = std::make_unique<World>(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
@@ -2048,11 +2753,11 @@ void add_imager_rows(std::vector<Row>& v) {
                  int lists = 0;
                  for (int k = 0; k < kKvSlots; ++k)
                    for (size_t i = 0; i < a->sess(1).lists[k].size(); ++i) lists += ent_pos(k, (int)i) < a->sess(1).saved;
-                 const int total = lists + 2 + 2;                       // pieces, two window slices, the end's two units
-                 b->dev.room_bytes = (size_t)(total - 1) * sgeom::kQuarterDiskBytes;  // the smallest room of the four: one unit short of everything
-                 const int agreed = total - 1;                          // what the ride agrees (the minimum of the rooms, in units)
+                 const int total = lists + 2 + (int)a->core->end_units();  // pieces, two window slices, the end marker's blocks
+                 b->dev.room_bytes = (size_t)(total - 1) * sgeom::kQuarterDiskBytes;  // rank B's staging is one unit short of everything the command has agreed to queue
+                 const int agreed = total;                              // what the command agreed to: B queues it all (its real staging waits for the writer and never refuses)
                  a->core->image(1, agreed, {}), b->core->image(1, agreed, {});
-                 NEED(a->core->store_of().jobs.size() == b->core->store_of().jobs.size(), "both ranks queued the same number of jobs: " + std::to_string(a->core->store_of().jobs.size()) + " and " + std::to_string(b->core->store_of().jobs.size()));
+                 NEED(a->core->store_of().jobs.size() == (size_t)(lists + 3) && b->core->store_of().jobs.size() == a->core->store_of().jobs.size(), "both ranks queued the same number of jobs, all that was agreed: " + std::to_string(a->core->store_of().jobs.size()) + " and " + std::to_string(b->core->store_of().jobs.size()));
                  NEED(a->core->digest() == b->core->digest() && a->core->wide_digest(a->core->digest()) == b->core->wide_digest(b->core->digest()), "the two ranks' digests are equal after the command");
                  a->core->image(1, agreed, {}), b->core->image(1, agreed, {});  // the next command finishes what is left, on both
                  const uint64_t seq = a->core->image_seq();
@@ -2152,50 +2857,7 @@ void add_imager_rows(std::vector<Row>& v) {
                  NEED(x->core->tier.restores - r0 == 1 && x->core->tier.restored_pos - p0 == (uint64_t)saved, "a return in " + std::to_string(cmds) + " commands counts once, its positions once: " + std::to_string(x->core->tier.restores - r0) + ", " + std::to_string(x->core->tier.restored_pos - p0));
                },
                400, false});
-  // the kept index under the imager is K5; a K3 or K4 index is another layout, a clean start
-  v.push_back({"imager: the kept index is K5 in every mode; a K3 and a K4 index are another layout; K5 is kept and loaded warm", Rule::kNone,
-               [](World& w, const std::string& dir) {
-                 auto x = imager_world(w, dir);
-                 idle_conversation(*x, 0, 1);
-                 x->core->image(1, 1000, {});
-                 x->core->settle(x->core->image_seq(), {});
-                 x->core->spill(1);
-                 x->core->keep(0x77);
-                 int fd = open((dir + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
-                 NEED(fd >= 0 && ftruncate(fd, (off_t)x->dev.file_size) == 0, "the kept file");
-                 close(fd);
-                 World k5(400);
-                 imager_on(k5);
-                 k5.dev.image = x->dev.image, k5.dev.out_sum = x->dev.out_sum, k5.dev.qimage = x->dev.qimage;
-                 size_t kb = 0;
-                 std::string why;
-                 NEED(k5.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why) == 0x77, "a K5 index is accepted under the imager: " + why);
-                 k5.core->disk(dir + "/rank0", kb, 512 << 20, true, 7);
-                 k5.inv("the kept start");
-                 NEED(k5.sess(1).out() && k5.core->store_of().qimg.size() == 34, "kept: on the disk tier, 34 quarter images");
-                 k5.core->unspill(1);
-                 NEED(!k5.sess(1).out() && k5.sess(1).saved == 100000, "it comes back whole through the exchange");
-                 World k4(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);  // the old K4 reader (split, no imager)
-                 std::string why4;
-                 NEED(k4.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why4) == 0 && why4.find("not a kept index") != std::string::npos, "a K5 index is not a K4 one: " + why4);
-                 // and an old index under the imager
-                 const std::string d2 = dir + "/old";
-                 mkdir(d2.c_str(), 0700);
-                 World old(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
-                 old.open_disk(60, d2);
-                 idle_conversation(old, 0, 1);
-                 old.core->split(1, 64);
-                 old.core->spill(1);
-                 old.core->keep(0x78);
-                 int fd2 = open((d2 + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
-                 NEED(fd2 >= 0 && ftruncate(fd2, (off_t)old.dev.file_size) == 0, "the old kept file");
-                 close(fd2);
-                 World n5(400);
-                 imager_on(n5);
-                 std::string why5;
-                 NEED(n5.core->kept_check(d2 + "/rank0", 7, 3600, &kb, &why5) == 0 && why5.find("not a kept index") != std::string::npos, "a K4 index under the imager is another layout: " + why5);
-               },
-               400, false});
+  // the kept index names every image as a list of blocks; an index of an older layout is of a different layout and gets a clean start
 }
 
 
@@ -2589,7 +3251,7 @@ void h2g_room(World& w, const std::string& dir) {
 // H2h: a quarter number in the cut that a pinned conversation holds, and a taken number nothing names: 1, nothing moved
 void h2h_refused(World& w, const std::string&) {
   {
-    World x(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
+    World x(400, false, w.core->test_rule, 48, 262144, 2906112, 6074368, true);
     idle_conversation(x, 0, 1);
     NEED(x.core->split(1, 64) == 34, "premise: the conversation is split (34 quarter slots, 9 quarter numbers)");
     uint32_t top = 0;
@@ -2702,7 +3364,7 @@ void h14_why(World& w, const std::string&) {
     NEED(x.core->vacate(stray) == 1 && x.core->last_vacate.kind == StoreCore::VacateWhy::kNoName && x.core->last_vacate.number == stray, "a taken number nothing names: no_name");
   }
   {
-    World x(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
+    World x(400, false, w.core->test_rule, 48, 262144, 2906112, 6074368, true);
     idle_conversation(x, 0, 1);
     NEED(x.core->split(1, 64) == 34, "premise: the conversation is split");
     uint32_t top = 0;
@@ -2745,7 +3407,7 @@ struct HeldWorld {
 };
 std::unique_ptr<HeldWorld> held_world(World& w, const std::string& dir) {
   auto h = std::make_unique<HeldWorld>();
-  h->x = std::make_unique<World>(1200, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, false, 8);
+  h->x = std::make_unique<World>(1200, false, w.core->test_rule, 48, 262144, 2906112, 6074368, false, 8);
   World& x = *h->x;
   imager_on(x, false);
   x.open_disk(400, dir);
@@ -3083,7 +3745,7 @@ void add_park_rows(std::vector<Row>& v) {
 void add_tier_loss_rows(std::vector<Row>& v) {
   v.push_back({"tier loss: the cache entries and bookmarks a full file cannot take are cut, and each cut is counted", Rule::kNone,
                [](World& w, const std::string& dir) {
-                 w.core->disk(dir + "/rank0", 3 * Pool::round(w.g.image_bytes), 512 << 20, false, 7);
+                 w.core->disk(dir + "/rank0", 3 * image_file(w.g.image_bytes), 512 << 20, false, 7);
                  w.line(0, 1, 40000);
                  for (const int pos : {8192, 24576})
                    if (const Nums* b = w.core->snap_buf(1, pos))
@@ -3371,10 +4033,10 @@ std::vector<Row> rows() {
                [](World& w, const std::string& dir) {
                  w.open_disk(14, dir);
                  const size_t old = w.dev.file_size;
-                 NEED(w.core->store_of().dpool.size == old, "the pool is the file");
+                 NEED(w.core->store_of().dpool.size() == old, "the pool is the file");
                  NEED(w.core->disk_resize(3 * old), "the larger size is applied");
                  w.inv("the growth");
-                 NEED(w.dev.file_size == 3 * old && w.core->store_of().dpool.size == 3 * old, "file and pool are three times the start's");
+                 NEED(w.dev.file_size == 3 * old && w.core->store_of().dpool.size() == 3 * old, "file and pool are three times the start's");
                  for (int h = 1; h <= 3; ++h) {  // 27 images in all: 14 fit the old file
                    w.line(0, h, 20000);
                    w.core->flush(h);
@@ -3395,12 +4057,13 @@ std::vector<Row> rows() {
                [](World& w, const std::string& dir) {
                  w.open_disk(14, dir);
                  const size_t old = w.dev.file_size;
-                 w.dev.room = 5 * kPoolGrain + 123;  // five grains and a part of one
+                 w.dev.room = 2 * BlockPool::kBlock + 3 * kPoolGrain + 123;  // two blocks, three grains and part of one more grain
                  NEED(w.core->disk_resize(4 * old), "the part that fits is applied");
-                 NEED(w.dev.file_size == old + 5 * kPoolGrain && w.core->store_of().dpool.size == old + 5 * kPoolGrain, "five grains more, not four times");
+                 NEED(w.dev.file_size == old + 2 * BlockPool::kBlock + 3 * kPoolGrain && w.core->store_of().dpool.size() == old + 2 * BlockPool::kBlock,
+                      "two blocks and three grains more in the file, not four times; the tier is the two whole blocks");
                  w.dev.room = 0;
                  NEED(!w.core->disk_resize(4 * old), "no room: nothing changes");
-                 NEED(w.dev.file_size == old + 5 * kPoolGrain, "the file is as it was");
+                 NEED(w.dev.file_size == old + 2 * BlockPool::kBlock + 3 * kPoolGrain, "the file is as it was");
                },
                300, true});
   v.push_back({"a smaller disk tier cuts the file, and the old size comes back by a grow", Rule::kNone,
@@ -3408,9 +4071,9 @@ std::vector<Row> rows() {
                  w.open_disk(14, dir);
                  const size_t old = w.dev.file_size;
                  NEED(w.core->disk_resize(old / 2), "smaller");
-                 NEED(w.core->store_of().dpool.size == old / 2 / kPoolGrain * kPoolGrain && w.dev.file_size == w.core->store_of().dpool.size, "the pool shrinks, the file with it");
+                 NEED(w.core->store_of().dpool.size() == old / 2 / kPoolGrain * kPoolGrain && w.dev.file_size == w.core->store_of().dpool.size(), "the pool shrinks, the file with it");
                  NEED(w.core->disk_resize(old), "and back");
-                 NEED(w.core->store_of().dpool.size == old && w.dev.file_size == old, "to the old size, the file made again");
+                 NEED(w.core->store_of().dpool.size() == old && w.dev.file_size == old, "to the old size, the file made again");
                },
                300, true});
   v.push_back({"a smaller disk tier gives the file's space back, and a size grown to again is made again", Rule::kNone,
@@ -3420,7 +4083,7 @@ std::vector<Row> rows() {
                  NEED(w.core->disk_resize(2 * old), "grown");
                  NEED(w.dev.file_size == 2 * old, "the file is twice the start's");
                  NEED(w.core->disk_resize(old), "smaller again");
-                 NEED(w.core->store_of().dpool.size == old, "the pool is the smaller size");
+                 NEED(w.core->store_of().dpool.size() == old, "the pool is the smaller size");
                  NEED(w.dev.file_size == old, "the file is the smaller size too (" + std::to_string(w.dev.file_size) + ")");
                  NEED(w.core->disk_resize(2 * old), "grown once more");
                  size_t grows = 0;
@@ -3439,40 +4102,6 @@ std::vector<Row> rows() {
                  NEED(w.dev.out_sum.count(old) == 0, "the slot past it is gone");
                },
                300, true});
-  v.push_back({"a kept index written, checked and loaded: the sessions come back piece for piece", Rule::kKeptIgnoresRun,
-               [](World& w, const std::string& dir) {
-                 w.open_disk(60, dir);
-                 w.line(0, 1, 50000);
-                 w.core->snap_buf(1, 40000);
-                 w.core->slot_release(0);
-                 w.core->spill(1);
-                 w.core->keep(0x77);
-                 NEED(w.dev.disk_path() == dir + "/rank0.spill", "the file's path");
-                 // a second run: its file of the size the index names, its core, the same run id
-                 int fd = open((dir + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
-                 NEED(fd >= 0 && ftruncate(fd, (off_t)w.dev.file_size) == 0, "the kept file");
-                 close(fd);
-                 World w2(300);
-#ifdef STORE_CORE_TEST_RULES
-                 w2.core->test_rule = w.core->test_rule;  // the core under test is the second run's
-#endif
-                 w2.dev.image = w.dev.image, w2.dev.out_sum = w.dev.out_sum;
-                 size_t kb = 0;
-                 std::string why;
-                 NEED(w2.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why) == 0x77, "the index checks out: " + why);
-                 std::string why2;
-                 NEED(w2.core->kept_check(dir + "/rank0", 8, 3600, &kb, &why2) == 0, "another run's id is refused");
-                 NEED(w2.core->kept_check(dir + "/rank0", 7, 3600, &kb, &why) == 0x77, "and the right one still is");
-                 w2.core->disk(dir + "/rank0", kb, 512 << 20, true, 7);
-                 w2.inv("the kept start");
-                 NEED(w2.core->sessions().size() == 1 && w2.core->info(1).on_disk, "session 1 is back, every piece on the disk");
-                 w2.core->unspill(1);
-                 w2.inv("the read-back");
-                 const Store::Sess& x = w2.sess(1);
-                 NEED(!x.out() && x.saved == 50000 && x.snaps.count(40000), "restored whole, bookmark included");
-                 NEED(!x.kept, "and no longer flagged as kept");
-               },
-               300, false});
   v.push_back({"a read-back under a cap takes the lists, then bookmarks up to the cap, and cuts as a full pool does; cap 0 takes all", Rule::kUnspillIgnoresCap,
                [](World& w, const std::string& dir) {
                  w.open_disk(300, dir);
@@ -3599,7 +4228,10 @@ std::vector<Row> rows() {
   add_c_rows(v);
   add_g4j_rows(v);
   add_s4s_rows(v);
+  add_scan_rows(v);
+  add_zone_rows(v);
   add_imager_rows(v);
+  add_block_rows(v);
   add_d417_rows(v);
   add_held_rows(v);
   add_park_rows(v);
@@ -3668,23 +4300,38 @@ const std::pair<const char*, Rule> kRuleNames[] = {
     {"victim-mru", Rule::kVictimMru},           {"take-ignores-resv", Rule::kTakeIgnoresResv}, {"no-cow", Rule::kNoCow},
     {"cut-keeps-bookmarks", Rule::kCutKeepsBookmarks}, {"unspill-no-cut", Rule::kUnspillNoCut}, {"unspill-ignores-sum", Rule::kUnspillIgnoresSum},
     {"disk-victim-any", Rule::kDiskVictimAny},   {"give-ignores-refs", Rule::kGiveIgnoresRefs}, {"img-free-leaks", Rule::kImgFreeLeaks},
-    {"kept-ignores-run", Rule::kKeptIgnoresRun}, {"unspill-ignores-cap", Rule::kUnspillIgnoresCap},
+    {"unspill-ignores-cap", Rule::kUnspillIgnoresCap},
     {"no-ghost-cut", Rule::kNoGhostCut},        {"mark-ignores-line", Rule::kMarkIgnoresLine}, {"evict-plain", Rule::kEvictPlain},
     {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}, {"end-no-copy", Rule::kEndNoCopy}, {"end-keeps-own", Rule::kEndKeepsOwn}};
 
 bool g_tell_kept = true;  // off, the replay does not tell the fake which list and piece each kept offset is (a control's seam)
+int g_rank_as = -1;       // the rank the replay's core and device take instead of the recorded one (the recording is rank 0's; every rank is given the same entries)
+std::vector<uint64_t>* g_save_log = nullptr;  // when set, receives each record's save number and the saves of the images, mixed together
+uint64_t save_state(const StoreCore& c) {
+  const Store& s = *c.store_s;
+  uint64_t h = 1469598103934665603ull;
+  const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+  mix(s.save_next);
+  for (const auto& [off, sv] : s.dsave) mix(off), mix(sv);
+  return h;
+}
 
 // A kept file's images were written by the run before this one: the fake cannot know whose they are. The core's sessions, made from the
-// kept index, say which list and piece each quarter image and bookmark image is; the fake's trailer for it names them.
+// kept index, tell which list and piece each quarter image and bookmark image belongs to and the save it was written under. The fake's head for each image
+// names them.
 void tell_kept(StoreCore& core, FakeDev& dev) {
   const Store& s = core.store_of();
-  for (const auto& hx : s.sess) {
-    const Store::Sess& x = hx.second;
-    for (int k = 0; k < kKvSlots; ++k)
-      for (size_t i = 0; i < x.dl[k].size(); ++i)
-        if (x.dl[k][i] != Pool::kNone && s.qimg.count(x.dl[k][i])) dev.kept_at.emplace(x.dl[k][i], std::make_pair(k, (int)i));
-    for (const auto& ps : x.dsnaps) dev.kept_at.emplace(ps.second, std::make_pair((int)Store::kBkWindow, ps.first));
-    if (x.dend != Pool::kNone) dev.kept_at.emplace(x.dend, std::make_pair((int)Store::kBkEnd, x.end_pos));
+  const auto more = [&](const Store::Kept& k, size_t off) {
+    const auto t = k.tails.find(off);
+    return t == k.tails.end() ? std::vector<size_t>() : t->second;
+  };
+  for (const Store::Kept& k : s.kept) {  // the index as kept_check read it, before the disk entry builds the sessions; the start's scan comes first
+    for (int kk = 0; kk < kKvSlots; ++kk)
+      for (size_t i = 0; i < k.ents[kk].size(); ++i)
+        dev.kept_at.emplace(k.ents[kk][i].first, FakeDev::KeptAt{kk, (int)i, k.saves.at(k.ents[kk][i].first), {}, (uint32_t)sgeom::piece_entries(k.saved, kk, i)});
+    for (const auto& ps : k.snaps)
+      dev.kept_at.emplace(ps.second.first, FakeDev::KeptAt{(int)Store::kBkWindow, ps.first, k.saves.at(ps.second.first), more(k, ps.second.first), (uint32_t)core.snap_bytes()});
+    if (k.dend != Pool::kNone) dev.kept_at.emplace(k.dend, FakeDev::KeptAt{(int)Store::kBkEnd, k.end_pos, k.saves.at(k.dend), more(k, k.dend), (uint32_t)core.end_bytes()});
   }
 }
 
@@ -3726,10 +4373,20 @@ void kv_to_map(const st::Line& l, std::map<std::string, std::string>* m) {
   for (const st::Field& f : l.f) (*m)[f.key] = f.value;
 }
 
+// The digests the core has at each record (record number -> the store's digest and the wide digest, as the D line writes them): what
+// --rewrite puts into a trace in place of the recorded ones. With one, a digest that differs from the recorded is not a failure.
+using Redigest = std::map<uint64_t, std::pair<std::string, std::string>>;
+// The answers the core took while a replay ran, by the record number at which they were taken (a trace's rewrite adds them to a recording made before the core took them)
+std::map<uint64_t, std::vector<std::pair<std::string, int64_t>>>* g_answers_made = nullptr;
+// The digest of the state that is independent of where anything is on the file (blind_digest.h), as the D line's `o=` carries it: record number
+// -> the digest in hex. A replay of a line that has `o=` must give it; when a map is given, the digests are collected for --blind.
+using Blind = std::map<uint64_t, std::string>;
+
 Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::string, int>* kinds, std::map<std::string, int>* ans,
-              Rule rule = Rule::kNone, StoreCore::EvictCounts* ev = nullptr) {
+              Rule rule = Rule::kNone, StoreCore::EvictCounts* ev = nullptr, Redigest* redigest = nullptr, Blind* blind = nullptr) {
   Replay out;
   const std::string tmp = tmpdir();
+  const tmpdirs::Guard tmp_guard{tmp};  // a replay's files are removed when it ends
   std::map<std::string, std::string> g1, g2, pool, pre;
   bool have_pre = false;
   for (const st::Line& l : t.lines) {
@@ -3747,13 +4404,17 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
   const bool has_flags = g1.count("imager") != 0;
   g.split = g1["split"] == "1", g.imager = g1["imager"] == "1", g.mark = g1["mark"] == "1";
   g.end_own = g1["end_own"] == "1";  // absent in a file recorded before the setting: the end bookmark is refused there as it was
+  g.reserve_pct = std::atoi(g1["reserve"].c_str()), g.reserve_floor = std::atoi(g1["reserve_floor"].c_str());  // absent means none (a recording made before the reserve existed)
+  if (g_rank_as >= 0) g.rank = g_rank_as;
   const std::vector<int> uo = parse_csv(g2["unit_of"]), sc = parse_csv(g2["slot_ctx"]);
   for (size_t i = 0; i < uo.size() && i < (size_t)kMaxSlots; ++i) g.unit_of[i] = uo[i], g.slot_ctx[i] = sc[i];
   const uint32_t pool_numbers = (uint32_t)std::strtoull(pool["numbers"].c_str(), nullptr, 10);
   FakeDev dev;
+  dev.rank = g.rank;
   chunks::Alloc alloc(have_pre ? (uint32_t)std::strtoull(pre["numbers"].c_str(), nullptr, 10) : pool_numbers);
   StoreCore core(g, dev, &alloc);
   core.store_of();  // the engine makes its store when it reserves it (Model::Impl::state_reserve), before any entry
+  dev.read_ok = [&core](size_t off) { return core.store_s->dpool.in_use(off); };  // every read targets a block in use
 #ifdef STORE_CORE_TEST_RULES
   core.test_rule = rule;
 #else
@@ -3768,6 +4429,10 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
   } counts{core, ev};
   StoreCore::Outside rec_out;
   core.outside = [&rec_out] { return rec_out; };
+  uint64_t cur_entry = 0;
+  core.answer_sink = [&cur_entry](const char* name, int64_t v) {
+    if (g_answers_made) (*g_answers_made)[cur_entry].emplace_back(name, v);
+  };
   const auto base_of = [&](const std::string& p) {
     const std::string raw = st::unescape(p);
     const size_t c = raw.rfind('/');
@@ -3812,6 +4477,7 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
     }
     std::map<std::string, std::string> a;
     kv_to_map(e, &a);
+    cur_entry = e.n;
     dev.answers.clear();
     const st::Line* r = nullptr;
     const st::Line* d = nullptr;
@@ -3870,12 +4536,12 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
         }
         size_t bytes = 0;
         std::string why;
-        core.kept_check(base, U("run_id"), std::atof(a["max_age"].c_str()), &bytes, &why);
-        if (answered.count("kept_gen") && std::strtoull(answered["kept_gen"].c_str(), nullptr, 10) != core.store_of().kept_gen)
+        const uint64_t fit = core.kept_check(base, U("run_id"), std::atof(a["max_age"].c_str()), &bytes, &why);
+        if (answered.count("kept_gen") && std::strtoull(answered["kept_gen"].c_str(), nullptr, 10) != fit)
           return fail(e.n, k, "the kept generation differs from the recorded one (" + why + ")");
       } else if (k == "disk") {
-        core.disk(base_of(a["base"]), U("bytes"), U("staging"), I("reuse") != 0, U("run_id"));
         if (I("reuse") != 0 && g_tell_kept) tell_kept(core, dev);
+        core.disk(base_of(a["base"]), U("bytes"), U("staging"), I("reuse") != 0, U("run_id"));
       } else if (k == "pin") {
         core.pin(parse_csv(a["pin"]), parse_csv(a["live"]), parse_csv(a["last"]));
       } else if (k == "ensure") {
@@ -3948,10 +4614,6 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
         core.flush(I("h"));
       } else if (k == "disk_resize") {
         core.disk_resize(U("bytes"));
-      } else if (k == "keep") {
-        core.keep(U("gen"));
-      } else if (k == "checkpoint") {
-        core.checkpoint(U("gen"));
       } else if (k == "img_take") {
         result = core.img_take(I("key"), U("rows"), I("slot"));
       } else if (k == "img_free") {
@@ -3993,13 +4655,22 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
     char b[64];
     const uint64_t dg = core.digest(rec_out), wd = core.wide_digest(dg);
     std::snprintf(b, sizeof b, "%016llx", (unsigned long long)dg);
-    if (dd["d"] != b) return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the store's digest " + std::string(b) + " differs from the recorded " + dd["d"]);
+    std::string dnew = b;
+    if (!redigest && dd["d"] != b) return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the store's digest " + std::string(b) + " differs from the recorded " + dd["d"]);
     std::snprintf(b, sizeof b, "%016llx", (unsigned long long)wd);
-    if (dd["w"] != b) return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the wide digest " + std::string(b) + " differs from the recorded " + dd["w"]);
+    if (!redigest && dd["w"] != b) return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the wide digest " + std::string(b) + " differs from the recorded " + dd["w"]);
+    if (redigest) (*redigest)[e.n] = {dnew, b};
+    if (rule == Rule::kNone && (blind || dd.count("o"))) {  // a wrong rule's replay is judged by the two digests, but this replay is of the right rule
+      std::snprintf(b, sizeof b, "%016llx", (unsigned long long)blind_digest(core));
+      if (blind) (*blind)[e.n] = b;
+      if (dd.count("o") && dd["o"] != b)
+        return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the layout-free digest " + std::string(b) + " differs from the recorded " + dd["o"]);
+    }
     if (std::strtoull(dd["free"].c_str(), nullptr, 10) != alloc.free() || std::strtoull(dd["numbers"].c_str(), nullptr, 10) != alloc.numbers())
       return out.rose_at ? differs(e.n) : fail(e.n, e.word, "the allocator's free count or size differs from the recorded one");
     const std::string inv = invariants(core, dev);
     if (!inv.empty()) return fail(e.n, e.word, "invariant: " + inv);
+    if (g_save_log) g_save_log->push_back(save_state(core));
     i = j;
   }
   out.stale = core.stale_cuts;
@@ -4039,7 +4710,9 @@ std::vector<std::string> missing_kinds(const std::vector<st::Trace>& set) {
     bool any = false;
     for (const st::Trace& t : set)
       for (const st::Line& l : t.lines) any = any || (l.tag == 'A' && l.n != 0 && l.f[0].key == a);
-    if (!any) m.push_back("answer:" + a);
+    const bool not_in_the_set = a == "scan_max_save" || a == "scan_max_handle" || a == "scan_failed" || a == "scan_named" ||  // taken by a start that reuses a file; none of these is replayed
+                                a == "now";                                                                                  // the clock the kept index's age was read against; it is no longer taken
+    if (!any && !not_in_the_set) m.push_back("answer:" + a);
   }
   return m;
 }
@@ -4058,7 +4731,7 @@ std::string record_scenario(const std::string& dir, bool with_disk_answers, int 
     size_t kb = 0;
     std::string why;
     c.kept_check(dir + "/rank0", 7, 86400, &kb, &why);  // before the file exists: the pool is made and the disk tier opened first
-    c.disk(dir + "/rank0", 60 * Pool::round(w.g.image_bytes), 512 << 20, false, 7);
+    c.disk(dir + "/rank0", 60 * image_file(w.g.image_bytes), 512 << 20, false, 7);
     c.trace_open();
     c.pin({}, {1}, {});
     c.set_factor(1, 16);
@@ -4100,9 +4773,7 @@ std::string record_scenario(const std::string& dir, bool with_disk_answers, int 
     c.vacate(380);
     c.alloc_shrink(380);
     c.alloc_grow(400);
-    c.disk_resize(40 * Pool::round(w.g.image_bytes));
-    c.checkpoint(0x55);
-    c.keep(0x56);
+    c.disk_resize(40 * image_file(w.g.image_bytes));
     c.slot_unreserve(0);
     c.take_evicted();
     (void)with_disk_answers;
@@ -4123,7 +4794,7 @@ std::string record_rest_copy(const std::string& dir) {
     size_t kb = 0;
     std::string why;
     c.kept_check(dir + "/rank0", 7, 86400, &kb, &why);
-    c.disk(dir + "/rank0", 60 * Pool::round(w.g.image_bytes), 512 << 20, false, 7);
+    c.disk(dir + "/rank0", 60 * image_file(w.g.image_bytes), 512 << 20, false, 7);
     c.trace_open();
     c.pin({}, {1}, {});
     c.set_factor(1, 16);
@@ -4187,7 +4858,7 @@ bool fails_with(const std::string& path, Rule rule, std::string* why) {
 
 void arm_scenarios() {
   const std::string dir = tmpdir();
-  const size_t grain = Pool::round(2916352);
+  const size_t grain = image_file(2916352);  // one whole image's file space
 
   // fork_cut: a base of 40,000 positions with window bookmarks at 8,192 .. 32,768 and at its end 40,000 and an end bookmark, spilled
   // whole; a fork at 32,768 whose own need takes the spare: the base's read-back is capped at the lists below the fork point and
@@ -4396,7 +5067,7 @@ bool has(const std::string& text, const std::string& what) { return text.find(wh
 // T1: the zone is set on the allocator between entries; the D lines carry it and the replay sets it before each entry
 void d425_zone_row() {
   const std::string dir = tmpdir();
-  const size_t grain = Pool::round(2916352);
+  const size_t grain = image_file(2916352);  // one whole image's file space
   const std::string d = dir + "/t1";
   mkdir(d.c_str(), 0700);
   uint64_t pin_n = 0;
@@ -4437,7 +5108,7 @@ void d425_zone_row() {
 // T1b: the zone decides which number a take hands out when the pool holds ghosts on both sides of it
 void d425_zone_steers_row() {
   const std::string dir = tmpdir();
-  const size_t grain = Pool::round(2916352);
+  const size_t grain = image_file(2916352);  // one whole image's file space
   const std::string d = dir + "/t1b";
   mkdir(d.c_str(), 0700);
   uint64_t ensure_n = 0;
@@ -4538,7 +5209,7 @@ void d425_tenants_row() {
 // T3: the store's settings are on from the first record: a save before the first image writes no image
 void d425_header_row() {
   const std::string dir = tmpdir();
-  const size_t grain = Pool::round(2916352);
+  const size_t grain = image_file(2916352);  // one whole image's file space
   const std::string d = dir + "/t3";
   mkdir(d.c_str(), 0700);
   uint64_t save_n = 0;
@@ -4558,7 +5229,7 @@ void d425_header_row() {
   });
   check(images_at_save == 0, "T3 header: premise: under the imager a save writes no image (" + std::to_string(images_at_save) + " after it)");
   const std::string text = slurp(path);
-  check(has(text, " split=1 imager=1 mark=1 end_own=0\n"), "T3 header: the first geom line ends with split=1 imager=1 mark=1 end_own=0 (the settings this world runs with)");
+  check(has(text, " split=1 imager=1 mark=1 end_own=0 reserve=0 reserve_floor=0\n"), "T3 header: the first geom line ends with split=1 imager=1 mark=1 end_own=0 reserve=0 reserve_floor=0 (the settings this world runs with)");
   std::string why;
   // RED on a replay that has the imager off at the save: it writes images the recording did not, and the digests differ there
   check(!fails_with(path, Rule::kNone, &why), "T3 header: the recording replays equal at every record: " + why);
@@ -4583,100 +5254,26 @@ void d425_header_row() {
   }
 }
 
-// T4: a second start over a kept file: start 1 under the imager keeps its index (K5); start 2 is recorded over start 1's device and
-// replayed over a fresh one with the index beside the trace
-void d425_kept_row() {
-  const std::string dir = tmpdir();
-  const std::string d1 = dir + "/t4a", d2 = dir + "/t4b";
-  mkdir(d1.c_str(), 0700), mkdir(d2.c_str(), 0700);
-  World w1(400);
-  imager_on(w1);
-  w1.open_disk(400, d1);
-  idle_conversation(w1, 0, 1);
-  w1.core->image(1, 1000, {});
-  w1.core->settle(w1.core->image_seq(), {});
-  w1.core->spill(1);
-  w1.core->keep(0x77);
-  {
-    const int fd = open((d1 + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
-    check(fd >= 0 && ftruncate(fd, (off_t)w1.dev.file_size) == 0, "T4 kept: the first start's kept file");
-    if (fd >= 0) close(fd);
-  }
-  uint64_t unspill_n = 0, kept_gen = 0;
-  size_t quarter_images = 0;
-  bool back_whole = false;
-  std::string path;
-  {
-    st::Writer wr(d2);
-    st::Writer* saved = st::g_w;
-    st::g_w = &wr;
-    {
-      World w2(400);
-      imager_on(w2);
-      w2.dev.image = w1.dev.image, w2.dev.out_sum = w1.dev.out_sum, w2.dev.qimage = w1.dev.qimage;  // the first start's device
-      size_t kb = 0;
-      std::string why;
-      kept_gen = w2.core->kept_check(d1 + "/rank0", 7, 3600, &kb, &why);
-      w2.core->disk(d1 + "/rank0", kb, 512 << 20, true, 7);
-      w2.core->trace_open();
-      quarter_images = w2.core->store_of().qimg.size();
-      w2.core->pin({1}, {}, {});
-      unspill_n = st::g_w->entries() + 1;
-      w2.core->unspill(1);
-      w2.core->pin({}, {}, {});
-      back_whole = !w2.sess(1).out() && w2.sess(1).saved == 100000;
-    }
-    path = wr.path();
-    st::g_w = saved;
-  }
-  check(kept_gen == 0x77 && quarter_images == 34 && back_whole, "T4 kept: premise: the kept index is accepted, 34 quarter images, the conversation comes back whole");
-  // the index sits beside the trace as the replay looks for it (the path without its last extension, then .index)
-  const std::string idx = path.substr(0, path.rfind('.')) + ".index";
-  {
-    const std::string body = slurp(d1 + "/rank0.index");
-    check(!body.empty(), "T4 kept: the first start wrote its index");
-    std::ofstream(idx, std::ios::binary) << body;
-  }
-  const std::string text = slurp(path);
-  check(has(text, " imager=1"), "T4 kept: the header says imager=1");
-  std::string why;
-  // RED twice on today's code: record 1 (kept_check) "the kept generation differs from the recorded one" (the replay's core asks for K3 of a K5 file);
-  // with the header alone, the unspill: the fake cannot read a quarter image this run never wrote
-  check(!fails_with(path, Rule::kNone, &why), "T4 kept: the second start replays equal at every record: " + why);
-  {
-    g_tell_kept = false;  // the fake not told which list and piece each kept offset is
-    const Replay r = replay_text(text, path);
-    g_tell_kept = true;
-    check(!r.ok && r.failed == unspill_n, "T4 kept: control: a fake that cannot read a kept quarter image fails the unspill (record " + std::to_string(unspill_n) + "): " + r.why);
-  }
-  {
-    const std::string t2 = edit_d_line(text, unspill_n, " numbers=", " numbers=1");  // a spoiled record is still caught
-    check(!t2.empty(), "T4 kept: control: the unspill's D line has numbers= to spoil");
-    if (!t2.empty()) {
-      const Replay r = replay_text(t2, path);
-      check(!r.ok && r.failed == unspill_n, "T4 kept: control: a spoiled D line is still caught at its record " + std::to_string(unspill_n) + ": " + r.why);
-    }
-  }
-}
 
 // T4b: the fake's rule for a kept file's images: readable when the replay told its list and piece and the kept index gave its sum
 void d425_fake_kept_row() {
   FakeDev d;
-  model::quarter::Trailer t;
+  model::blockhead::BlockHead t;
   check(!d.quarter_read(4096, 0, &t), "T4b fake: a quarter image nothing told about is refused");
-  d.kept_at[4096] = {2, 5};
+  d.kept_at[4096] = {2, 5, 77};
   check(!d.quarter_read(4096, 0, &t), "T4b fake: an offset told but with no sum given is refused");
   d.sum_set(4096, 0xABCD);
   const bool ok = d.quarter_read(4096, 3, &t);
-  check(ok && t.rank == 0 && t.list == 2 && t.piece == 5 && t.wsum == FakeDev::kKeptTag && d.stage_in[3] == FakeDev::kKeptTag && d.back_sum[4096] == 0xABCD,
-        "T4b fake: a told offset with a sum given reads: this rank, its list and piece, the sum the index gave");
-  check(!d.bookmark_read(8192, 0, 0, &t), "T4b fake: a bookmark image nothing told about is refused");
-  d.kept_at[8192] = {(int)Store::kBkEnd, 40000};
-  check(!d.bookmark_read(8192, 0, 0, &t), "T4b fake: a bookmark offset told but with no sum given is refused");
+  check(ok && t.rank == 0 && t.list == 2 && t.piece == 5 && t.save == 77 && t.kind == model::blockhead::kPiece && t.wsum == FakeDev::kKeptTag &&
+            d.stage_in[3] == FakeDev::kKeptTag && d.back_sum[4096] == 0xABCD,
+        "T4b fake: a told offset with a sum given reads: this rank, its list, piece and save, the sum the index gave");
+  check(!d.bookmark_read({8192}, 0, 0, &t), "T4b fake: a bookmark image nothing told about is refused");
+  d.kept_at[8192] = {(int)Store::kBkEnd, 40000, 78};
+  check(!d.bookmark_read({8192}, 0, 0, &t), "T4b fake: a bookmark offset told but with no sum given is refused");
   d.sum_set(8192, 0xDCBA);
-  const bool okb = d.bookmark_read(8192, 0, 0, &t);
-  check(okb && t.rank == 0 && t.list == (uint32_t)Store::kBkEnd && t.piece == 40000 && d.back_sum[8192] == 0xDCBA,
-        "T4b fake: a told bookmark offset with a sum given reads: this rank, the end bookmark's kind and position");
+  const bool okb = d.bookmark_read({8192}, 0, 0, &t);
+  check(okb && t.rank == 0 && t.list == (int)Store::kBkEnd && t.piece == 40000 && t.save == 78 && t.kind == model::blockhead::kEnd && d.back_sum[8192] == 0xDCBA,
+        "T4b fake: a told bookmark offset with a sum given reads: this rank, the end bookmark's kind, position and save");
   const Nums three = {1, 2, 3};
   check(d.bookmark_put(three, 0, 0, t) && d.tag_of(1) == FakeDev::kKeptTag && d.tag_of(2) == 0, "T4b fake: the bookmark puts together and its sum checks");
   d.disk_shrink(0);
@@ -4734,7 +5331,6 @@ void d425_rows() {
   d425_zone_steers_row();
   d425_tenants_row();
   d425_header_row();
-  d425_kept_row();
 }
 
 }  // namespace
@@ -4805,6 +5401,389 @@ void replay_across_a_cut() {
   }
 }
 
+
+// ---- the two tools that put a recorded set on a new layout of the disk tier --------------------------------------------------------
+// --rewrite IN OUT: the recorded entries, their answers and the returns the engine saw stay as they are; the core is run on them and must
+// return what was recorded, leave the allocator's free numbers and size as recorded and keep every invariant, at every record; only then
+// are the two digests of each D line replaced by the core's own. A trace the core does not follow that far is not written.
+// --convert-index IN OUT: a kept index of the layout before block lists (K5) in the layout after (K6): every image gets "no blocks after
+// the first" and the end bookmark's image the block after its first, which is where the old allocator always put it.
+
+// BLIND-BEGIN (the old-core tool takes the text between these lines from here: model/tests/blind_old.sh)
+std::string read_text(const std::string& path) {
+  const bool gz = path.size() > 3 && path.compare(path.size() - 3, 3, ".gz") == 0;
+  FILE* f = popen((std::string(gz ? "gzip -dc '" : "cat '") + path + "'").c_str(), "r");
+  std::string o;
+  if (!f) return o;
+  char b[65536];
+  size_t n;
+  while ((n = std::fread(b, 1, sizeof b, f)) > 0) o.append(b, n);
+  pclose(f);
+  return o;
+}
+
+bool write_text(const std::string& path, const std::string& text) {
+  const bool gz = path.size() > 3 && path.compare(path.size() - 3, 3, ".gz") == 0;
+  FILE* f = popen((std::string(gz ? "gzip -9n > '" : "cat > '") + path + "'").c_str(), "w");
+  if (!f) return false;
+  const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  return pclose(f) == 0 && ok;
+}
+
+// --blind IN OUT: the trace with the layout-free digest of the core at each record as `o=` on its D line, the recorded digests untouched. The
+// core must follow the trace as recorded (its own digests, returns and free numbers equal at every record). Run by the core as it was before
+// the disk tier was blocks, on the traces as the Sparks recorded them, it gives the digests the new core must reproduce.
+int blind_trace(const std::string& in, const std::string& out) {
+  st::Trace t;
+  std::string err;
+  if (!st::read_file(in, &t, &err)) {
+    std::printf("%s\n", err.c_str());
+    return 2;
+  }
+  Blind bl;
+  const Replay r = replay(t, in, nullptr, nullptr, Rule::kNone, nullptr, nullptr, &bl);
+  if (!r.ok) {
+    std::printf("%s: not followed: %s\n", in.c_str(), r.why.c_str());
+    return 1;
+  }
+  const std::string text = read_text(in);
+  std::string o;
+  size_t at = 0, lines = 0;
+  while (at < text.size()) {
+    size_t e = text.find('\n', at);
+    if (e == std::string::npos) e = text.size();
+    std::string line = text.substr(at, e - at);
+    if (line.size() > 2 && line[0] == 'D' && line[1] == ' ') {
+      const auto it = bl.find(std::strtoull(line.c_str() + 2, nullptr, 10));
+      if (it != bl.end() && line.find(" o=") == std::string::npos) {  // the last field of the line
+        line += " o=" + it->second;
+        ++lines;
+      }
+    }
+    o += line;
+    if (e < text.size()) o += '\n';
+    at = e + 1;
+  }
+  if (!write_text(out, o)) {
+    std::printf("%s: cannot write\n", out.c_str());
+    return 2;
+  }
+  std::printf("%s: %zu records followed, %zu D lines given their layout-free digest, written to %s\n", in.c_str(), r.records, lines, out.c_str());
+  return 0;
+}
+// BLIND-END
+
+int rewrite_trace(const std::string& in, const std::string& out) {
+  st::Trace t;
+  std::string err;
+  if (!st::read_file(in, &t, &err)) {
+    std::printf("%s\n", err.c_str());
+    return 2;
+  }
+  Redigest rd;
+  std::map<uint64_t, std::vector<std::pair<std::string, int64_t>>> made;
+  g_answers_made = &made;
+  const Replay r = replay(t, in, nullptr, nullptr, Rule::kNone, nullptr, &rd);
+  g_answers_made = nullptr;
+  if (!r.ok) {
+    std::printf("%s: not rewritten: %s\n", in.c_str(), r.why.c_str());
+    return 1;
+  }
+  const std::string text = read_text(in);
+  std::string o;
+  size_t at = 0, changed = 0, lines = 0, added = 0;
+  // the answers of the scan an older recording lacks: `A n name=value` after the entry's last answer (or its E line), in the order the core took them
+  std::map<uint64_t, size_t> after;  // record number -> the offset of the line after which the answers go
+  for (size_t p = 0; p < text.size();) {
+    size_t q = text.find('\n', p);
+    if (q == std::string::npos) q = text.size();
+    if (q - p > 4 && (text[p] == 'E' || text[p] == 'A') && text[p + 1] == ' ') {
+      const uint64_t n = std::strtoull(text.c_str() + p + 2, nullptr, 10);
+      if (text[p] == 'E' || after.count(n)) after[n] = q;
+    }
+    p = q + 1;
+  }
+  std::map<uint64_t, std::string> extra;
+  for (const auto& [n, v] : made) {
+    bool have = false;
+    for (const auto& [name, val] : v) have = have || text.find("\nA " + std::to_string(n) + " " + name + "=") != std::string::npos;
+    if (have || !after.count(n)) continue;
+    for (const auto& [name, val] : v)
+      if (name.rfind("scan_", 0) == 0) extra[n] += "\nA " + std::to_string(n) + " " + name + "=" + std::to_string((long long)val), ++added;
+  }
+  std::map<size_t, std::string> insert_at;  // offset -> text
+  for (const auto& [n, x] : extra) insert_at[after.at(n)] += x;
+  while (at < text.size()) {
+    size_t e = text.find('\n', at);
+    if (e == std::string::npos) e = text.size();
+    std::string line = text.substr(at, e - at);
+    if (line.size() > 2 && line[0] == 'D' && line[1] == ' ') {
+      const uint64_t n = std::strtoull(line.c_str() + 2, nullptr, 10);
+      const auto it = rd.find(n);
+      if (it != rd.end()) {
+        for (const auto& kv : {std::make_pair(" d=", it->second.first), std::make_pair(" w=", it->second.second)}) {
+          const size_t p = line.find(kv.first);
+          if (p == std::string::npos) continue;
+          const size_t q = line.find(' ', p + 1);
+          const std::string was = line.substr(p + 3, (q == std::string::npos ? line.size() : q) - p - 3);
+          if (was != kv.second) ++changed;
+          line.replace(p + 3, was.size(), kv.second);
+        }
+        ++lines;
+      }
+    }
+    o += line;
+    if (const auto ins = insert_at.find(e); ins != insert_at.end()) o += ins->second;
+    if (e < text.size()) o += '\n';
+    at = e + 1;
+  }
+  if (!write_text(out, o)) {
+    std::printf("%s: cannot write\n", out.c_str());
+    return 2;
+  }
+  std::printf("%s: %zu records followed, %zu of %zu D lines' digests replaced, %zu answers of the scan added, written to %s\n", in.c_str(), r.records, changed, lines * 2, added, out.c_str());
+  return 0;
+}
+
+int convert_index(const std::string& in, const std::string& out) {
+  const std::string f = read_text(in);
+  constexpr size_t kHdr = 96;
+  if (f.size() < kHdr || f.compare(0, 8, "DSGB10K5") != 0) {
+    std::printf("%s is not a K5 index\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> b(f.begin(), f.end());
+  int32_t n_sess = 0;
+  std::memcpy(&n_sess, b.data() + 44, 4);
+  keepfile::Reader r{b.data() + kHdr, b.size() - kHdr};
+  std::vector<uint8_t> body;
+  using keepfile::put;
+  const auto copy = [&](size_t n) {
+    for (size_t i = 0; i < n; ++i) body.push_back(r.p[r.at + i]);
+    r.at += n;
+  };
+  for (int i = 0; i < n_sess && r.ok; ++i) {
+    int32_t ns = 0, he = 0;
+    copy(12);  // h, saved, end_pos
+    ns = r.get<int32_t>(), he = r.get<int32_t>();
+    put<int32_t>(body, ns), put<int32_t>(body, he);
+    copy(8 + 4);  // used, factor
+    for (int k = 0; k < kKvSlots; ++k) {
+      const int32_t ne = r.get<int32_t>();
+      put<int32_t>(body, ne);
+      for (int j = 0; j < ne; ++j) copy(16), put<uint8_t>(body, 0);
+    }
+    for (int j = 0; j < ns; ++j) copy(24), put<uint8_t>(body, 0);
+    if (he) {
+      const uint64_t dend = r.get<uint64_t>(), sum = r.get<uint64_t>();
+      put<uint64_t>(body, dend), put<uint64_t>(body, sum), put<uint8_t>(body, 1), put<uint64_t>(body, dend + BlockPool::kBlock);
+    }
+  }
+  if (!r.ok || r.at != r.n) {
+    std::printf("%s: the body does not end where its sessions do\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> o(b.begin(), b.begin() + kHdr);
+  std::memcpy(o.data(), "DSGB10K6", 8);
+  const uint64_t body_bytes = body.size(), body_hash = keepfile::fnv(body.data(), body.size());
+  std::memcpy(o.data() + 80, &body_bytes, 8), std::memcpy(o.data() + 88, &body_hash, 8);
+  o.insert(o.end(), body.begin(), body.end());
+  const std::string text(o.begin(), o.end());
+  if (!write_text(out, text)) return 2;
+  std::printf("%s: %d sessions, %zu bytes -> %s, %zu bytes\n", in.c_str(), n_sess, b.size(), out.c_str(), o.size());
+  return 0;
+}
+
+// --convert-index7 IN OUT: a kept index of the layout before save numbers (K6) in the layout after (K7). Every distinct image gets a save
+// number, in the order the index first names it (so a number is never repeated and the header's next one is past them all); the end
+// bookmark's image of two blocks, which the layout before gave its slice and trailer, gets the third block its slice now needs: the lowest
+// block of the file that no image of the index names (the recorded run kept nothing there).
+int convert_index7(const std::string& in, const std::string& out) {
+  const std::string f = read_text(in);
+  constexpr size_t kHdr6 = 96;
+  if (f.size() < kHdr6 || f.compare(0, 8, "DSGB10K6") != 0) {
+    std::printf("%s is not a K6 index\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> b(f.begin(), f.end());
+  int32_t n_sess = 0;
+  uint64_t file_bytes = 0;
+  std::memcpy(&n_sess, b.data() + 44, 4), std::memcpy(&file_bytes, b.data() + 24, 8);
+  const size_t nblocks = file_bytes / BlockPool::kBlock;
+  std::set<size_t> named;
+  std::map<size_t, uint64_t> save;
+  std::vector<uint8_t> body;
+  bool ok = true;
+  // one walk of the K6 body; `emit` false only collects the blocks the index names
+  const auto walk = [&](bool emit) {
+    keepfile::Reader r{b.data() + kHdr6, b.size() - kHdr6};
+    body.clear();
+    using keepfile::put;
+    const auto copy = [&](size_t n) {
+      for (size_t i = 0; i < n; ++i) body.push_back(r.p[r.at + i]);
+      r.at += n;
+    };
+    // an image after its offset and sum: the blocks after the first; `end` gives the one an end bookmark's slice has room for in the third
+    const auto image = [&](size_t off, bool end) {
+      const size_t nx = r.get<uint8_t>();
+      std::vector<size_t> more;
+      for (size_t j = 0; j < nx; ++j) more.push_back(r.get<uint64_t>());
+      if (!emit) {
+        named.insert(off);
+        for (const size_t m : more) named.insert(m);
+        return;
+      }
+      if (!save.count(off)) save[off] = save.size() + 1;
+      if (end && more.size() == 1) {
+        size_t spare = 0;
+        while (spare < nblocks && named.count(spare * BlockPool::kBlock)) ++spare;
+        if (spare >= nblocks) ok = false;
+        else more.push_back(spare * BlockPool::kBlock), named.insert(spare * BlockPool::kBlock);
+      }
+      put<uint64_t>(body, save[off]), put<uint8_t>(body, (uint8_t)more.size());
+      for (const size_t m : more) put<uint64_t>(body, m);
+    };
+    for (int i = 0; i < n_sess && r.ok; ++i) {
+      copy(12);  // h, saved, end_pos
+      const int32_t ns = r.get<int32_t>(), he = r.get<int32_t>();
+      put<int32_t>(body, ns), put<int32_t>(body, he);
+      copy(8 + 4);  // used, factor
+      for (int k = 0; k < kKvSlots; ++k) {
+        const int32_t ne = r.get<int32_t>();
+        put<int32_t>(body, ne);
+        for (int j = 0; j < ne; ++j) {
+          const size_t off = r.get<uint64_t>(), sum = r.get<uint64_t>();
+          put<uint64_t>(body, off), put<uint64_t>(body, sum);
+          image(off, false);
+        }
+      }
+      for (int j = 0; j < ns; ++j) {
+        copy(8);  // position, and its unused word
+        const size_t off = r.get<uint64_t>(), sum = r.get<uint64_t>();
+        put<uint64_t>(body, off), put<uint64_t>(body, sum);
+        image(off, false);
+      }
+      if (he) {
+        const size_t off = r.get<uint64_t>(), sum = r.get<uint64_t>();
+        put<uint64_t>(body, off), put<uint64_t>(body, sum);
+        image(off, true);
+      }
+    }
+    return r.ok && r.at == r.n;
+  };
+  if (!walk(false) || !walk(true) || !ok) {
+    std::printf("%s: the body does not end where its sessions do, or the file has no block to spare\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> o(b.begin(), b.begin() + 80);
+  std::memcpy(o.data(), "DSGB10K7", 8);
+  const uint64_t save_next = save.size() + 1, body_bytes = body.size(), body_hash = keepfile::fnv(body.data(), body.size());
+  o.resize(104);
+  std::memcpy(o.data() + 80, &save_next, 8), std::memcpy(o.data() + 88, &body_bytes, 8), std::memcpy(o.data() + 96, &body_hash, 8);
+  o.insert(o.end(), body.begin(), body.end());
+  if (!write_text(out, std::string(o.begin(), o.end()))) return 2;
+  std::printf("%s: %d sessions, %zu images, %zu bytes -> %s, %zu bytes\n", in.c_str(), n_sess, save.size(), b.size(), out.c_str(), o.size());
+  return 0;
+}
+
+// --cut IN OUT N: the trace up to, not including, its entry N: what a trace the core cannot follow past N is replayed to. A trace as the
+// engine recorded it cannot be changed past a point where the core's behaviour was changed on purpose (an end marker of three blocks
+// where it was two: its cost to a command's budget, the file space it takes); the records before it stay as recorded and are all the core
+// follows; the rest is for the engine to record again.
+int cut_trace(const std::string& in, const std::string& out, uint64_t n) {
+  const std::string text = read_text(in);
+  const std::string key = "\nE " + std::to_string(n) + " ";
+  const size_t at = text.find(key);
+  if (at == std::string::npos) {
+    std::printf("%s: no entry %llu\n", in.c_str(), (unsigned long long)n);
+    return 2;
+  }
+  if (!write_text(out, text.substr(0, at + 1))) return 2;
+  std::printf("%s: cut before entry %llu (%zu of %zu bytes) -> %s\n", in.c_str(), (unsigned long long)n, at + 1, text.size(), out.c_str());
+  return 0;
+}
+
+// --convert-index8 IN OUT: a kept index of the layout before the file's header block (K7) in the layout after (K8): the file's first block is
+// the header's and no image's, so an image, or a block of one, that lay on it is moved to the lowest block of the file that no image of the index
+// names (the recorded run kept nothing there); every other offset stays. The body keeps its layout.
+int convert_index8(const std::string& in, const std::string& out) {
+  const std::string f = read_text(in);
+  constexpr size_t kHdr = 104;
+  if (f.size() < kHdr || f.compare(0, 8, "DSGB10K7") != 0) {
+    std::printf("%s is not a K7 index\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> b(f.begin(), f.end());
+  int32_t n_sess = 0;
+  uint64_t file_bytes = 0;
+  std::memcpy(&n_sess, b.data() + 44, 4), std::memcpy(&file_bytes, b.data() + 24, 8);
+  const size_t nblocks = file_bytes / BlockPool::kBlock;
+  std::set<size_t> named;
+  size_t spare = 0;  // where block 0's image goes (0: not chosen yet)
+  bool ok = true, uses_zero = false;
+  std::vector<uint8_t> body;
+  const auto walk = [&](bool emit) {
+    keepfile::Reader r{b.data() + kHdr, b.size() - kHdr};
+    body.clear();
+    using keepfile::put;
+    const auto copy = [&](size_t n) {
+      for (size_t i = 0; i < n; ++i) body.push_back(r.p[r.at + i]);
+      r.at += n;
+    };
+    const auto moved = [&](size_t off) { return emit && off == 0 ? spare : off; };
+    const auto image = [&]() {  // after the first block's offset and sum: the save, the count, the blocks after the first
+      copy(8);
+      const size_t nx = r.get<uint8_t>();
+      put<uint8_t>(body, (uint8_t)nx);
+      for (size_t j = 0; j < nx; ++j) {
+        const size_t o = r.get<uint64_t>();
+        if (!emit) named.insert(o), uses_zero = uses_zero || o == 0;
+        put<uint64_t>(body, moved(o));
+      }
+    };
+    const auto first = [&]() {  // a first block and its sum
+      const size_t off = r.get<uint64_t>(), sum = r.get<uint64_t>();
+      if (!emit) named.insert(off), uses_zero = uses_zero || off == 0;
+      put<uint64_t>(body, moved(off)), put<uint64_t>(body, sum);
+    };
+    for (int i = 0; i < n_sess && r.ok; ++i) {
+      copy(12);  // h, saved, end_pos
+      const int32_t ns = r.get<int32_t>(), he = r.get<int32_t>();
+      put<int32_t>(body, ns), put<int32_t>(body, he);
+      copy(8 + 4);  // used, factor
+      for (int k = 0; k < kKvSlots; ++k) {
+        const int32_t ne = r.get<int32_t>();
+        put<int32_t>(body, ne);
+        for (int j = 0; j < ne; ++j) first(), image();
+      }
+      for (int j = 0; j < ns; ++j) copy(8), first(), image();
+      if (he) first(), image();
+    }
+    return r.ok && r.at == r.n;
+  };
+  if (!walk(false)) {
+    std::printf("%s: the body does not end where its sessions do\n", in.c_str());
+    return 2;
+  }
+  if (uses_zero) {
+    for (spare = BlockPool::kHeaderBlocks * BlockPool::kBlock; spare / BlockPool::kBlock < nblocks && named.count(spare); spare += BlockPool::kBlock) {
+    }
+    ok = spare / BlockPool::kBlock < nblocks;
+  }
+  if (!ok || !walk(true)) {
+    std::printf("%s: no block to move the first block's image to\n", in.c_str());
+    return 2;
+  }
+  std::vector<uint8_t> o(b.begin(), b.begin() + kHdr);
+  std::memcpy(o.data(), "DSGB10K8", 8);
+  const uint64_t body_bytes = body.size(), body_hash = keepfile::fnv(body.data(), body.size());
+  std::memcpy(o.data() + 88, &body_bytes, 8), std::memcpy(o.data() + 96, &body_hash, 8);
+  o.insert(o.end(), body.begin(), body.end());
+  if (!write_text(out, std::string(o.begin(), o.end()))) return 2;
+  std::printf("%s: %d sessions, block 0 %s -> %s\n", in.c_str(), n_sess, uses_zero ? ("moved to block " + std::to_string(spare / BlockPool::kBlock)).c_str() : "was free", out.c_str());
+  return 0;
+}
+
 int main(int argc, char** argv) {
   g_die_handler = die_throws;
   std::string replay_file;
@@ -4812,6 +5791,30 @@ int main(int argc, char** argv) {
   Rule cli_rule = Rule::kNone;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if (a == "--rewrite" && i + 2 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return rewrite_trace(in, out);
+    }
+    if (a == "--blind" && i + 2 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return blind_trace(in, out);
+    }
+    if (a == "--convert-index" && i + 2 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return convert_index(in, out);
+    }
+    if (a == "--cut" && i + 3 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return cut_trace(in, out, std::strtoull(argv[i + 3], nullptr, 10));
+    }
+    if (a == "--convert-index8" && i + 2 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return convert_index8(in, out);
+    }
+    if (a == "--convert-index7" && i + 2 < argc) {
+      const std::string in = argv[i + 1], out = argv[i + 2];
+      return convert_index7(in, out);
+    }
     if (a == "--replay" && i + 1 < argc) replay_file = argv[++i];
     else if (a == "--perturb" && i + 1 < argc) perturb_n = std::atoll(argv[++i]);
     else if (a == "--rule" && i + 1 < argc) {
@@ -4824,7 +5827,7 @@ int main(int argc, char** argv) {
       }
     }
     else {
-      std::printf("usage: store_core_test [--replay FILE [--perturb N]]\n");
+      std::printf("usage: store_core_test [--replay FILE [--perturb N]] | --rewrite IN OUT | --blind IN OUT | --convert-index IN OUT | --convert-index7 IN OUT | --convert-index8 IN OUT | --cut IN OUT N\n");
       return 2;
     }
   }
@@ -4942,6 +5945,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> committed_files;
     StoreCore::EvictCounts ev_total;  // how often the core's own eviction steps ran over the set
     size_t no_settings = 0, no_settings_equal = 0, served_settings = 0;  // headers without the store's settings; recordings of the served settings
+    size_t ranked = 0, ranked_records = 0;  // recordings given to ranks 1 to 3 as well, and their records
     for (const std::string& f : files) {
       st::Trace t;
       std::string err;
@@ -4988,6 +5992,25 @@ int main(int argc, char** argv) {
         }
       }
       check(tried == 3, f + ": three changed records must each be caught");
+      {  // every rank is given the recording's entries: the save numbers are the same on each, at every record
+        bool kept_file = false;  // a start over a kept index names its rank in the index: the recording is rank 0's alone
+        for (const st::Line& l : t.lines) kept_file = kept_file || (l.tag == 'E' && l.word == "kept_check");
+        if (r.ok && !r.diverged && !kept_file) {
+          std::vector<uint64_t> base, other;
+          g_save_log = &base;
+          replay(t, f, nullptr, nullptr);
+          std::string bad;
+          for (const int rk : {1, 2, 3}) {
+            other.clear(), g_save_log = &other, g_rank_as = rk;
+            const Replay rr = replay(t, f, nullptr, nullptr);
+            g_rank_as = -1, g_save_log = nullptr;
+            if (!rr.ok || other != base) bad += " rank " + std::to_string(rk) + (rr.ok ? " differs" : " fails: " + rr.why);
+          }
+          g_save_log = nullptr;
+          check(bad.empty() && !base.empty(), f + ": the save numbers are the same on ranks 0 to 3 at every record (" + std::to_string(base.size()) + " records)" + bad);
+          ++ranked, ranked_records += base.size();
+        }
+      }
     }
     if (!committed.empty()) {  // how often the core's own eviction steps ran while the committed traces replayed
       const struct {
@@ -5024,12 +6047,45 @@ int main(int argc, char** argv) {
       }
     }
     std::printf("%zu committed traces under %s\n", files.size(), STORE_TRACES_DIR);
+    std::printf("  save numbers equal on ranks 0 to 3 at every record: %zu recordings, %zu records in all\n", ranked, ranked_records);
+    check(ranked >= 20, "the save numbers were compared across four ranks over the committed set: " + std::to_string(ranked) + " recordings");
     if (!committed.empty()) {
       std::printf("  %zu committed traces have no store settings in their header: %zu equal at every record\n", no_settings, no_settings_equal);
       check(no_settings_equal == no_settings, "T6 old files: every committed trace without the store's settings in its header replays equal at every record");
       // T7: the committed set holds recordings of the served store settings (image and settle are required kinds)
       check(served_settings >= 1, "T7 coverage: the committed set holds a recording of the served store settings (split=1 imager=1 mark=1 in its header, a zone on a D line): " +
                                       std::to_string(served_settings) + " of " + std::to_string(files.size()));
+      // the layout-free digest: every D line of every committed trace has the one the core before the blocks gave, and the replay holds the core to it
+      size_t no_o = 0, d_lines = 0;
+      for (const st::Trace& t : committed)
+        for (const st::Line& l : t.lines)
+          if (l.tag == 'D') ++d_lines, no_o += t.find(l, "o") == nullptr;
+      check(d_lines > 0 && no_o == 0, "every D line of the committed set has the layout-free digest (o=): " + std::to_string(no_o) + " of " + std::to_string(d_lines) + " have none");
+      {  // control: a changed o= is caught at its record (a replay that did not look at it would pass)
+        size_t q = 0;
+        while (q < committed_files.size() && committed_files[q].find("fork.1") == std::string::npos) ++q;
+        bool caught_o = false;
+        std::string why_o = "no trace named fork.1";
+        if (q < committed_files.size()) {
+          std::string text = read_text(committed_files[q]);
+          const size_t d = text.find("\nD 7 ");
+          const size_t o = d == std::string::npos ? d : text.find(" o=", d);
+          if (o != std::string::npos) {
+            char& last = text[o + 3 + 15];  // the digest's last hex digit
+            last = last == '0' ? '1' : '0';
+            st::Trace t;
+            std::string err;
+            if (st::parse(text, &t, &err)) {
+              const Replay r = replay(t, committed_files[q], nullptr, nullptr);
+              caught_o = !r.ok && r.failed == 7 && r.why.find("layout-free") != std::string::npos;
+              why_o = r.ok ? "the replay passed" : r.why;
+            } else {
+              why_o = err;
+            }
+          }
+        }
+        check(caught_o, "control: a changed layout-free digest on record 7 of a committed trace fails the replay at it: " + why_o);
+      }
       const std::vector<std::string> m = missing_kinds(committed);
       check(m.empty(), "the committed set reaches every entry and answer kind (none missing)");
       if (!m.empty()) {

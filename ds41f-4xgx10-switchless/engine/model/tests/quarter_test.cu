@@ -183,25 +183,28 @@ int main() {
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(st));
-    std::printf("%d of 64 trailers' sums read early\n", early);
+    std::printf("%d of 64 sets of sums read early\n", early);
     check(early == 0, "sums_read waits for the sums kernel queued on a non-blocking stream: 0 of 64 read early");
     cudaFree(d64);
   }
 
   {  // the imager's row (written, not run on the workstation: it needs a GPU).
-     // What it proves: a quarter image made on a SECOND stream, beside a first stream that is kept busy, is byte-equal to the image the
-     // as-built slot_out makes (the quarter, then the trailer: sums read by the host, trailer_pack), with the trailer BUILT ON THE DEVICE
-     // (trailer_device: no read of the sums, no wait); the host's exact sum of the image block equals the device's.
+     // What it proves: a quarter image made on a SECOND stream, beside a first stream that is kept busy, straight in pinned host memory (the
+     // writer's staging slot), has the quarter the oracle gives; the five sums, copied by the same stream into the slot's zone (page 1, at
+     // blockhead::kSumsInPage: a copy of 40 bytes behind the sum kernel, no wait on the host), are the sums the host reads for the same piece;
+     // and the writer's fill (fill_zone, on the host, after the stream's event) makes a head that carries them, with the other 13 pages zero
+     // whatever the slot held before, whatever the piece.
      // Its settings: a 20 MB piece pair, two non-blocking streams, 4000 memsets of 64 MB on the first.
      // Its premise: the first stream is still busy when the second one's work is queued (checked by an event query: when it is not, the row
      // prints "premise not reached" and exits 2, never 0).
+    namespace bh = model::blockhead;
     const std::vector<uint8_t> image = o::random_image(5140);
     DevPiece p(image);
     cudaStream_t sg;
     CUDA_CHECK(cudaStreamCreateWithFlags(&sg, cudaStreamNonBlocking));
-    uint8_t* gq;
+    uint8_t* slot;  // the writer's staging slot: pinned, mapped for the device
     uint64_t* five;
-    CUDA_CHECK(cudaMalloc(&gq, q::kDiskBytes));
+    CUDA_CHECK(cudaHostAlloc(&slot, q::kDiskBytes, cudaHostAllocMapped));
     CUDA_CHECK(cudaMalloc(&five, 5 * sizeof(uint64_t)));
     float* junk;
     CUDA_CHECK(cudaMalloc(&junk, 64 << 20));
@@ -212,28 +215,29 @@ int main() {
     const bool busy = cudaEventQuery(ev) == cudaErrorNotReady;
     for (const int written : std::initializer_list<int>{(int)q::kEntries, 5000}) {
       const int rank = 2;
-      q::quarter(p.in(), gq, rank, written, sg);
+      std::memset(slot, 0xEE, q::kDiskBytes);  // a slot that held something else
+      q::quarter(p.in(), slot, rank, written, sg);
       q::piece_sums(p.in(), written, five, sg);
-      q::trailer_device(five, (uint32_t)rank, 7u, 3u, 11u, (uint32_t)written, gq + q::kQuarterBytes, q::kTrailerBytes, sg);
+      CUDA_CHECK(cudaMemcpyAsync(slot + bh::kHeadOff + bh::kSumsInPage, five, bh::kSumsBytes, cudaMemcpyDeviceToHost, sg));
       CUDA_CHECK(cudaStreamSynchronize(sg));
-      const std::vector<uint8_t> img = fetch(gq, q::kDiskBytes);
-      // the as-built image: the quarter from the same call, the trailer packed by the host from the sums the host read
       const std::vector<uint8_t> rec = fetch(five, 5 * sizeof(uint64_t));
       const uint64_t* w5 = (const uint64_t*)rec.data();
-      q::Trailer t;
-      for (int k = 0; k < 4; ++k) t.qsum[k] = w5[k];
-      t.wsum = w5[4], t.rank = (uint32_t)rank, t.handle = 7, t.list = 3, t.piece = 11, t.written = (uint32_t)written;
-      std::vector<uint8_t> want(q::kDiskBytes);
-      std::memcpy(want.data(), img.data(), q::kQuarterBytes);
-      q::trailer_pack(t, want.data() + q::kQuarterBytes);
-      std::snprintf(what, sizeof what, "the image made on the second stream (written %d) is byte-equal to the as-built slot image, trailer included", written);
-      check(img == want, what);
+      check(std::memcmp(slot + bh::kHeadOff + bh::kSumsInPage, w5, bh::kSumsBytes) == 0, "the sums arrive in the slot's zone, as the sum kernel made them");
       const std::vector<uint8_t> oq = o::quarter_of(image, rank, (uint32_t)written);
-      check(std::memcmp(img.data(), oq.data(), q::kQuarterBytes) == 0, "and its quarter is the oracle's");
-      check(q::sum_exact_host(img.data(), q::kDiskBytes, 0) == q::sum_exact_host(want.data(), q::kDiskBytes, 0), "the host's sum of the block equals the sum of the as-built block");
+      check(std::memcmp(slot, oq.data(), q::kQuarterBytes) == 0, "the quarter made in the slot is the oracle's");
+      bh::ZoneFill f;
+      f.head.save = 41 + (uint64_t)written, f.head.kind = bh::kPiece, f.head.rank = (uint32_t)rank, f.head.list = 3, f.head.piece = 11;
+      f.take_sums = true;
+      check(bh::fill_zone(slot + bh::kHeadOff, f), "the zone is made");
+      bh::BlockHead h;
+      check(bh::head_unpack(slot + bh::kHeadOff, &h) == bh::Reading::kOk && h.wsum == w5[4] && h.qsum[0] == w5[0] && h.qsum[3] == w5[3] && h.save == f.head.save,
+            "the head carries the sums and the host's fields");
+      bool zero = true;
+      for (size_t i = bh::kHeadOff + bh::kPageBytes; i < q::kDiskBytes; ++i) zero &= slot[i] == 0;
+      check(zero, "pages 2 to 14 are zero, whatever the slot held");
     }
     CUDA_CHECK(cudaStreamSynchronize(st));
-    cudaFree(junk), cudaFree(gq), cudaFree(five);
+    cudaFree(junk), cudaFreeHost(slot), cudaFree(five);
     cudaStreamDestroy(sg);
     if (!busy) {
       std::printf("premise not reached: the first stream was idle when the second one's work was queued\n");

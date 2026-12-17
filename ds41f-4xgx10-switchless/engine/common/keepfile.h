@@ -79,6 +79,25 @@ inline bool write_atomic(const std::string& path, const void* data, size_t n, st
   return true;
 }
 
+// Removes a file durably (its directory is synced); a file that is not there counts as removed. Returns false, with why, when it could not be.
+inline bool remove_durable(const std::string& path, std::string* why) {
+  if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+    *why = path + ": " + std::strerror(errno);
+    return false;
+  }
+  const std::string dir = dir_of(path);
+  const int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    if (errno == ENOENT) return true;  // no directory: nothing to remove from
+    *why = dir + ": " + std::strerror(errno);
+    return false;
+  }
+  const bool ok = fsync(dfd) == 0;
+  if (!ok) *why = dir + ": " + std::strerror(errno);
+  close(dfd);
+  return ok;
+}
+
 // The whole of a private file (at most max bytes); false with why ("" when there is none)
 inline bool read_private(const std::string& path, size_t max, std::vector<uint8_t>* out, std::string* why) {
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);

@@ -4,7 +4,7 @@ An idle conversation's cache is written to the SSDs as each Spark's own quarter,
 marked free without being copied or cleared. A conversation that comes back before anyone took its memory takes it back with
 no read; otherwise the four Sparks read their quarters from their own SSDs and exchange them. This page describes the pieces,
 the three modes, the options, what the engine logs and what it measures. The user's view is in the
-[README](../README.md#the-ssd-tier-and-crash-checkpoints); the tier's file, staging and writer are pico-dgx-ds4's
+[README](../README.md#the-ssd-tier-and-crash-recovery); the tier's file, staging and writer are pico-dgx-ds4's
 (pico-dgx-ds4's [engine.md](../ds41f-4xgx10-switchless/docs/engine.md#kept-sessions)); [engine.md](engine.md#the-disk-tier-piece-by-piece) says what this engine writes to it.
 
 ## Why quarters
@@ -18,8 +18,9 @@ at all: the four-fold saving is on the SSDs, where each Spark keeps a quarter.
 ## The pieces
 
 A conversation's **piece** is a cache entry (one chunk's four slices) or a bookmark (a window bookmark's slice, or the end
-bookmark's). Its image on a Spark is that Spark's quarter plus a trailer with checksums: 786,432 B for a cache entry or a window
-bookmark, 1,572,864 B for the end bookmark.
+bookmark's). Its image on a Spark is that Spark's quarter in the data area of a block of 786,432 B and, after it, the block's header zone, whose
+first page (the head) says what the block is and carries the checksums: one block for a cache entry or a window bookmark, three (2,359,296 B;
+two without the draft module's windows) for the end bookmark, whose slice runs over their data areas.
 
 | State | Meaning |
 |---|---|
@@ -61,8 +62,8 @@ is an SSD tier (`--disk-gib` above 0), at the same moments; the modes differ in 
 - **Between two decoding runs.** While requests decode, the gap between two of their runs carries one such command for what earlier
   ends left: at most 32 units of the conversation that has waited longest, once a gap and at most every 250 ms, and never while a
   prompt is being read or its images encoded. A copy that took over 2.5 ms halves the next one's units (never under 4).
-- **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` pieces
-  (16), back to back. The same runs while the requests present only wait (for their images, or for memory) and nothing can be
+- **Idle:** when nothing is in flight, queued, waiting or arriving, an idle command queues up to `--kv-split-budget` blocks
+  (16, at least 3: a conversation's end marker is 3 blocks, 2 without the draft module's windows), back to back. The same runs while the requests present only wait (for their images, or for memory) and nothing can be
   computed for them.
 - **For a consumer that is short.** A request, a tenant or a window that lacks chunks after the free ones, the clean ones and the
   idle lines has what it lacks imaged, from the conversations at rest that waited longest, in its own pause; then it takes
@@ -105,12 +106,12 @@ the request's begin, back to back.
 | `--kv-split-after-s S` | 0 | idle age before the idle engine images a conversation |
 | `--kv-split-high N` | the larger of 256 MiB and 1/16 of the store, in chunks | without the SSD tier: the spare chunks at and above which `tiered` splits nothing; with the tier it sets nothing |
 | `--kv-split-low N` | half of high | without the SSD tier: the spare chunks under which split conversations are given back first; with the tier it sets nothing |
-| `--kv-split-budget N` | 16 | pieces an idle image command queues |
+| `--kv-split-budget N` | 16 | blocks an idle image command queues (at least 3, the end marker's; a lower value is raised and the start says so) |
 | `--kv-split-pass-ms N` | 50 | the longest one pass of split commands runs with requests in flight at full pressure (down to a fifth of it as the pressure falls; 250 ms with none in flight) |
 | `--kv-join-pieces N` | 64 | pieces one return command brings back |
 | `--kv-join-whole-ms N` | 250 | a return estimated at most this long (or with nobody decoding) goes back to back; above it, in units |
 | `--disk-gib G` | 32 | the tier's size at most; 0 turns the tier and the imager off |
-| `--ssd-flush-s S` | 30 | the least time between two checkpoints while nothing runs and the store's images changed (an idle conversation's pieces are written by the imager) |
+| `--ssd-flush-s S` | 30 | while nothing runs and the store's images changed, the conversations on idle lines are saved to the store at most this often, and so written to the SSD |
 
 
 ## What it logs and reports
@@ -130,9 +131,26 @@ the request's begin, back to back.
 
 ## Formats
 
-The kept index is `DSGB10K5`: every image is a rank's quarter image with a trailer, with no flag byte and no whole image. A
-kept index of another layout (`K3`, `K4`) is not read; the engine starts clean and says so, once. The index write is agreed by
-the four ranks (all adopt or none). Images an index names are held until the next index is durable.
+The file's first block is its header's, which no image uses: two copies of one page, copy A at the start of the block and copy B in the middle of it,
+each with a generation, a check, the sizes the file's blocks were written with, the file set and three version numbers (`engine/model/cache_versions.h`:
+the cache format, the model's results, the image encoder), each counting from a save number. A new file has both, written A, synced, B, synced, before
+anything else; a start reads both and takes the good one with the higher generation, so one torn copy is passed over. A file with no good copy, other
+sizes, another rank's or another file set on one of the four, or another cache format or model-results number, is not reused: all four ranks make new files.
+Another image-encoder number keeps the file and drops the conversations that hold images; the header is then written with the new number.
+
+Every block ends with a zone of 14 pages of 4 KiB: the head (what the block is, its save number and the checksums; one page, written whole or not at all),
+a page kept zero, and twelve pages for what the block carries besides its data. A list-3 piece's twelve pages hold its token ids. The first block of a window
+marker or of the end marker holds a record there: the conversation's id, its positions, the table of its pieces (list, piece, block and save number: a pointer
+is exact) and the images of its older window markers, and on rank 0 the server's part (owner, epoch, images, restart points). The record is the same bytes on
+every rank but that part.
+
+A start reads page 1 of every block (4 KiB each, 32 reads at once: 2.2 s for 699,050 blocks on a full drive). The four ranks take the largest save number and
+the largest handle in any valid head of any rank's file, and the counters start one above them. A marker is whole when its zone's sum holds, its record reads,
+every further block of its image continues it, and every piece and older window marker the table names is there as named (and, on rank 0, every list-3 piece
+carries its ids and the record carries the server's part). Rank 0 offers each conversation's newest whole markers in calls of at most 64 KiB, every rank says
+which it holds whole, and each conversation takes its newest marker that all four hold. A conversation is built from its record: its pieces are on the SSD
+and are read back when a request uses it, each against its head's checksums. One line per rank says what was found: `state: the conversations the file's
+blocks give back (rank N): ...`.
 
 ## Measured
 

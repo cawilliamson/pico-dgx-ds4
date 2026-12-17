@@ -30,8 +30,8 @@ deploy all three. The engine builds on [pico-dgx-ds4](https://github.com/Picom-c
 - **Images and video in the engine.** The model's vision encoder runs on all four Sparks beside the decoding users. Up to 600
   images a request, or video clips sampled into frames. Image memory is lent from the store per request.
 - **A conversation cache on the SSDs.** Idle conversations are written to the SSDs in the background, a quarter on each
-  Spark. A returning conversation comes back from memory, or from the four SSDs at once. Checkpoints let conversations survive a
-  crash.
+  Spark. A returning conversation comes back from memory, or from the four SSDs at once. The cache survives a restart, a crash and
+  a new build.
 - **Long prompts that do not stall other users.** A long prompt is processed in pieces between the decoding users' steps. The
   piece size follows the decoders' measured step time.
 - **Every user in one step.** Up to 32 decoding sessions share a step of up to 128 rows. No request waits more than
@@ -181,8 +181,7 @@ machine: file paths and addresses. Every rank gets the same `ENGINE_ARGS`.
 
 ### The served engine line
 
-The same configuration written out (the units add `--mode serve`, `--socket`, `--disk-tag service` and `--keep-gib` from
-`KEEP_GIB`):
+The same configuration written out (the units add `--mode serve`, `--socket` and `--disk-tag service`):
 
 ```
 --max-ctx 4194304 --slots 32 --big-slots 0 --pool-free-gib 6.3 \
@@ -214,7 +213,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--pool-free-gib G` | 6.3 | Memory left to the host on every Spark, with every component outside the store at its cap. A larger G gives a smaller store: 3 gives 33.8M positions and leaves about 5.5 GiB available at idle; 6.3 gives 29.8M and leaves about 8.8 GiB. |
 | `--front-mib N` | 840 | The front-end's memory cap. Give the engine and `dsfront serve` the same value; an engine start with `--pool-free-gib` refuses 0. |
 | `--disk-gib G` | 512 | The SSD tier's size at most. Each Spark offers its free space less 32 GiB. 0: no tier. |
-| `--keep-gib G` | 64 | Sessions a planned stop keeps (`KEEP_GIB` in `pico.env`). 0 keeps none. |
+| `--keep-gib G` | none | Accepted and ignored: the cache file is always kept whole. |
 | `--engram-vram on\|off\|require` | on | Put the Engram cache in the display reservation. The engine's user must own `/dev/dri/card0` and no screen may be connected. |
 | `--engram-cache-mib N` | 2032 | The Engram row cache's size at start. Changes live from the dashboard. |
 | `--prefill-rows-max N` | 16384 | Long prompts processed 16,384 rows a pass on a second set of buffers lent by the store. 0: 8,192 rows only. |
@@ -235,7 +234,7 @@ Every other served default, grouped by what it does. Each turns off with its off
 | | `--media-mib 2048`, `--media-idle-mib 128` | The image process's line outside the store; with leases the media worker holds 128 MiB between requests and each request's share is lent. |
 | | `--leases`, `--memlimit-socket ~/dsgb10/run/pico-memlimit.sock` | Image memory lent per request, and each Spark's `pico-memlimit` helper that moves the media worker's memory limit with it. Images need both. |
 | | `DSGB10_MOVE_CHECK=1` | When the store moves chunks, each moved pair is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
-| Cache | `--kv-split tiered` | The split cache's mode ([SSD tier](#the-ssd-tier-and-crash-checkpoints)). |
+| Cache | `--kv-split tiered` | The split cache's mode ([SSD tier](#the-ssd-tier-and-crash-recovery)). |
 | | `--pscan all` | The decode index scan split by positions over the four ranks, in every window. |
 | Drafting | `--draft-head4`, `--draft-markov8` | The drafter's head as 4-bit, its Markov head as FP8. |
 | | `DSGB10_COPY=1` | Copy drafting. |
@@ -383,13 +382,13 @@ The installation runs as four systemd user units: `pico-engine` (rank 0, which s
 |---|---|
 | Start | `systemctl --user start pico-media pico-engine pico-front` |
 | Stop the engine | `systemctl --user stop pico-engine` (the front-end holds new requests for `HOLD_S`) |
-| Restart the engine | `systemctl --user restart pico-engine` (kept sessions return if the binary, weights and arguments are the same) |
+| Restart the engine | `systemctl --user restart pico-engine` (the cache file stays: conversations return from the SSDs) |
 | Status | `~/dsgb10/bin/pico-ctl.sh status`, `curl -s http://127.0.0.1:8000/health` |
 | Engine log | `journalctl --user -u pico-engine -f` |
 
 Every start sets the GPU clock, copies the engine and its files to the workers, drops the page cache on every Spark and checks
-free memory before the ranks start. A planned stop writes kept sessions (up to `KEEP_GIB`). `pico-engine` restarts itself with
-a growing delay if rank 0 dies.
+free memory before the ranks start. A planned stop writes every conversation to the SSDs and syncs the files. `pico-engine`
+restarts itself with a growing delay if rank 0 dies.
 
 [`docs/operations.md`](docs/operations.md) covers upgrade (by hand with the engine serving, or with `deploy/setup.sh` with it
 stopped) and rollback (three kept copies: the engine binary, `dsfront` and `pico.env`), where every log is, and what each engine log
@@ -397,7 +396,7 @@ line means and what to do about it.
 
 **Without systemd.** `engine/server/service.sh start|stop|status|restart` runs the engine and front-end under a supervisor,
 taking engine arguments from `DSGB10_ENGINE_ARGS`, front-end arguments from `DSGB10_FRONT_ARGS` and the key file from
-`DSGB10_KEY_FILE`. It starts the engine with `--mode serve --disk-tag service --keep-gib` (`DSGB10_KEEP_GIB`, 4 by default), does
+`DSGB10_KEY_FILE`. It starts the engine with `--mode serve --disk-tag service`, does
 not start the media worker and sets no GPU clock. It lends the ring to a waiting test job after `DSGB10_YIELD_IDLE_S` (600) seconds
 without a request and holds requests meanwhile (`DSGB10_HOLD_S`, 600). Its header lists every setting. Use the units or
 `service.sh` on a set of Sparks, never both. `engine/server/run4.sh` is a development launcher for a ring job.
@@ -518,32 +517,32 @@ conversation of real text (measured before prompts were processed 16,384 rows a 
 1M-window build, PP is equal and the TG median differs by -0.6 %, inside the bench's spread. Reference:
 [`docs/engine.md`](docs/engine.md#context-past-1m-a-yarn-factor-per-request).
 
-### The SSD tier and crash checkpoints
+### The SSD tier and crash recovery
 
 Each Spark writes its own file on its own NVMe (`O_DIRECT`), sized to the smallest Spark's free space less 32 GiB and at most
 `--disk-gib`. Every piece is stored as each Spark's own quarter.
 
 - **Written in the background.** Quarter images are written on a second CUDA stream, never during a decoding run or between a
-  prompt's pieces: at a request's end, at an admission, when the engine is idle, and for a request that lacks chunks. Each image
-  carries a checksum checked at read-back.
+  prompt's pieces: at a request's end, at an admission, when idle, and for a request that lacks chunks. Each has a checksum.
 - **The split cache** (`--kv-split tiered`, served). A conversation on no line and with no request in flight is marked: its
   pieces that are already on the SSD become ghosts, free chunks whose bytes are still intact. A ghost nobody took comes back with
   no read. A ghost something took is read back, each Spark reading its quarter and exchanging it (64 pieces in 28.7 to 29.4 ms on
   a test build). Memory holds a conversation whole or not at all; the four-fold saving is on the SSDs. `off` writes the images but
   marks nothing; `max` marks like `tiered`.
-- **Read-back.** A conversation evicted and read back is bit-equal at its restart point. With a 256 GiB tier, read-back ran at
-  4.0 to 4.7 GB/s, so a 1M-token session (about 0.9 GB a rank) reads back in about 0.2 s (estimated from the rate), where PP of a
-  cold 1M-token prompt takes about 97 s.
-- **Size and expiry** change live from the dashboard. A live grow from 512 to 768 GiB was measured on four Sparks. Conversations
-  unused for `--keep-days` (30) are dropped.
-- **Kept sessions.** A planned stop keeps sessions up to `--keep-gib`. With 64 GiB, the next turn of a 64K-token conversation
-  after a planned restart took 0.23 s instead of 6.55 s cold, bit-identical. Kept sessions are read only by the same engine
-  binary with the same weights and options.
-- **Crash checkpoints.** While idle, at most every `--ssd-flush-s` (30 s), the engine saves the idle lines' conversations as a
-  planned stop does, under one generation. After a crash a conversation restarts where it stood, its last reply included; a crash
-  within one `--ssd-flush-s` of a turn restarts it at its prompt's end. Measured by killing rank 0 (SIGKILL): every conversation
-  idle at the last checkpoint answered bit-equal to the reference, and after SIGKILL of the front-end the next turn reused its
-  cache.
+- **Read-back.** A conversation evicted and read back is bit-equal at its restart point. Four blocks are read at once (6.6 GB/s in a
+  probe on one Spark, 3.7 one at a time).
+- **The file is the cache.** It stays when the engine stops. A start scans every block's header (2.2 s for a full 512 GiB file) and
+  takes each conversation's newest marker that is whole in all four files. A restart, a crash and a new build
+  keep the conversations. Measured: after SIGKILL of rank 0 the engine served again in 49 s with all 51; after a kill under load
+  and a start as another build, a 64K-token conversation answered in 0.215 s against 6.1 s cold, bit-equal.
+- **Writes.** A planned stop writes every conversation and syncs the files. After a crash what was written and synced is there:
+  files are synced every `--ssd-sync-ms` (5,000), sooner past `--ssd-sync-mib` (1,024) MiB written, and while nothing runs the
+  conversations on idle lines are saved at most every `--ssd-flush-s` (30 s). A turn not yet written and synced is lost; the
+  conversation restarts at the latest position that was.
+- **What drops conversations.** A raised version number in the file's header (cache format or model results: all; image encoder:
+  those holding images), `--cache-wipe` for one start, `--keep-days` (30), and a full file, oldest first (5 % is kept free,
+  `--ssd-reserve-pct`). The weights are not looked at: after another checkpoint or abliteration file, start once with
+  `--cache-wipe`. The size changes live from the dashboard.
 
 Reference: [`docs/split.md`](docs/split.md), [`docs/engine.md`](docs/engine.md#the-disk-tier-piece-by-piece).
 
@@ -699,8 +698,8 @@ The engine keeps each conversation's token ids. The front-end keeps only a table
 rest. When they do not hold (the conversation was evicted or cut, or the engine restarted), the engine answers "prefix gone" and the
 front-end sends the whole prompt once.
 
-- Ids in host memory are capped by `--ids-host-mib` (1,024). Past it, idle conversations' ids go to files and come back before use.
-- The kept index of 97 conversations of 200K ids each is 10 KB (with the ids inside it, it would be 77.6 MB).
+- Ids in host memory are capped by `--ids-host-mib` (1,024). Past it, the ids of idle conversations that are on the SSDs leave memory;
+  they are read back from the SSD pieces, each checked, before use.
 - The front-end's session table stores a mark every 32 tokens (8.7 B a token, measured live), capped by `--front-table-mib`.
 - A four-turn conversation answers the same with and without the suffix protocol, turn by turn.
 

@@ -19,7 +19,7 @@ inline void limit_arenas() {
 #endif  // without the rule: one arena per busy thread, as glibc chooses
 }
 
-// Returns the free pages of every arena to the system (after a checkpoint, when the buffers it used are freed).
+// Returns the free pages of every arena to the system (after a planned stop's writes, when the buffers they used are freed).
 inline void release() {
 #ifndef PICO_OLD_RULES
   malloc_trim(0);
