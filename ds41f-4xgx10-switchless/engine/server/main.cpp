@@ -484,7 +484,7 @@ struct Args {
   std::string vision_weights;  // --vision-weights FILE: this rank's quarter of the image encoder (dsw_convert --vision), loaded before the store is sized
   std::string ablit;          // --ablit FILE: the runtime abliteration (model/ablit.h); requests opt in per request
   int node_stats_port = 9760;  // serve: the dashboard's node sampler on this rank's first link address (0: none)
-  std::string node_stats_addr, node_stats_rails[2];  // from the fleet file: that address, the rails' devices
+  std::string node_stats_addr, node_stats_rails[2];  // from the fleet file: that address (or RANK<r>_STATS_IP) and the rails' devices
   int spec_drafts = -1;  // -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
   float spec_thresh = -1.f;
   float spec_cost[3] = {16.06f, 2.77f, 2.73f};
@@ -730,7 +730,7 @@ Args parse(int argc, char** argv) {
         fl.file.c_str());
   if (a.rank > 3) refuse_start("--rank %d: the ring's ranks are 0-3", a.rank);
   const comm::RankAddr& me = fl.rank[a.rank];
-  a.node_stats_addr = me.next_ip[0], a.node_stats_rails[0] = fl.next_dev[0], a.node_stats_rails[1] = fl.next_dev[1];
+  a.node_stats_addr = me.stats_ip, a.node_stats_rails[0] = fl.next_dev[0], a.node_stats_rails[1] = fl.next_dev[1];
   const std::string r = std::to_string(a.rank);
   // a path flag's value, else the fleet's: {rank} is this rank, a leading ~/ this box's home (the same
   // arguments then name each rank's own files)

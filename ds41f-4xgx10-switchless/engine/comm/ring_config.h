@@ -19,6 +19,7 @@ struct RankAddr {
   std::string ssh;                 // RANK<r>_SSH: how rank 0's scripts reach it (unused by the engine)
   std::string next_ip[kDomains];   // RANK<r>_NEXT_IP<d>: this rank's address on the link to rank+1
   std::string prev_ip[kDomains];   // RANK<r>_PREV_IP<d>: this rank's address on the link to rank-1
+  std::string stats_ip;            // RANK<r>_STATS_IP: where the dashboard's node sampler listens (NEXT_IP0 when absent)
   // RANK<r>_WEIGHTS, _HASHMAP, _ENGRAM (the shards' directory), _SPILL, as written (fleet_path expands
   // them: {rank}, ~/)
   std::string weights, hashmap, engram, spill;

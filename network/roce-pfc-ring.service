@@ -1,0 +1,21 @@
+# PFC for RoCE on a cabled ring, on both ports and both CX-7 rails: DSCP 0 and 26 map to priority 3, and PFC is on for priority 3 (set alike at both ends of a cable).
+# Not persistent across reboot or driver reload, so it is applied at boot. Each command retries, because setting PFC may bounce the link.
+[Unit]
+Description=RoCE priority flow control (DSCP 0/26 -> priority 3, PFC on priority 3) on the CX-7 fabric rails
+After=network-online.target sys-subsystem-net-devices-enp1s0f0np0.device sys-subsystem-net-devices-enP2p1s0f0np0.device sys-subsystem-net-devices-enp1s0f1np1.device sys-subsystem-net-devices-enP2p1s0f1np1.device
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb app replace dev enp1s0f0np0 dscp-prio 0:3 26:3 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb app replace dev enp1s0f1np1 dscp-prio 0:3 26:3 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb app replace dev enP2p1s0f0np0 dscp-prio 0:3 26:3 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb app replace dev enP2p1s0f1np1 dscp-prio 0:3 26:3 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb pfc set dev enp1s0f0np0 prio-pfc 3:on && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb pfc set dev enp1s0f1np1 prio-pfc 3:on && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb pfc set dev enP2p1s0f0np0 prio-pfc 3:on && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /usr/sbin/dcb pfc set dev enP2p1s0f1np1 prio-pfc 3:on && exit 0; sleep 1; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target

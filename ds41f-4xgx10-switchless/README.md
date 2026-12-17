@@ -164,6 +164,7 @@ values have no spaces or quotes, and in a path a leading `~/` is the home on the
 | `BIN_DIR`, `LOG_DIR`, `SERVICE_DIR`, `RING_LOCK` | on every box: the engine and `fleet.conf`, the ranks' logs, service.sh's state; on rank 0, in a directory that exists: the lock every job on the ring holds |
 | `RANK<r>_NAME`, `RANK<r>_HOSTNAME`, `RANK<r>_SSH` | the box's name in logs (optional); its `hostname`, by which a rank started without `--rank` finds itself; how rank 0 reaches ranks 1–3 (an address, or `user@host`) |
 | `RANK<r>_NEXT_IP0`, `RANK<r>_NEXT_IP1`, `RANK<r>_PREV_IP0`, `RANK<r>_PREV_IP1` | its addresses on the links to rank r + 1 and from rank r − 1, PCI domains 0 and 2; `PREV_IP0` also takes the start's TCP handshake (port 18620) |
+| `RANK<r>_STATS_IP` | optional, `NEXT_IP0` if absent: the address its node sampler listens on for the dashboard; rank 0 must reach it (on a cabled ring, the box's LAN address) |
 | `RANK<r>_WEIGHTS`, `RANK<r>_HASHMAP`, `RANK<r>_ENGRAM` | its weight file, the Engram hash map, the directory of its two Engram shards (steps 4 and 5); `--weights`, `--hashmap`, `--shard1` and `--shard14` override them |
 | `RANK<r>_ENGRAM_READ_BATCH` | optional, 1 if absent: the Engram store's SSD reads go in multiples of this, for an SSD that signals completions several at a time; no result depends on it |
 | `RANK<r>_SPILL` | its spill directory: the session store's disk tier and the kept sessions (`--disk-dir`) |

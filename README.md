@@ -105,8 +105,8 @@ under [`docs/`](docs/README.md).
 - **One 200G switch** forwarding RoCE v2 with priority flow control, one cable to each Spark. Each Spark uses its port as two
   rails (`mlx5_0`, `mlx5_2`). [`NETWORK.md`](NETWORK.md) has the switch configuration, addressing, flow control and tests. The
   engine also runs on a cabled ring without a switch. Set `--setenv DSGB10_RING_DIRECT=0` there: the engine switches direct mode
-  on by itself when the setting is missing. `deploy/setup.sh` sets up the switched network only; for a ring, write the fleet
-  file as in the [engine README](ds41f-4xgx10-switchless/README.md#how-to-use).
+  on by itself when the setting is missing. `deploy/setup.sh` does it with `CABLING=ring` in `deploy/setup.conf`
+  ([setup.md](docs/setup.md#2-the-network)). Its ring layout is not tested on a real ring yet; reports are welcome.
 - **The checkpoint**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at
   revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (about 510 GB, rank 0 only). The setup cuts it into per-rank files.
 - **Software**: DGX OS or Ubuntu 24.04 with NVIDIA driver 580 and CUDA 13.0, g++ 13.3 (C++20), CMake 3.28 or later, a Rust

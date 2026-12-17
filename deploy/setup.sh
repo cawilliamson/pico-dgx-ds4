@@ -47,18 +47,44 @@ on()    { local r=$1; shift; if (( r == 0 )); then bash -c "$*"; else ssh -n -o 
 on_in() { local r=$1; shift; if (( r == 0 )); then bash -c "$*"; else ssh -o BatchMode=yes "${LAN[r]}" "$*"; fi; }
 # a script on stdin, run on Spark r with arguments
 on_script() { local r=$1; shift; if (( r == 0 )); then bash -s -- "$@"; else ssh -o BatchMode=yes "${LAN[r]}" bash -s -- "$@"; fi; }
+# Spark r's address on its cable to the next Spark (next) or from the one before (prev), on rail d (0 or 1). The cable from
+# Spark r to the next has one subnet per rail, RING_NET.(2r + d).0/24: .1 at Spark r's port 0, .2 at the next Spark's port 1.
+ring_ip() {
+  local side=$1 r=$2 d=$3
+  if [[ $side == next ]]; then echo "$RING_NET.$((2 * r + d)).1"; else echo "$RING_NET.$((2 * ((r + 3) % 4) + d)).2"; fi
+}
 load_config() {
   local conf=$REPO/deploy/setup.conf
   [[ -r $conf ]] || die "there is no deploy/setup.conf: copy deploy/setup.conf.example to deploy/setup.conf and fill it in"
   grep -v '^#' "$conf" | grep '<' > /dev/null && die "deploy/setup.conf still has a <placeholder>: fill in every value"
   # shellcheck source=/dev/null
   source "$conf"
-  HOST=() LAN=() RAIL_A=() RAIL_B=()
+  HOST=() LAN=() RAIL_A=() RAIL_B=() SERVICE=()
+  CABLING=${CABLING:-switch}
+  [[ $CABLING =~ ^(switch|ring)$ ]] || die "CABLING in deploy/setup.conf must be switch or ring"
+  RING_NET=${RING_NET:-10.255}
+  [[ $RING_NET =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "RING_NET in deploy/setup.conf is the first two numbers of the cables' addresses, such as 10.255"
   for r in 0 1 2 3; do
     local line=SPARK$r
     read -r "HOST[$r]" "LAN[$r]" "RAIL_A[$r]" "RAIL_B[$r]" <<< "${!line:-}"
-    [[ -n ${RAIL_B[r]:-} ]] || die "SPARK$r in deploy/setup.conf needs four values: hostname, LAN address, rail A address, rail B address"
+    if [[ $CABLING == ring ]]; then
+      [[ -n ${LAN[r]:-} && -z ${RAIL_A[r]:-} ]] || die "SPARK$r in deploy/setup.conf needs two values on a ring: hostname, LAN address (setup gives the cables their addresses)"
+      [[ ${LAN[r]} =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "SPARK$r in deploy/setup.conf: on a ring the LAN address is an IPv4 address (Sparks 0 and 2 share no cable and reach each other by it)"
+    else
+      [[ -n ${RAIL_B[r]:-} ]] || die "SPARK$r in deploy/setup.conf needs four values: hostname, LAN address, rail A address, rail B address"
+    fi
   done
+  # SERVICE is where rank 0 reaches Spark r's media worker and statistics: its rail A, or on a ring its LAN address.
+  # On a ring RAIL_A and RAIL_B are Spark r's ends of the cable it shares with rank 0 (rank 0 uses the cable to Spark 1; Spark 2 has none).
+  if [[ $CABLING == ring ]]; then
+    SERVICE=("${LAN[@]}")
+    RAIL_A=("$(ring_ip next 0 0)" "$(ring_ip prev 1 0)" "" "$(ring_ip next 3 0)")
+    RAIL_B=("$(ring_ip next 0 1)" "$(ring_ip prev 1 1)" "" "$(ring_ip next 3 1)")
+    DEVICES=(mlx5_0 mlx5_1 mlx5_2 mlx5_3)
+  else
+    SERVICE=("${RAIL_A[@]}")
+    DEVICES=(mlx5_0 mlx5_2)
+  fi
   [[ -d $CHECKPOINT ]] || die "CHECKPOINT=$CHECKPOINT in deploy/setup.conf is not a folder"
   [[ $NETWORK =~ ^(ask|yes|no)$ ]] || die "NETWORK in deploy/setup.conf must be ask, yes or no"
   [[ $GPU_CLOCK =~ ^(2400|2200|2000|1800)$ ]] || die "GPU_CLOCK in deploy/setup.conf must be 2400, 2200, 2000 or 1800"
@@ -89,11 +115,11 @@ step_check() {
         stale*) problems+=("Spark $r (${HOST[r]}): its weight files were cut from another checkpoint (${state#stale }); setup never keeps them and never writes over them: move them aside as docs/setup.md says, Changing the checkpoint") ;;
       esac
     fi
-    while read -r line; do [[ -z $line ]] || problems+=("Spark $r (${HOST[r]}): $line"); done < <(on_script "$r" "${HOST[r]}" "$GPU_CLOCK" "$r" "$cut" <<'EOF'
-want_host=$1 clock=$2 rank=$3 cut=$4
+    while read -r line; do [[ -z $line ]] || problems+=("Spark $r (${HOST[r]}): $line"); done < <(on_script "$r" "${HOST[r]}" "$GPU_CLOCK" "$r" "$cut" "${DEVICES[@]}" <<'EOF'
+want_host=$1 clock=$2 rank=$3 cut=$4; shift 4
 [[ $(hostname) == "$want_host" ]] || echo "its hostname is $(hostname), not $want_host as setup.conf says"
 command -v nvidia-smi > /dev/null || echo "no NVIDIA driver (nvidia-smi)"
-for d in mlx5_0 mlx5_2; do [[ -d /sys/class/infiniband/$d ]] || echo "no RDMA device $d (rdma-core and the ConnectX-7 driver)"; done
+for d in "$@"; do [[ -d /sys/class/infiniband/$d ]] || echo "no RDMA device $d (rdma-core and the ConnectX-7 driver)"; done
 sudo -n -l nvidia-smi -lgc "0,$clock" > /dev/null 2>&1 || echo "sudo without a password is missing for: nvidia-smi -lgc 0,$clock (docs/setup.md section 7)"
 sudo -n -l sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' > /dev/null 2>&1 || echo "sudo without a password is missing for: sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' (docs/setup.md section 7)"
 need=$(( rank == 0 ? 550 : 150 )); [[ $cut == yes ]] || need=20  # the cut: every Spark's files on rank 0, then its own on each; else binaries and an image
@@ -109,18 +135,32 @@ EOF
 }
 
 # ---- network: each Spark's two rails addressed, MTU 9000, priority flow control on (network/, NETWORK.md) ------------
-rail_plan() {  # the netplan file Spark r needs: the repository's template with its two addresses
+rail_plan() {  # the netplan file Spark r needs: the repository's template with its addresses (two, or four on a ring)
+  if [[ $CABLING == ring ]]; then
+    sed -e "s|NEXT_A/|$(ring_ip next "$1" 0)/|" -e "s|NEXT_B/|$(ring_ip next "$1" 1)/|" \
+      -e "s|PREV_A/|$(ring_ip prev "$1" 0)/|" -e "s|PREV_B/|$(ring_ip prev "$1" 1)/|" "$REPO/network/51-cx7-roce-ring.yaml"
+    return
+  fi
   sed -e "s|10.255.0.N/|${RAIL_A[$1]}/|" -e "s|10.255.1.N/|${RAIL_B[$1]}/|" "$REPO/network/51-cx7-roce-static.yaml"
 }
+pfc_unit() { if [[ $CABLING == ring ]]; then echo "$REPO/network/roce-pfc-ring.service"; else echo "$REPO/network/roce-pfc.service"; fi; }
 rail_setup_in_place() {  # the same settings (comments aside) in Spark r's netplan file and flow-control unit, the unit enabled
   local want got
   want=$(rail_plan "$1" | grep -v '^\s*#')
   got=$(on "$1" "sudo -n cat $ETC/netplan/51-cx7-roce-static.yaml 2> /dev/null" | grep -v '^\s*#') || return 1
   [[ $want == "$got" ]] || return 1
-  want=$(grep -v '^\s*#' "$REPO/network/roce-pfc.service")
+  want=$(grep -v '^\s*#' "$(pfc_unit)")
   got=$(on "$1" "cat $ETC/systemd/system/roce-pfc.service 2> /dev/null" | grep -v '^\s*#') || return 1
   [[ $want == "$got" ]] &&
     on "$1" "systemctl is-enabled -q roce-pfc.service"
+}
+peer_addresses() {  # the fabric addresses Spark r must reach: every other Spark's addresses, or on a ring its two neighbours' ends of their cables
+  local r=$1 s d
+  if [[ $CABLING == ring ]]; then
+    for d in 0 1; do ring_ip prev $(((r + 1) % 4)) $d; ring_ip next $(((r + 3) % 4)) $d; done
+    return
+  fi
+  for s in 0 1 2 3; do (( s == r )) || echo "${RAIL_A[s]} ${RAIL_B[s]}"; done
 }
 step_network() {
   local r todo=() s d ok
@@ -129,25 +169,27 @@ step_network() {
     [[ $NETWORK == no ]] && die "the rails' setup is missing on Spark(s) ${todo[*]} and NETWORK=no: set it up by NETWORK.md, or set NETWORK=ask"
     if [[ $NETWORK == ask ]]; then
       [[ -t 0 ]] || die "the rails' setup is missing on Spark(s) ${todo[*]}: run deploy/setup.sh network on a terminal, or set NETWORK=yes"
-      echo "Spark(s) ${todo[*]} need the rails' setup: a netplan file with their two fabric addresses and MTU 9000, and the"
-      echo "flow-control unit (network/roce-pfc.service). Applying netplan can drop the network for a few seconds."
+      echo "Spark(s) ${todo[*]} need the rails' setup: a netplan file with their fabric addresses and MTU 9000, and the"
+      echo "flow-control unit (network/$(basename "$(pfc_unit)")). Applying netplan can drop the network for a few seconds."
       read -r -p "Install it now? [y/N] " ok; [[ $ok == [yY]* ]] || die "the rails' setup is needed: set it up by NETWORK.md, then run again"
     fi
     for r in "${todo[@]}"; do
       on "$r" "sudo -n true" || die "Spark $r: the rails' setup needs sudo without a password"
       rail_plan "$r" | on_in "$r" "sudo -n install -m 600 /dev/stdin /etc/netplan/51-cx7-roce-static.yaml && sudo -n netplan generate && sudo -n netplan apply"
-      say "Spark $r: rails addressed (${RAIL_A[r]}, ${RAIL_B[r]}, MTU 9000)"
+      say "Spark $r: rails addressed ($(rail_plan "$r" | sed -n 's/.*addresses: \[\(.*\)\/24\].*/\1/p' | paste -sd' '), MTU 9000)"
     done
     local targets=(); for r in "${todo[@]}"; do targets+=("$USER@${LAN[r]}"); done
-    "$REPO/network/install-roce-pfc.sh" --start "${targets[@]}"
+    [[ $CABLING == switch ]] || targets=(--ring --start "${targets[@]}")
+    [[ $CABLING == ring ]] || targets=(--start "${targets[@]}")
+    "$REPO/network/install-roce-pfc.sh" "${targets[@]}"
   else
     say "the rails' setup is in place on all four Sparks"
   fi
   # the checks that must pass before the engine runs: each rail up at full PCIe width with flow control on priority 3,
   # GID 3 of type RoCE v2, and a full-size frame with the don't-fragment bit from every Spark to every other, on both rails
   for r in 0 1 2 3; do
-    while read -r line; do [[ -z $line ]] || die "Spark $r: $line"; done < <(on_script "$r" <<'EOF'
-for d in mlx5_0 mlx5_2; do
+    while read -r line; do [[ -z $line ]] || die "Spark $r: $line"; done < <(on_script "$r" "${DEVICES[@]}" <<'EOF'
+for d in "$@"; do
   net=$(ls /sys/class/infiniband/$d/device/net | head -1); pci=/sys/class/infiniband/$d/device
   [[ $(cat $pci/current_link_width) == "$(cat $pci/max_link_width)" ]] ||
     echo "$d's PCIe link trained at x$(cat $pci/current_link_width) of x$(cat $pci/max_link_width): reboot this Spark (it slows every decode step)"
@@ -157,14 +199,11 @@ for d in mlx5_0 mlx5_2; do
 done
 EOF
     )
-    for s in 0 1 2 3; do
-      (( s == r )) && continue
-      for d in "${RAIL_A[s]}" "${RAIL_B[s]}"; do
-        on "$r" "ping -M do -s 8972 -c 2 -W 2 -q $d > /dev/null" || die "Spark $r cannot reach $d with a 9000-byte frame (MTU, cabling or the switch: NETWORK.md)"
-      done
+    for d in $(peer_addresses "$r"); do
+      on "$r" "ping -M do -s 8972 -c 2 -W 2 -q $d > /dev/null" || die "Spark $r cannot reach $d with a 9000-byte frame (MTU, cabling or the switch: NETWORK.md)"
     done
   done
-  say "the fabric checks passed: full-width links, MTU 9000, flow control, and full-size frames between every pair on both rails"
+  say "the fabric checks passed: full-width links, MTU 9000, flow control, and full-size frames $([[ $CABLING == ring ]] && echo "over every cable" || echo "between every pair") on both rails"
 }
 
 # ---- build: the engine and the front-end, from this clone ---------------------------------------------------------
@@ -190,9 +229,17 @@ step_build() {
 
 # ---- install: the folders on every Spark, the fleet file from setup.conf, the binaries, tools and units on rank 0 ---
 step_install() {
-  local r f=$REPO/deploy/fleet.conf.example
+  local r d f=$REPO/deploy/fleet.conf.example
   for r in 0 1 2 3; do on "$r" "mkdir -p ~/dsgb10/{bin,logs,run,spill,weights,vision,engram}"; done
   cp "$f" "$PICO/fleet.conf"
+  if [[ $CABLING == ring ]]; then  # port 0 leads to the next Spark, port 1 to the one before
+    sed -i -e 's|^PREV_DEV0=.*|PREV_DEV0=mlx5_1|' -e 's|^PREV_DEV1=.*|PREV_DEV1=mlx5_3|' -e 's|^# One 200G port a Spark.*|# A cabled ring: NEXT is port 0 (to the next Spark), PREV is port 1 (from the one before). GID index 3 must be RoCE v2.|' "$PICO/fleet.conf"
+    for r in 0 1 2 3; do for d in 0 1; do
+      sed -i -e "s|^RANK${r}_NEXT_IP$d=.*|RANK${r}_NEXT_IP$d=$(ring_ip next "$r" "$d")|" -e "s|^RANK${r}_PREV_IP$d=.*|RANK${r}_PREV_IP$d=$(ring_ip prev "$r" "$d")|" "$PICO/fleet.conf"
+    done; done
+    # the dashboard's samplers listen where rank 0 reaches them
+    for r in 0 1 2 3; do echo "RANK${r}_STATS_IP=${SERVICE[r]}" >> "$PICO/fleet.conf"; done
+  fi
   for r in 0 1 2 3; do
     sed -i -e "s|<rank$r-hostname>|${HOST[r]}|" -e "s|<rank$r-lan-address>|${LAN[r]}|" \
       -e "s|<rank$r-rail-a-address>|${RAIL_A[r]}|g" -e "s|<rank$r-rail-b-address>|${RAIL_B[r]}|g" "$PICO/fleet.conf"
@@ -305,18 +352,40 @@ cut_rank() {  # Spark r's files, cut and checked on rank 0 into $CUT, laid out a
   [[ -s $CUT/engram/engram_hashmap.bin ]] ||
     run_logged engram python3 "$SRC/engine/engram/py/make_hashmap_stdlib.py" "$CHECKPOINT" "$CUT/engram/engram_hashmap.bin"
 }
-send_to_workers() {  # one run over RDMA on both rails: each worker gets its own files and the shared ones, each file read once
-  local r targets=() addresses=() i=0
-  for r in "$@"; do targets+=("${LAN[r]}"); addresses+=("${RAIL_A[r]},${RAIL_B[r]}"); done
-  say "sending Spark(s) $* their files over RDMA on both rails, all at once (about 1.5 minutes: 128 GB each, every chunk checked)"
-  {
-    for r in "$@"; do  # "N<TAB>PATH": the Nth target only (deploy/fabric-xfer/README.md)
-      i=$((i + 1))
-      printf '%s\t%s\n' "$i" "weights/rank$r.dsw" "$i" "vision/vision.rank$r.dsw" "$i" "engram/engram-l1-r${r}of4.bin" "$i" "engram/engram-l14-r${r}of4.bin"
+# Files under $CUT to the workers' ~/dsgb10, over RDMA: send_files LABEL LOG RANK... < lines "RANK<TAB>PATH" (that Spark only) or
+# "PATH" (every one named). On a switch one run sends them all at once; on a ring Sparks 1 and 3 each get theirs over their own cable to rank
+# 0, and Spark 2, which has none to it, over the LAN.
+send_files() {
+  local label=$1 log=$2 lines r i=0 targets=() addresses=() index=(); shift 2
+  lines=$(cat)
+  if [[ $CABLING == ring ]]; then
+    for r in "$@"; do
+      if (( r == 2 )); then
+        say "Spark 2 shares no cable with rank 0: its files go over the LAN (${LAN[2]})"
+        paths_for 2 "$lines" | rsync -aL --partial --files-from=- "$CUT/" "${LAN[2]}:dsgb10/" >> "$log" 2>&1 || return 1
+      else
+        paths_for "$r" "$lines" | FX_OPTS="--progress-s 30" "$REPO/deploy/fabric-xfer/fabric-xfer.sh" -l "$label" "${LAN[r]}" "${RAIL_A[r]},${RAIL_B[r]}" \
+          "$CUT" "\$HOME/dsgb10" 2>&1 | tee -a "$log" || return 1
+      fi
     done
-    printf '%s\n' engram/engram_hashmap.bin bin/dsw_load   # every target
-  } | FX_OPTS="--progress-s 30" "$REPO/deploy/fabric-xfer/fabric-xfer.sh" -l setup "$(IFS=,; echo "${targets[*]}")" "$(IFS=';'; echo "${addresses[*]}")" \
-      "$CUT" "\$HOME/dsgb10" 2>&1 | tee -a "$LOG/setup-copy.log" || die "sending the workers their files failed: $LOG/setup-copy.log"
+    return 0
+  fi
+  for r in "$@"; do targets+=("${LAN[r]}"); addresses+=("${RAIL_A[r]},${RAIL_B[r]}"); i=$((i + 1)); index[r]=$i; done
+  # "N<TAB>PATH" goes to the Nth target only (deploy/fabric-xfer/README.md)
+  while IFS=$'\t' read -r r i; do if [[ -n $i ]]; then printf '%s\t%s\n' "${index[r]}" "$i"; else echo "$r"; fi; done <<< "$lines" |
+    FX_OPTS="--progress-s 30" "$REPO/deploy/fabric-xfer/fabric-xfer.sh" -l "$label" "$(IFS=,; echo "${targets[*]}")" "$(IFS=';'; echo "${addresses[*]}")" \
+      "$CUT" "\$HOME/dsgb10" 2>&1 | tee -a "$log"
+}
+paths_for() { awk -F'\t' -v r="$1" 'NF == 1 { print } NF == 2 && $1 == r { print $2 }' <<< "$2"; }  # the paths for Spark $1 from send_files' lines
+send_to_workers() {  # each worker gets its own files and the shared ones
+  local r
+  say "sending Spark(s) $* their files: 128 GB each, every chunk checked (over RDMA on a switch about 1.5 minutes for all)"
+  {
+    for r in "$@"; do
+      printf '%s\t%s\n' "$r" "weights/rank$r.dsw" "$r" "vision/vision.rank$r.dsw" "$r" "engram/engram-l1-r${r}of4.bin" "$r" "engram/engram-l14-r${r}of4.bin"
+    done
+    printf '%s\n' engram/engram_hashmap.bin bin/dsw_load   # every one of them
+  } | send_files setup "$LOG/setup-copy.log" "$@" || die "sending the workers their files failed: $LOG/setup-copy.log"
 }
 
 # ---- settings: rank 0's settings file, the abliteration file and the API key ---------------------------------------
@@ -327,7 +396,9 @@ step_settings() {
   [[ -s $PICO/api-key ]] || { (umask 077; openssl rand -hex 24 > "$PICO/api-key"); say "made an API key: $PICO/api-key"; }
   new=$(mktemp)
   sed -e "s|<user>|$USER|g" -e "s|^GPU_CLOCK=.*|GPU_CLOCK=$GPU_CLOCK|" "$REPO/deploy/pico.env.example" > "$new"
-  for r in 0 1 2 3; do sed -i -e "s|<rank$r-lan-address>|${LAN[r]}|g" -e "s|<rank$r-rail-a-address>|${RAIL_A[r]}|g" "$new"; done
+  for r in 0 1 2 3; do sed -i -e "s|<rank$r-lan-address>|${LAN[r]}|g" -e "s|<rank$r-rail-a-address>|${SERVICE[r]}|g" "$new"; done
+  # on a ring the engine passes the opposite Spark's data on through a neighbour; if left out, the served settings use 2 (a switch)
+  [[ $CABLING == switch ]] || sed -i "s|^ENGINE_ARGS=|ENGINE_ARGS=--setenv DSGB10_RING_DIRECT=0 |" "$new"
   [[ -z ${EXTRA_LISTEN:-} ]] || sed -i "s|^FRONT_ARGS=|FRONT_ARGS=--listen $EXTRA_LISTEN |" "$new"
   if [[ ! -x /usr/local/bin/dgx-fan-fleet ]]; then  # no fan tool: the dashboard shows no cooling box (docs/setup.md section 9)
     sed -i -e 's| --fan-tool /usr/local/bin/dgx-fan-fleet||' -e '/^DGX_FAN_/d' "$new"
@@ -336,12 +407,12 @@ step_settings() {
   local tag; tag=$(cat "$SRC/tools/vision/Dockerfile.media-worker" "$SRC/tools/vision/media_worker.py" "$SRC/tools/vision/video_frames.py" | sha256sum | cut -c1-12)
   sed -i "s|^MEDIA_IMAGE=pico-media:<worker-files>$|MEDIA_IMAGE=pico-media:$tag|" "$new"
   grep -v '^#' "$new" | grep '<' > /dev/null && die "pico.env would keep a <placeholder>: $new"
-  # every Spark's media worker: where it listens and whom it answers (rank 0: loopback; a worker: its rail A address, rank 0 only).
+  # every Spark's media worker: where it listens and whom it answers (rank 0 uses loopback; a worker listens on its SERVICE address and answers rank 0 only).
   # Rank 0's media.env holds only that: its image and checkpoint come from pico.env (the media step carries them to the workers)
   local image; image=$(sed -n 's/^MEDIA_IMAGE=//p' "$new")
   printf 'MEDIA_HOST=127.0.0.1\nMEDIA_ALLOW=\n' > "$PICO/media.env"
   for r in 1 2 3; do
-    printf 'MEDIA_IMAGE=%s\nMODEL_SNAPSHOT=%s\nMEDIA_HOST=%s\nMEDIA_ALLOW=%s,%s\n' "$image" "$PICO/media-model" "${RAIL_A[r]}" "${RAIL_A[0]}" "${RAIL_B[0]}" |
+    printf 'MEDIA_IMAGE=%s\nMODEL_SNAPSHOT=%s\nMEDIA_HOST=%s\nMEDIA_ALLOW=%s,%s\n' "$image" "$PICO/media-model" "${SERVICE[r]}" "${SERVICE[0]}" "$([[ $CABLING == ring ]] && echo "${SERVICE[0]}" || echo "${RAIL_B[0]}")" |
       on_in "$r" "cat > ~/dsgb10/media.env"
   done
   if [[ -e $env ]] && ! cmp -s "$new" "$env"; then cp "$env" "$env.before-setup"; say "kept your previous pico.env as $env.before-setup"; fi
@@ -352,13 +423,14 @@ step_settings() {
 # ---- ring: the engine's own transport test on all four, as the fleet file says and in the served direct mode --------
 step_ring() {
   if systemctl --user is-active -q pico-engine; then say "the engine is running: the ring check runs only with it stopped, skipped"; return; fi
-  local mode out
-  for mode in 0 2; do
+  local mode out modes=(0 2)
+  [[ $CABLING == switch ]] || modes=(0)  # on a ring no Spark reaches the opposite one itself
+  for mode in "${modes[@]}"; do
     out=$(cd "$SRC" && DSGB10_RING_DIRECT=$mode FLEET=$PICO/fleet.conf engine/server/ring.sh engine/comm/run4.sh engine/build/comm/ring_test 2>&1) ||
       { echo "$out" > "$LOG/setup-ring.log"; die "the ring check failed (DSGB10_RING_DIRECT=$mode): $LOG/setup-ring.log"; }
     grep -q FAIL <<< "$out" && { echo "$out" > "$LOG/setup-ring.log"; die "the ring check reported a failure (DSGB10_RING_DIRECT=$mode): $LOG/setup-ring.log"; }
   done
-  say "the ring check passed on all four, in both modes"
+  say "the ring check passed on all four (DSGB10_RING_DIRECT=${modes[*]})"
 }
 
 # ---- media: the worker that reads images and clips, as a container image ------------------------------------------
@@ -367,16 +439,15 @@ step_media() {
   (cd "$SRC/tools/vision" && docker build -q -f Dockerfile.media-worker -t "$image" .) > "$LOG/setup-media.log" 2>&1 || die "the media worker's image failed: $LOG/setup-media.log"
   # the same image on every worker (one is the same image when its layers are: a docker on the containerd image store gives it
   # another id), sent over the fabric
-  local layers r targets=() addresses=()
+  local layers r workers=()
   layers=$(docker image inspect "$image" --format '{{json .RootFS.Layers}}')
   for r in 1 2 3; do
     [[ $(on "$r" "docker image inspect $image --format '{{json .RootFS.Layers}}' 2>/dev/null") == "$layers" ]] && continue
-    targets+=("${LAN[r]}"); addresses+=("${RAIL_A[r]},${RAIL_B[r]}")
+    workers+=("$r")
   done
-  if (( ${#targets[@]} )); then
+  if (( ${#workers[@]} )); then
     mkdir -p "$CUT"; docker save "$image" -o "$CUT/media-image.tar"
-    echo media-image.tar | "$REPO/deploy/fabric-xfer/fabric-xfer.sh" -l media "$(IFS=,; echo "${targets[*]}")" "$(IFS=';'; echo "${addresses[*]}")" \
-      "$CUT" "\$HOME/dsgb10" >> "$LOG/setup-media.log" 2>&1 || die "sending the workers the media worker's image failed: $LOG/setup-media.log"
+    echo media-image.tar | send_files media "$LOG/setup-media.log" "${workers[@]}" > /dev/null || die "sending the workers the media worker's image failed: $LOG/setup-media.log"
     rm -f "$CUT/media-image.tar"
     for r in 1 2 3; do
       on "$r" "test ! -e ~/dsgb10/media-image.tar || { docker load -i ~/dsgb10/media-image.tar > /dev/null && rm -f ~/dsgb10/media-image.tar; }"

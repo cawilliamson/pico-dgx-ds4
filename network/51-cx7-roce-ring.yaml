@@ -1,0 +1,22 @@
+# /etc/netplan/51-cx7-roce-static.yaml (mode 600) on a Spark of a cabled ring (no switch): port 0 (f0) leads to the next Spark,
+# port 1 (f1) to the one before, each with both rails, MTU 9000. deploy/setup.sh fills in the four addresses (CABLING=ring): the cable
+# from Spark r to the next has the subnets 10.255.(2r).0/24 and 10.255.(2r + 1).0/24, .1 at Spark r and .2 at the next.
+network:
+  version: 2
+  ethernets:
+    enp1s0f0np0:
+      addresses: [NEXT_A/24]
+      mtu: 9000
+      link-local: [ ipv4 ]
+    enP2p1s0f0np0:
+      addresses: [NEXT_B/24]
+      mtu: 9000
+      link-local: [ ipv4 ]
+    enp1s0f1np1:
+      addresses: [PREV_A/24]
+      mtu: 9000
+      link-local: [ ipv4 ]
+    enP2p1s0f1np1:
+      addresses: [PREV_B/24]
+      mtu: 9000
+      link-local: [ ipv4 ]

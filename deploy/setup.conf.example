@@ -4,11 +4,18 @@
 #   hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
 CHECKPOINT=/home/<user>/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522
 
-# Rank 0 first: hostname, LAN address (ssh), rail A address, rail B address.
+# How the Sparks are connected: switch (one cable each to a 200G switch, measured), or ring (no switch: four cables, port 0 of
+# each Spark to port 1 of the next, Spark 3's port 0 to Spark 0's port 1; not tested on a real ring yet, reports welcome).
+CABLING=switch
+
+# Rank 0 first: hostname, LAN address (ssh), rail A address, rail B address. On a ring only the first two.
 SPARK0="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
 SPARK1="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
 SPARK2="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
 SPARK3="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
+
+# On a ring: the first two numbers of the cables' addresses (setup makes the rest, RING_NET.0.x to RING_NET.7.x).
+RING_NET=10.255
 
 # The rails' fabric setup (network/): ask before installing it where missing, yes (install without asking), no (only check).
 NETWORK=ask

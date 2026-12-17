@@ -178,6 +178,104 @@ class SetupTests(unittest.TestCase):
         self.assertIn("dsgb10/model", p.stdout + p.stderr)
         self.assertEqual(os.listdir(model), [], "a link was made inside the other folder")
 
+    def ring_conf(self):
+        """setup.conf of a cabled ring: hostnames and LAN addresses only (the ssh stand-in's homes are named by the address)."""
+        conf = os.path.join(os.path.dirname(self.setup_sh), "setup.conf")
+        with open(conf, "w") as f:
+            f.write("CHECKPOINT=%s\nCABLING=ring\nRING_NET=10.20\n" % self.ckpt)
+            for r in range(4):
+                f.write('SPARK%d="spark%d 192.0.2.%d"\n' % (r, r, r))
+            f.write("NETWORK=no\nGPU_CLOCK=2200\nEXTRA_LISTEN=\n")
+        for r in (1, 2, 3):
+            self.home[r] = os.path.join(self.root, "192.0.2.%d" % r)
+            os.makedirs(os.path.join(self.home[r], "dsgb10", "bin"))
+
+    def test_a_ring_gets_its_addresses_and_no_direct_mode(self):
+        # every cable's two ends share a subnet per rail, port 0 of a Spark on port 1 of the next, and each address is used once
+        self.ring_conf()
+        self.run_steps("install", "settings")
+        fleet = self.env_file(0, "fleet.conf")
+        self.assertEqual([fleet[k] for k in ("NEXT_DEV0", "NEXT_DEV1", "PREV_DEV0", "PREV_DEV1")], ["mlx5_0", "mlx5_2", "mlx5_1", "mlx5_3"])
+        used = []
+        for r in range(4):
+            for d in (0, 1):
+                near, far = fleet["RANK%d_NEXT_IP%d" % (r, d)], fleet["RANK%d_PREV_IP%d" % ((r + 1) % 4, d)]
+                self.assertEqual(near.rsplit(".", 1)[0], far.rsplit(".", 1)[0], "the cable from Spark %d, rail %d" % (r, d))
+                used += [near, far]
+        self.assertEqual(len(set(used)), 16, used)
+        self.assertEqual(len({a.rsplit(".", 1)[0] for a in used}), 8, "a subnet a cable and rail")
+        self.assertNotIn("<", "".join(fleet.values()))
+        self.assertEqual([fleet["RANK%d_STATS_IP" % r] for r in range(4)], ["192.0.2.%d" % r for r in range(4)], "where pico.env looks for them")
+        env = self.env_file(0, "pico.env")
+        self.assertIn("--setenv DSGB10_RING_DIRECT=0 ", env["ENGINE_ARGS"])
+        self.assertIn("192.0.2.2:9760", env["FRONT_ARGS"], "Spark 2 shares no cable with rank 0: its LAN address")
+        self.assertNotIn("10.20.", env["FRONT_ARGS"])
+        w = self.env_file(2, "media.env")
+        self.assertEqual((w["MEDIA_HOST"], w["MEDIA_ALLOW"]), ("192.0.2.2", "192.0.2.0,192.0.2.0"))
+
+    def test_a_switch_keeps_the_served_direct_mode(self):
+        self.run_steps("settings")
+        self.assertNotIn("DSGB10_RING_DIRECT", self.env_file(0, "pico.env")["ENGINE_ARGS"])
+
+    def test_a_ring_refuses_rail_addresses_and_an_unknown_cabling_stops(self):
+        conf = os.path.join(os.path.dirname(self.setup_sh), "setup.conf")
+        text = open(conf).read()
+        for line, want in (("CABLING=ring", "needs two values on a ring"), ("CABLING=mesh", "must be switch or ring")):
+            with open(conf, "w") as f:
+                f.write(text + line + "\n")
+            p = subprocess.run(["bash", self.setup_sh, "settings"], env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(want, p.stdout + p.stderr)
+
+    def test_a_rings_network_is_checked_over_every_cable_and_no_further(self):
+        # the four Sparks' files as the ring templates make them: in place; each Spark pings its two neighbours' ends, never the opposite Spark
+        self.ring_conf()
+        shutil.copytree(os.path.join(REPO, "network"), os.path.join(self.root, "repo", "network"))
+        ping = os.path.join(self.root, "fakebin", "ping")
+        with open(ping, "w") as f:
+            f.write("#!/bin/bash\necho \"$(basename \"$HOME\") ${@: -1}\" >> \"$FAKE_ROOT/ping.log\"\n")
+        os.chmod(ping, 0o755)
+        source = open(self.setup_sh).read()
+        fn = source[source.index("# Spark r's address on its cable"):source.index("# ---- main ---")]
+        script = "set -euo pipefail\nREPO=%s\n%s\nload_config\nfor r in 0 1 2 3; do rail_plan $r > \"$FAKE_ROOT/plan$r\"; peer_addresses $r > \"$FAKE_ROOT/peers$r\"; done\npfc_unit\n" % (
+            os.path.join(self.root, "repo"), 'say() { echo "$*"; }; die() { echo "STOPPED: $*" >&2; exit 1; }\n' + fn)
+        p = subprocess.run(["bash", "-c", script], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("roce-pfc-ring.service", p.stdout)
+        ends = {}
+        for r in range(4):
+            plan = open(os.path.join(self.root, "plan%d" % r)).read()
+            self.assertEqual(len(re.findall(r"mtu: 9000", plan)), 4)
+            for a in re.findall(r"addresses: \[([0-9.]+)/24\]", plan):
+                ends[a] = r
+        self.assertEqual(len(ends), 16)
+        for r in range(4):
+            peers = open(os.path.join(self.root, "peers%d" % r)).read().split()
+            self.assertEqual(len(set(peers)), 4)
+            self.assertEqual({ends[a] for a in peers}, {(r + 1) % 4, (r + 3) % 4}, "Spark %d" % r)
+
+    def test_the_workers_files_go_by_cable_where_there_is_one(self):
+        # on a ring, Sparks 1 and 3 get one run of the RDMA copy each, with their own files only, and Spark 2 goes over the LAN; on a switch there is one run for all
+        for cabling in ("ring", "switch"):
+            log = os.path.join(self.root, "copies-" + cabling)
+            stub = ('say() { :; }\nCABLING=%s LAN=(l0 l1 l2 l3) RAIL_A=(a0 a1 a2 a3) RAIL_B=(b0 b1 b2 b3) CUT=/cut REPO=%s\n'
+                    'rsync() { { echo "rsync ${@: -1}"; cat; } >> "%s"; }\n' % (cabling, self.root, log))
+            xfer = os.path.join(self.root, "deploy", "fabric-xfer")
+            os.makedirs(xfer, exist_ok=True)
+            with open(os.path.join(xfer, "fabric-xfer.sh"), "w") as f:
+                f.write('#!/bin/bash\n{ echo "xfer $3 $4"; cat; } >> "%s"\n' % log)
+            os.chmod(os.path.join(xfer, "fabric-xfer.sh"), 0o755)
+            source = open(self.setup_sh).read()
+            fn = source[source.index("send_files() {"):source.index("send_to_workers() {")]
+            p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + stub + fn + "printf '1\\tone\\n2\\ttwo\\n3\\tthree\\nall\\n' | send_files t /dev/null 1 2 3"],
+                               env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            got = open(log).read()
+            if cabling == "ring":
+                self.assertEqual(got, "xfer l1 a1,b1\none\nall\nrsync l2:dsgb10/\ntwo\nall\nxfer l3 a3,b3\nthree\nall\n")
+            else:
+                self.assertEqual(got, "xfer l1,l2,l3 a1,b1;a2,b2;a3,b3\n1\tone\n2\ttwo\n3\tthree\nall\n")
+
     def test_a_network_equal_but_for_its_comments_is_in_place(self):
         # each Spark's netplan file and flow-control unit as the repository makes them, their comment lines changed (a release that
         # reworded them): the setup takes the network as in place and installs nothing (before this, every Spark read "missing")

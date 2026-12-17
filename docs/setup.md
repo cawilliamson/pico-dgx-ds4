@@ -36,7 +36,7 @@ rank 0 only:  ~/dsgb10/pico.env, api-key, run/ (sockets, the front-end's session
 - **Four GB10 machines** (121 GB of memory each; a rank takes about 90 GiB of it), ranks 0 to 3. Rank 0 serves the API and reaches
   the other three over ssh with a key and no password (as the login the engine runs as: `ssh <rank1-lan-address> true` must work
   from rank 0).
-- **One switch** that forwards 200 Gb/s RoCE v2 with priority flow control, one 200G cable to each Spark ([section 2](#2-the-network)).
+- **One switch** that forwards 200 Gb/s RoCE v2 with priority flow control, one 200G cable to each Spark; or four cables and no switch ([section 2](#2-the-network)).
 - **Disk, per Spark:** its weight file (about 71.4 GiB, computed; `python3 engine/weights/toc.py FILE` prints a file's exact size), its two Engram shards (about 50.6 GB together), its vision file (233 MiB) and room for the
   SSD tier (`--disk-gib`, 512 in the served line; the engine offers at most the Spark's free space less 32 GiB). **On rank 0 also:** the
   checkpoint (about 510 GB) and room to cut all four ranks' files (four of about 71.4 GiB) before they are copied out.
@@ -63,6 +63,18 @@ Follow [NETWORK.md](../NETWORK.md) for the switch, each Spark's addresses and it
 files it names. It ends in two checks that must pass before the engine runs: a full-size ping with the don't-fragment bit on both rails
 between every pair (`ping -M do -s 8972 <peer-rail-address>`), and `dcb pfc show dev <rail>` giving `3:on` after a reboot. Each Spark
 has one port and two rails (`mlx5_0`, `mlx5_2`), so the fleet file below names the same two devices and addresses as "next" and "previous".
+
+**Without a switch**, cable the Sparks as a ring: port 0 of each Spark to port 1 of the next, Spark 3's port 0 to Spark 0's port 1
+(four 200G cables). Set `CABLING=ring` in `deploy/setup.conf` and give each Spark only its hostname and LAN address. `deploy/setup.sh`
+then:
+
+- gives every cable one subnet a rail under `RING_NET` (`network/51-cx7-roce-ring.yaml`) and turns flow control on at both ports;
+- writes the fleet file with port 0 as "next" and port 1 as "previous", and sets `DSGB10_RING_DIRECT=0`: data for the opposite Spark goes
+  through a neighbour;
+- copies Sparks 1 and 3 their files over their cables to Spark 0, and Spark 2 its files over the LAN (128 GB, about 20 minutes at 1 Gb/s);
+- uses the LAN addresses for the media workers and the dashboard's samplers (`RANK<r>_STATS_IP`).
+
+This layout is not tested on a real ring yet.
 
 Copy [`deploy/fleet.conf.example`](../deploy/fleet.conf.example) to `~/dsgb10/fleet.conf` on rank 0 and fill in every `<...>`: each
 Spark's `hostname` (the engine finds its rank by it), its ssh address (ranks 1-3), and its rail A and rail B addresses. `GID_INDEX` is the
