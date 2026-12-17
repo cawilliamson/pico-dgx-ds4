@@ -95,6 +95,8 @@ struct LayerW {
   uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
   const float* gate_bias = nullptr;
   const float* gate_bias_vl = nullptr;  // vision: image-span rows' selection bias (nullptr: the file lacks it)
+  float* gate_bias_non_bos = nullptr;     // DSGB10_NON_BOS_GUARD=1: gate_bias with 22 BOS-sink experts set to -10000
+  float* gate_bias_vl_non_bos = nullptr;  // DSGB10_NON_BOS_GUARD=1: masked gate_bias_vl (nullptr if no VL bias)
   dsk::MoeWeights moe{};
   // mHC: decode's operand of hc_fn . stream: this rank's own [24][5120] quarter of each projection (row stride
   // hc_ld = 5120; the weight file's tensor), or in a file cut by rows the whole [24][20480] (all-gathered at bind;

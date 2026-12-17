@@ -64,6 +64,9 @@ struct Params {
   int oea_row0 = 0;
   // moe_rows' up kernel: which tasks this launch runs, 1 the routed experts', 2 the shared expert's (3 both)
   int part = 3;
+  // DSGB10_NON_BOS_GUARD: unmasked selection bias for pos == 0 (BOS) rows
+  const float* bias_bos = nullptr;
+  const int32_t* pos = nullptr;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -97,19 +100,21 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
     if (tid < kMaskWords) U.cmask[tid] = 0;
     __syncthreads();
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
+      const float* b = (a.bias_bos && a.pos && a.pos[r] == 0) ? a.bias_bos : a.bias;
       int id;
       float w;
-      router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
+      router_row(a.logits + (size_t)r * a.E, b, a.E, a.route_scale, id, w);
       if ((tid & 31) < oea_k0) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
     }
     __syncthreads();
   }
   if (a.logits)
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
+      const float* b = (a.bias_bos && a.pos && a.pos[r] == 0) ? a.bias_bos : a.bias;
       int id;
       float w;
-      if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, oea_k0, oea_kp, id, w);
-      else router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
+      if (oea) router_row_oea(a.logits + (size_t)r * a.E, b, a.E, a.route_scale, U.cmask, oea_k0, oea_kp, id, w);
+      else router_row(a.logits + (size_t)r * a.E, b, a.E, a.route_scale, id, w);
       if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
     }
   __syncthreads();
@@ -3160,7 +3165,8 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out,
-                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0) {
+                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0, const float* bias_bos,
+                const int32_t* pos) {
   if (M < 1 || M > kMaxRows || E < kTopK || E > 32 * kMaskWords) die("moe_routed: M=%d E=%d", M, E);
   if (!idx_out != !wts_out) die("moe_routed: idx_out and wts_out go together");
   uint8_t* hq = static_cast<uint8_t*>(ws);
@@ -3169,6 +3175,7 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
   p.oea_cfg = oea_dev();  // the re-route's setting, read when the kernel runs
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
+  p.bias_bos = bias_bos, p.pos = pos;
   run_moe(p, cfg, st);
 }
 

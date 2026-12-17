@@ -125,10 +125,11 @@ inline int narrow_moe(const char* e) {
 // The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
 // line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
 // choices part). Compared by their texts as each rank sees them, one hash a name; the confidence network's file by its content.
-inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
-                                            "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
-                                            "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
-                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL"};
+inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",      "DSGB10_WIDE_S",    "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",
+                                            "DSGB10_CF_ALPHA",    "DSGB10_RELAX_THRESH", "DSGB10_RELAX",  "DSGB10_RELAX_P",
+                                            "DSGB10_DRAFT_MAX",   "DSGB10_DRAFT_DYN", "DSGB10_DRAFT1",    "DSGB10_HEAD4_C1",
+                                            "DSGB10_CERT",        "DSGB10_TF_SESSROWS", "DSGB10_CF_TAIL", "DSGB10_WIDE_AR",
+                                            "DSGB10_RING_RSBAL",  "DSGB10_NON_BOS_GUARD"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
 inline uint32_t fnv32(const void* p, size_t n, uint32_t h = 2166136261u) {
   const unsigned char* b = (const unsigned char*)p;

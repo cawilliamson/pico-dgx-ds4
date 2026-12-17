@@ -76,3 +76,7 @@ target_link_libraries(rope_kernels_test dsk_kernels dsattn)
 # the L2 prefetch's plan on known inputs (l2pf_plan, l2pf_draft_plan); host only, no GPU
 add_executable(l2pf_plan_test tests/l2pf_plan_test.cu)
 target_link_libraries(l2pf_plan_test dsk_kernels)
+
+# DSGB10_NON_BOS_GUARD router bias selection (pos == 0 vs pos > 0) across router_topk and router_topk_oea
+add_executable(non_bos_guard_test tests/non_bos_guard_test.cu)
+target_link_libraries(non_bos_guard_test dsk_kernels)

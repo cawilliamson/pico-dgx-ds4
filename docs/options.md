@@ -242,6 +242,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | Variable | Default | What it does |
 |---|---|---|
 | `DSGB10_OEA=K0,KP,MINROWS` | off | The lossy MoE re-route (`4,12,9`): in a step of MINROWS rows or more holding two or more requests, each row keeps its top K0 experts and takes the rest from those the step already reads among its top KP. Replies then depend on who shares a step. The dashboard's SPEED PROFILE switch turns it on and off between two steps. |
+| `DSGB10_NON_BOS_GUARD=1` | off | Masks the 22 BOS-sink MoE experts across 19 layers (`L15..L37`, `L36 E370` excluded) with `-10000` for non-BOS tokens while keeping `pos == 0` untouched, preventing short-prompt stutter/collapse on DeepSeek-V4.1-Flash-1214 (ported from `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `4dc2569`, based on `sgl-project/sglang#58929`). Every rank. |
 | `DSGB10_WIDE_OEA=K0,KP` | `DSGB10_OEA`'s | The re-route's pair for wide steps. |
 | `DSGB10_RELAX=G`, `DSGB10_RELAX_P=P`, `DSGB10_RELAX_THRESH=T` | off | Lossy relaxed accepts for greedy one-session steps (a logit gap, a probability floor, a fixed survival threshold). Either of the first two turns the copy learner off. Every rank. |
 | `DSGB10_GSAMPLE=0\|1\|2`, `DSGB10_GCOUPLE=Td,...`, `DSGB10_GCOUPLE_CF=A,B` | off | Sampled requests without a seed draw through the Gumbel-max sampler, and the drafter picks drafts with the request's own noise ([batching.md](batching.md#sampled-requests-the-gumbel-path-and-coupled-drafts)). Every rank. |

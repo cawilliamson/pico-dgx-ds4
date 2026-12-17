@@ -565,11 +565,16 @@ void Model::Impl::ffn_p(int L, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   if (n > 0) {
     dsk::gemm_bf16_p(p.rs->y, n, w.gate, kExperts, kDim, p.rs->gl, st);
-    dsk::router_topk(p.rs->gl, w.gate_bias, n, kExperts, p.rs->ridx + (size_t)r0 * kTopK, p.rs->rwts + (size_t)r0 * kTopK,
+    const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+    const float* gb_vl = w.gate_bias_vl_non_bos ? w.gate_bias_vl_non_bos : w.gate_bias_vl;
+    dsk::router_topk(p.rs->gl, gb, n, kExperts, p.rs->ridx + (size_t)r0 * kTopK, p.rs->rwts + (size_t)r0 * kTopK,
                      kRouteScale, st);
-    if (!img_span.empty() && w.gate_bias_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
+    if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
+      dsk::router_topk(p.rs->gl, w.gate_bias, 1, kExperts, p.rs->ridx + (size_t)r0 * kTopK,
+                       p.rs->rwts + (size_t)r0 * kTopK, kRouteScale, st);
+    if (!img_span.empty() && gb_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
       img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
-        dsk::router_topk(p.rs->gl + (size_t)i0 * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
+        dsk::router_topk(p.rs->gl + (size_t)i0 * kExperts, gb_vl, i1 - i0, kExperts,
                          p.rs->ridx + (size_t)(r0 + i0) * kTopK, p.rs->rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }

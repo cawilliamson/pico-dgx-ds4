@@ -130,6 +130,7 @@ Fixed	step buffers and graphs	model/model.cu	Model::Impl::reserve_gathered	1	dal
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::reserve_gathered	1	dalloc<uint8_t>(kRanks * rowattn::kOaS)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::bind	1	dalloc<uint8_t>(bytes)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::bind	1	dalloc<uint8_t>((size_t)kExperts * kDim * 2)
+unclassified	unclassified	model/model.cu	Model::Impl::bind	1	dalloc<float>(kExperts)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::bind	1	dalloc<uint32_t>(2 * n13 + n2)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::bind	1	dalloc<float>((size_t)kMix * kHcDim)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::bind	1	dalloc<float>((size_t)kHc * kDim)

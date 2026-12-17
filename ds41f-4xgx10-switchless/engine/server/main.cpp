@@ -843,6 +843,11 @@ uint64_t run_id(const Args& a, uint64_t vision_set) {
     for (ssize_t r; (r = read(af, buf.data(), buf.size())) > 0;) h = keepfile::fnv(buf.data(), (size_t)r, h);
     close(af);
   }
+  // Hash opt-in DSGB10_NON_BOS_GUARD only when enabled so existing kept KV state stays compatible when off.
+  if (const char* v = std::getenv("DSGB10_NON_BOS_GUARD"); v && std::atoi(v) != 0) {
+    static constexpr char k[] = "DSGB10_NON_BOS_GUARD=1";
+    h = keepfile::fnv(k, sizeof k - 1, h);
+  }
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8,
                        !a.ablit.empty()};

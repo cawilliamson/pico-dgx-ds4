@@ -284,7 +284,7 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
 // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                 cudaStream_t st);
+                 cudaStream_t st, const float* bias_bos = nullptr, const int32_t* pos = nullptr);
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy. k0 and kp are the
 // wide pair of the re-route's setting (oea_dev), read when the kernel runs: with the re-route off every row gets
@@ -292,7 +292,8 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
 // narrow: a step of at most 16 rows (DSGB10_NARROW_MOE) with moe_routed's re-route rule (k0, kp from min_rows rows on), so the
 // picks are the ones moe_routed makes, with the re-route on or off.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                     cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr, bool narrow = false);
+                     cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr, bool narrow = false,
+                     const float* bias_bos = nullptr, const int32_t* pos = nullptr);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
 // The batch-aware expert re-route's setting (lossy; DSGB10_OEA=K0,KP,MINROWS and DSGB10_WIDE_OEA=K0,KP at start), in device
@@ -433,7 +434,8 @@ int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes);
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st,
                 int* idx_out = nullptr, float* wts_out = nullptr, const int* oea_sess = nullptr,
-                const int* oea_rows = nullptr, int oea_row0 = 0);
+                const int* oea_rows = nullptr, int oea_row0 = 0, const float* bias_bos = nullptr,
+                const int32_t* pos = nullptr);
 // exact: oea_sess / oea_rows (device memory: the step's row -> session table [rows] and its row count, read when the
 // kernel runs): DSGB10_OEA's re-routing then applies only to a call whose rows (the step's rows oea_row0 ..) are of
 // two or more sessions. Null: to every call of MINROWS rows, as before.

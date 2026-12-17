@@ -225,8 +225,8 @@ int main() {
               std::strstr(msg, "a different or damaged file") && std::strstr(msg, "hash"),
           "H9 env red: a rank whose confidence network file differs is named");
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
-    static_assert(kAgreeEnvN == 17, "the agreement's names: each one needs its case below");
-    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL"}) {  // each one is compared
+    static_assert(kAgreeEnvN == 18, "the agreement's names: each one needs its case below");
+    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_NON_BOS_GUARD"}) {  // each one is compared
       int i = 0;
       while (i < kAgreeEnvN && std::strcmp(kAgreeEnv[i], name) != 0) ++i;
       check(i < kAgreeEnvN, "H9 env: the name is in the agreement");
