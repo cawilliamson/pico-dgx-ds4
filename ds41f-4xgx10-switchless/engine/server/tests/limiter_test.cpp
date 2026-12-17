@@ -34,6 +34,9 @@ struct Helper {
   uint64_t front_anon = 0;
   uint64_t front_current = 0;
   uint64_t front_max = 0;
+  uint64_t worker_anon = 0;
+  std::atomic<bool> refuse_lower{false};
+  std::atomic<int> set_ms{0};
   int reads = 0;
   std::thread th;
   explicit Helper(std::string p) : path(std::move(p)) {
@@ -60,17 +63,19 @@ struct Helper {
       char b[256];
       const ssize_t n = read(c, b, sizeof b - 1);
       std::string line = n > 0 ? std::string(b, (size_t)n) : "", out;
+      if (line.rfind("set worker", 0) == 0 && set_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(set_ms));
       {
         std::lock_guard<std::mutex> l(mu);
         unsigned long long v = 0;
         if (line.rfind("read", 0) == 0) {
           ++reads;
           out = "ok worker_id=w1 worker_limit=" + std::to_string(worker) + " worker_max=" + std::to_string(worker) +
-                " worker_anon_shmem=0 front_high=" + std::to_string(front) +
+                " worker_anon_shmem=" + std::to_string(worker_anon) + " front_high=" + std::to_string(front) +
                 (front_current ? " front_current=" + std::to_string(front_current) : std::string()) +
                 (front_anon ? " front_anon_shmem=" + std::to_string(front_anon) : std::string()) + "\n";
         } else if (std::sscanf(line.c_str(), "set worker %llu", &v) == 1) {
-          worker = v, out = "ok worker " + std::to_string(v) + "\n";
+          if (refuse_lower && v < worker) out = "err refused\n";
+          else worker = v, out = "ok worker " + std::to_string(v) + "\n";
         } else if (std::sscanf(line.c_str(), "set front %llu", &v) == 1) {
           if (front_max && v > front_max) out = "err out of range [134217728, " + std::to_string(front_max) + "]\n";
           else front = v, out = "ok front " + std::to_string(v) + "\n";
@@ -162,6 +167,61 @@ int main() {
     { memlimit::Limiter l(h.path, idle, true, front_base); }
     check(h.f() == 2048 * MiB, "red: a floor past the helper's range (3,000 MiB, top 2,048): the line goes to the top, not left where it was (" +
                                    std::to_string(h.f() >> 20) + " MiB)");
+  }
+  {  // an image request right after another: the first one's limit is on its way down, so the second may not count on it
+    const uint64_t lent = 178 * MiB;
+    memlimit::Limiter l(h.path, idle, false, 0);
+    auto cover = [&] { return l.applied_tenant().cover; };
+    auto hold = [&] { return l.applied_tenant().hold; };
+    // the cover is never more than the limit in force, now or 300 ms on, until it reaches `to`
+    auto safe_until = [&](uint64_t to) {
+      bool safe = true;
+      const bool got = wait_for([&] {
+        const uint64_t c = cover();
+        if (c && h.w() < idle + c) safe = false;
+        return c == to;
+      }, 3.0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      return got && safe && h.w() >= idle + to;
+    };
+    l.want(lent, memlimit::Fe{});
+    check(cover() == 0 && safe_until(lent), "a raise: the lent bytes are covered once the limit is there");
+    h.set_ms = 200;
+    l.want(0, memlimit::Fe{});
+    check(cover() == 0 && hold() == lent, "red: a lower that was sent covers nothing at once; the old limit is still held (tenant 2's shrink waits for it)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    l.want(lent, memlimit::Fe{});
+    check(cover() == 0, "red: the next request's raise covers nothing while the lower is being made");
+    check(safe_until(lent), "red: and then no more than the limit in force, up to what it asked");
+    h.set_ms = 0;
+    auto holds = [&](uint64_t b) {
+      std::lock_guard<std::mutex> lk(h.mu);
+      h.worker_anon = b;
+    };
+    holds(idle + 100 * MiB);
+    l.want(0, memlimit::Fe{});
+    check(wait_for([&] { return hold() == 100 * MiB; }, 3.0) && cover() == 0, "red: a worker that still holds 100 MiB keeps its limit there, and none of it is covered");
+    h.set_ms = 200;
+    holds(0);  // the worker lets go: the side thread lowers the rest by itself at its next second
+    const bool second = wait_for([&] { return h.w() == idle || hold() == 0; }, 3.0);
+    l.want(60 * MiB, memlimit::Fe{});
+    check(second && safe_until(60 * MiB), "red: an ask that comes as that second lower is made is covered only by the raise after it");
+    h.set_ms = 0;
+    holds(idle + 100 * MiB);
+    l.want(40 * MiB, memlimit::Fe{});
+    check(safe_until(40 * MiB), "a worker that holds more than the target: the target is covered (no ask waits for it to let go)");
+    holds(0);
+  }
+  {  // a helper that refuses every lower: the rank covers nothing, and after kDownS it is down (its waiting asks are answered, not left)
+    memlimit::Limiter l(h.path, idle, false, 0);
+    l.want(178 * MiB, memlimit::Fe{});
+    wait_for([&] { return l.applied_tenant().cover == 178 * MiB; }, 3.0);
+    h.refuse_lower = true;
+    l.want(0, memlimit::Fe{});
+    check(l.applied_tenant().cover == 0, "red: a refused lower covers nothing");
+    check(wait_for([&] { return memlimit::is_down(l.applied_tenant().cover); }, memlimit::kDownS + 3.0), "red: lowers refused for kDownS: the rank is down");
+    h.refuse_lower = false;
+    check(wait_for([&] { return !memlimit::is_down(l.applied_tenant().cover); }, 4.0), "and up again once a lower is made");
   }
   rmdir(dir);
   std::printf("limiter_test: %s\n", fails ? "FAIL" : "PASS");

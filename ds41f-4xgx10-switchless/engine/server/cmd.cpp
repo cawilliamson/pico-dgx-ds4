@@ -406,8 +406,8 @@ int run_vit(model::Model& m, const Cmd& c, const uint8_t* pixels) {
 
 memlimit::Limiter* g_limiter = nullptr;
 
-void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, uint64_t out[4]) {
-  uint64_t mine = ~0ull;
+void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, memlimit::Applied out[4]) {
+  memlimit::Applied mine;
   if (g_limiter) {
     g_limiter->want((uint64_t)std::max<int32_t>(c.pos0, 0) << 20, fe);
     mine = g_limiter->applied_tenant();
@@ -1291,7 +1291,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       (void)run_vit(m, c, nullptr);
       wd.started = 0;
     } else if (c.op == kCmdLimits) {
-      uint64_t all[4];
+      memlimit::Applied all[4];
       run_limits(ring, c, memlimit::Fe{}, all);
     } else if (c.op == kCmdVitCopy) {
       m.vision_copy(c.vit_key, c.vit_span);

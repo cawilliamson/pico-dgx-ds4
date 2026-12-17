@@ -89,36 +89,48 @@ class Limiter {
       t_ = tenant_bytes, fe_ = fe;
       poke_ = true;  // the side thread reads the helper at once
       s_ = node1_ ? node1_split(tenant_bytes, fe.want, fe.held, fe.held_all, fe.largest).s : 0;
+      ++gen_;
+      const uint64_t target = worker_limit(idle_, t_, s_, node1_);
+      if (target < target_) lower_gen_ = gen_;
+      target_ = target;
     }
     cv_.notify_all();
   }
-  // the bytes of tenant 2 this rank's worker limit covers now (read back): what the server may grant on it; no helper: all; kDown while
-  // the helper is down (no read answered for kDownS, or a raise refused)
-  uint64_t applied_tenant() const {
-    if (!on()) return ~0ull;
-    if (down_.load()) return raise_refused_now_.load() ? kDown : kDownSilent;
-    if (!node1_) return applied_tenant_of(applied_.load(), idle_, 0);
-    // rank 0: S counts only as far as it is held, and while the front's limit does not yet cover the S asked
-    // (its headroom for a waiting ask's F + E), no new grant counts on it
+  // The bytes of tenant 2 this rank's worker limit covers now (read back). The hold is the limit in force. The cover is what the server may
+  // grant on: never more than the target, which the side thread lowers the limit to by itself as the worker lets its memory go, and nothing
+  // while a lowering sent earlier has not yet been made, since a raise sent after it may still meet the lowered limit.
+  Applied applied_tenant() const {
+    if (!on()) return {};
+    if (down_.load()) {
+      const uint64_t d = raise_refused_now_.load() ? kDown : kDownSilent;
+      return {d, d};
+    }
     std::lock_guard<std::mutex> l(mu_);
-    const uint64_t s = s_counts(node1_, front_base_, front_unmanaged_.load()) ? s_ : s_applied_.load();
-    const uint64_t cover = applied_tenant_of(applied_.load(), idle_, std::min(s, fe_.held));
-    return s < s_ ? std::min(cover, fe_.held_all) : cover;
+    const uint64_t now = applied_.load(), target = worker_limit(idle_, t_, s_, node1_);
+    return {lowering_ || lower_gen_ > made_gen_ ? 0 : covered(std::min(now, target)), covered(now)};
   }
 
  private:
+  // the bytes of tenant 2 a worker limit of `lim` covers (under mu_). Rank 0: S counts only as far as it is held, and while the front's
+  // limit does not yet cover the S asked (its headroom for a waiting ask's F + E), no new grant counts on it
+  uint64_t covered(uint64_t lim) const {
+    if (!node1_) return applied_tenant_of(lim, idle_, 0);
+    const uint64_t s = s_counts(node1_, front_base_, front_unmanaged_.load()) ? s_ : s_applied_.load();
+    const uint64_t c = applied_tenant_of(lim, idle_, std::min(s, fe_.held));
+    return s < s_ ? std::min(c, fe_.held_all) : c;
+  }
   std::string call(const std::string& line) { return memlimit::call(sock_, line); }
   void loop() {
     std::string id;
     uint64_t set_front = 0;
     for (;;) {
-      uint64_t t, s;
+      uint64_t t, s, gen;
       {
         std::unique_lock<std::mutex> l(mu_);
         cv_.wait_for(l, std::chrono::seconds(1), [&] { return stop_ || poke_; });
         if (stop_) return;
         poke_ = false;
-        t = t_, s = s_;
+        t = t_, s = s_, gen = gen_;
       }
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       if (last_ok_ == 0) last_ok_ = now;
@@ -129,17 +141,30 @@ class Limiter {
         continue;
       }
       last_ok_ = now;
-      applied_ = r.worker_limit;
+      uint64_t now_at = r.worker_limit;
+      bool made = true;
       const uint64_t want = worker_limit(idle_, t, s, node1_);
       const bool new_id = r.worker_id != id;
       if (new_id || want != r.worker_limit) {
         const bool raise = want > r.worker_limit;
         const uint64_t to = raise ? want : lower_to(want, r.worker_anon_shmem);  // a lower never under what it holds
+        if (!raise) {  // nothing is granted on the old limit while it goes down; a target that came meanwhile is read first
+          std::lock_guard<std::mutex> l(mu_);
+          if (gen_ != gen) continue;
+          lowering_ = true;
+        }
         const bool ok = answer_ok(call(set_line("worker", to)));
-        if (ok) applied_ = to, id = r.worker_id;
+        if (ok) now_at = to, id = r.worker_id;
+        made = ok || raise;  // a lower that failed is still to come
+        if (!raise) lower_failed_since_ = ok ? 0 : (lower_failed_since_ ? lower_failed_since_ : now);  // lowers refused for kDownS mean the helper is down, as if it had gone silent
         if (raise) raise_refused_ = !ok;  // a refused raise: down (the grant that needs it can never come)
       } else {
         raise_refused_ = false;
+      }
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        applied_ = now_at, lowering_ = false;
+        if (made) made_gen_ = gen;
       }
       if (node1_ && front_base_ && !front_unmanaged_ && set_front != front_base_ + s) {
         const std::string a = call(set_line("front", page_up(front_base_ + s)));
@@ -147,7 +172,7 @@ class Limiter {
         else if (a.find("no front") != std::string::npos) front_unmanaged_ = true;  // the helper limits no front on this Spark: S counts as is
       }
       raise_refused_now_ = raise_refused_;
-      down_ = down(0, 0, raise_refused_);
+      down_ = down(lower_failed_since_ ? now - lower_failed_since_ : 0, 0, raise_refused_);
     }
   }
   std::string sock_;
@@ -159,12 +184,16 @@ class Limiter {
   bool stop_ = false;
   bool poke_ = false;  // under mu_: a new target came (want): read the helper now, not at the end of the second
   uint64_t t_ = 0, s_ = 0;
+  uint64_t gen_ = 0, lower_gen_ = 0, made_gen_ = 0;     // under mu_: the targets sent, the last of them that lowers, the last one made
+  bool lowering_ = false;                               // under mu_: the side thread is setting a lower limit
+  uint64_t target_ = 0;                                 // under mu_: the worker's limit the last target asks
   Fe fe_;
   std::atomic<uint64_t> applied_{0}, s_applied_{0};
   std::atomic<bool> down_{false}, front_unmanaged_{false};
   bool raise_refused_ = false;
   std::atomic<bool> raise_refused_now_{false};  // raise_refused_ as the server reads it (kDown, not kDownSilent)
   double last_ok_ = 0;
+  double lower_failed_since_ = 0;  // the first of the lowers the helper refused in a row (0 means none)
   std::thread th_;
 };
 

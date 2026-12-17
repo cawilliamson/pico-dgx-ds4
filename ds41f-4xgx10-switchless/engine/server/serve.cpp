@@ -7251,6 +7251,10 @@ class Server {
     }
     if (media_goal_mib_ < media_was || work_goal_mib_ < work_was) room_changed();
   }
+  // Whether an ask held by tenant 2 waits only for the limits, with no gather sent for it yet; if so, the next raise is sent now, not on the next one-second tick.
+  bool limits_raise_due(uint64_t have) {
+    return g_limiter && !limiter_down_ && cover_reads_ == 0 && table_.book().grantable(have) && !table_.book().grantable(std::min(have, limit_cover_));
+  }
   // Whether the loop's lease_tick would grant a waiting ask now, or admit a request waiting in lease_wait_ (its lease and the work areas
   // held, a charge bug to end it with, or cancelled): a decoding run pauses for it as for an arrival (lend_pause_due);
   // else an image request waits for both until the decoders' run ends, which can be 74 s.
@@ -7266,7 +7270,7 @@ class Server {
     if (table_.book().grantable(g_limiter ? std::min(have, limit_cover_) : have)) return true;
     // an ask waiting only for a raised limit: the side thread raised it already; its read-back comes with the next kCmdLimits, issued from
     // the loop once due: the run pauses for it then
-    if (g_limiter && now_s() >= limits_at_ && table_.book().grantable(have)) return true;
+    if (g_limiter && (now_s() >= limits_at_ || limits_raise_due(have)) && table_.book().grantable(have)) return true;
     for (Request& rq : lease_wait_) {
       if (Io::cancelled(rq)) return true;
       const lease::Admit a = table_.peek(conn_key(rq.conn), rq.h.req_id, rq.pulling, pull::kWindowBytes, m_.vision_state() == 1);
@@ -7310,6 +7314,7 @@ class Server {
     // once a second; a grant waits for every rank's limit to cover it.
     if (memlimit::down_reread_due(limiter_down_, table_.book().waiting() > 0, t, down_reread_at_))  // read the helpers again: refuse no ask for one that recovered
       limits_at_ = t, down_reread_at_ = t;
+    if (limits_raise_due(have)) limits_at_ = std::min(limits_at_, t);
     if (g_limiter && (table_.open() > 0 || have > 0) && t >= limits_at_) {
       limits_at_ = t + 1.0;
       lease_goals(t);  // the target counts the groups tenant 2 holds now: one sent from before its grow would raise nothing
@@ -7317,20 +7322,20 @@ class Server {
       c.op = kCmdLimits;
       c.pos0 = (int32_t)media_limit_mib_;
       if (issue(c)) {
-        uint64_t all[4];
+        memlimit::Applied all[4];
         const lease::Book& bk = table_.book();  // rank 0's slice S from these (memlimit::node1_split)
         run_limits(ring_, c, memlimit::Fe{bk.fe_want(), bk.fe_held(), bk.held_bytes(), bk.fe_largest()}, all);
         limit_cover_ = ~0ull, limit_hold_ = 0;
         int down = -1;
         bool silent = false;
         for (int r = 0; r < 4; ++r) {
-          if (memlimit::is_down(all[r])) {
+          if (memlimit::is_down(all[r].cover)) {
             down = down < 0 ? r : down;
-            silent = silent || all[r] == memlimit::kDownSilent;
+            silent = silent || all[r].cover == memlimit::kDownSilent;
             continue;
           }
-          limit_cover_ = std::min(limit_cover_, all[r]);
-          if (all[r] != ~0ull) limit_hold_ = std::max(limit_hold_, all[r]);
+          limit_cover_ = std::min(limit_cover_, all[r].cover);
+          if (all[r].hold != ~0ull) limit_hold_ = std::max(limit_hold_, all[r].hold);
         }
         if (down >= 0) limit_cover_ = 0;
         down_clock_.reading(down >= 0, silent, t);

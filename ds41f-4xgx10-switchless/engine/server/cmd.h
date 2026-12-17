@@ -387,12 +387,13 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);
 }  // namespace srv
 namespace memlimit {
 class Limiter;
+struct Applied;
 struct Fe;
 }
 namespace srv {
 extern memlimit::Limiter* g_limiter;
 // kCmdLimits on this rank: the target given to the side thread (fe: rank 0's leases' F + E for rank 0's slice S, zeros elsewhere), and
 // every rank's tenant-2 bytes its limit covers now (out[4]: ~0 where a rank has no helper)
-void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, uint64_t out[4]);
+void run_limits(comm::Ring& ring, const Cmd& c, const memlimit::Fe& fe, memlimit::Applied out[4]);
 
 }  // namespace srv

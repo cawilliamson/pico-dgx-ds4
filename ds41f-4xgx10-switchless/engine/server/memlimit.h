@@ -141,6 +141,11 @@ inline bool down(double since_read_s, double since_raise_refused_s, bool raise_r
 constexpr uint64_t kDown = ~0ull - 1;        // applied_tenant's answer while down after a refused raise (no rank answers more: ~0 is "no helper")
 constexpr uint64_t kDownSilent = ~0ull - 2;  // ... while down because the helper answered no read for kDownS
 inline bool is_down(uint64_t applied) { return applied == kDown || applied == kDownSilent; }
+// A rank's answer to a gather of the limits, in bytes of tenant 2: what a grant may count on, and what the limit in force still holds (a
+// shrink of tenant 2 waits for it). Both ~0 without a helper, both kDown or kDownSilent while it is down.
+struct Applied {
+  uint64_t cover = ~0ull, hold = ~0ull;
+};
 // The server's view of the helpers across its gathers of the limits: when they went down, and whether they are down now. A reading of
 // kDownSilent says the helper went silent kDownS before it; one of kDown, at that reading.
 constexpr int kUpSettle = 2;  // up readings in a row before a helper that went down counts as up again
