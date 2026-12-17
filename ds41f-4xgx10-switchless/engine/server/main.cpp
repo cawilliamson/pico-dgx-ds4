@@ -1298,7 +1298,7 @@ int main(int argc, char** argv) {
     // this read; those only rank 0 holds are rank 0's, from the options naming their sizes. The store is sized beside them.
     namespace rules = model::rules;
     rules::Ledger ledger;
-    ledger.set(rules::kHeap, heap::kCap, heap::in_use(), true);
+    ledger.set(rules::kHeap, heap::cap(), heap::in_use(), true);
     ledger.set(rules::kEngramCache, cache, 0, true);
     // state_reserve's gather buffer (model/state.cu), made after this read: its size as the allocation computes it (the larger of one
     // number's image and the end and window snapshot blocks with the draft module's, in 64 KiB grains)

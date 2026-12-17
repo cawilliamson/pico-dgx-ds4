@@ -102,10 +102,10 @@ void mem_watch_run(int rank) {
   if (!report) return;
   std::string over = g_watch.over;
   for (int r = 0; r < comm::kRanks; ++r)
-    if (all[r].heap > heap::kCap) {
+    if (all[r].heap > heap::cap()) {
       char b[128];
       std::snprintf(b, sizeof b, "%srank %d glibc heap %.2f GiB > %.2f GiB", over.empty() ? "" : "; ", r, all[r].heap / 1073741824.0,
-                    heap::kCap / 1073741824.0);
+                    heap::cap() / 1073741824.0);
       over += b;
     }
   std::printf("%s\n", memwatch::low_line(g_watch.w.min_rank, g_watch.w.min_bytes, g_watch.w.keep, over).c_str());

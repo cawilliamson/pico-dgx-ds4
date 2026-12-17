@@ -2,6 +2,7 @@
 // that allocate and free in turn leave free pages in each arena; with at most two arenas and a trim after the work that
 // freed them, the heap stays near what is live instead of the most it ever held.
 #pragma once
+#include <cstdlib>
 
 #include <malloc.h>
 
@@ -10,7 +11,17 @@
 namespace heap {
 
 constexpr int kArenas = 2;  // arenas the process may use (M_ARENA_MAX)
-constexpr size_t kCap = 1ull << 30;  // what the ledger allows the heap
+constexpr size_t kCapDefault = 1ull << 30;  // what the ledger allows the heap
+// The cap: 1 GiB, or DSGB10_HEAP_CAP_MIB for a run under compute-sanitizer or nsys, whose own allocations land in the process's heap
+// (a test setting: the store is sized from the larger line, nothing else changes).
+inline size_t cap() {
+  static const size_t c = [] {
+    const char* e = std::getenv("DSGB10_HEAP_CAP_MIB");
+    const long v = e ? std::atol(e) : 0;
+    return v > 0 ? (size_t)v << 20 : kCapDefault;
+  }();
+  return c;
+}
 
 // Once, before the process starts threads.
 inline void limit_arenas() {
