@@ -104,7 +104,9 @@ under [`docs/`](docs/README.md).
   serves the API and reaches the other three over ssh with a key.
 - **One 200G switch** forwarding RoCE v2 with priority flow control, one cable to each Spark. Each Spark uses its port as two
   rails (`mlx5_0`, `mlx5_2`). [`NETWORK.md`](NETWORK.md) has the switch configuration, addressing, flow control and tests. The
-  engine also runs on a cabled ring without a switch: leave `DSGB10_RING_DIRECT=2` out.
+  engine also runs on a cabled ring without a switch. Set `--setenv DSGB10_RING_DIRECT=0` there: the engine switches direct mode
+  on by itself when the setting is missing. `deploy/setup.sh` sets up the switched network only; for a ring, write the fleet
+  file as in the [engine README](ds41f-4xgx10-switchless/README.md#how-to-use).
 - **The checkpoint**: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at
   revision `1589ebaad349c28fa53ee02584ff0b48c1728522` (about 510 GB, rank 0 only). The setup cuts it into per-rank files.
 - **Software**: DGX OS or Ubuntu 24.04 with NVIDIA driver 580 and CUDA 13.0, g++ 13.3 (C++20), CMake 3.28 or later, a Rust
@@ -217,7 +219,7 @@ the confidence network is not loaded and `DSGB10_BATCH_CF` has nothing to read.
 | `--engram-cache-mib N` | 2032 | The Engram row cache's size at start. Changes live from the dashboard. |
 | `--prefill-rows-max N` | 16384 | Long prompts processed 16,384 rows a pass on a second set of buffers lent by the store. 0: 8,192 rows only. |
 | `--ablit FILE`, `--vision-weights FILE` | files | The `-ablit` name; images and video. Leave out to serve without them. |
-| `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Leave out on a cabled ring. |
+| `DSGB10_RING_DIRECT=2` | 2 | On one switch every rank writes to every other directly. Set it to 0 on a cabled ring. |
 | `GPU_CLOCK` (`pico.env`) | 2200 | GPU clock limit in MHz, set at every start: 2400, 2200, 2000 or 1800. Never unlocked. |
 | `--thinking` / `--no-thinking` (front-end) | on | Thinking for a request that does not say. The default effort is `high`. |
 | `--max-tokens N` (front-end) | 1048576 | The output limit of a request that names none, and the most any request gets. |

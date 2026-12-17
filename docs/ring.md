@@ -8,8 +8,8 @@ page describes what the served settings switch on there and what this repository
 
 The served settings ([`deploy/pico.env.example`](../deploy/pico.env.example)) run two of pico-dgx-ds4's ring options:
 
-- **`DSGB10_RING_DIRECT=2`**: on one switch every rank writes to every other rank itself, with no relays, and merged. Leave it
-  out on a cabled ring. `ring_test` reads it too (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged), so the ring check
+- **`DSGB10_RING_DIRECT=2`**: on one switch every rank writes to every other rank itself, with no relays, and merged. On a cabled
+  ring set it to 0: left out, the served settings use 2. `ring_test` reads it too (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged), so the ring check
   of [setup.md, section 7](setup.md#7-sudo-the-services-and-the-ring-check) runs once as the fleet file describes and once in this
   mode.
 - **`DSGB10_RING_RSBAL=1`**, pico-dgx-ds4's balanced reduce-scatter (the ring's `rs_bal`): in direct mode, for reduce-scatter posts of

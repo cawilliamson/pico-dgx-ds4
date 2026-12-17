@@ -228,7 +228,7 @@ does. The ones you will most likely change:
 | `--pool-free-gib 6.3` | the memory the engine leaves to the host on every Spark at start, with every other user at its cap ([store.md](store.md#what-stays-free)) | raise it to leave more |
 | `--engram-vram on`, `--engram-cache-mib 2032` | the Engram cache sits in the display reservation | `off` without the card |
 | `--ablit`, `--vision-weights` | the abliterated name; images and clips | leave out to serve without |
-| `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | leave out on a cabled ring |
+| `DSGB10_RING_DIRECT=2` | every rank writes to every other rank (one switch) | `0` on a cabled ring (left out, the engine uses 2) |
 | `--prefill-rows-max 16384` | long prompts are processed 16,384 rows at a pass on a second set of row buffers lent by the store, taken at the start and given back last ([README](../README.md#long-prompts)) | `0` reads 8,192 rows at a pass only |
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
 | `KEEP_GIB=64` | sessions a planned stop keeps | `0` keeps none |
@@ -265,7 +265,7 @@ FLEET=~/dsgb10/fleet.conf engine/server/ring.sh engine/comm/run4.sh engine/build
 DSGB10_RING_DIRECT=2 FLEET=~/dsgb10/fleet.conf engine/server/ring.sh engine/comm/run4.sh engine/build/comm/ring_test
 ```
 
-`DSGB10_RING_DIRECT` is read by `ring_test` itself (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged).
+On a cabled ring run only the first. `DSGB10_RING_DIRECT` is read by `ring_test` itself (`engine/comm/ring.cpp`: 0 off, 1 direct, 2 direct and merged).
 
 **The units**: the media worker and the memory-limit helper on every Spark, the engine and the front-end on rank 0:
 

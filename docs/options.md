@@ -233,7 +233,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_CERT` | 1 | off | The certified LM head. Every rank. |
 | `DSGB10_PF_DP` | 1 | off | PP passes of `DSGB10_PF_DP_ROWS` tokens or more (1,024) split attention by tokens over the ranks. Same bits. Holds 1,081 MiB more weights a rank, taken from the store. |
 | `DSGB10_PF_TUNE` | hc,small,down | none | Prefill kernel shapes per row count: the hyper-connection split for passes of up to 344 rows a rank, small-row passes, and the column-group down kernel from 4,096 rows. |
-| `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Leave out on a cabled ring. |
+| `DSGB10_RING_DIRECT` | 2 | 0 | 1: on one switch every rank writes to every other directly; 2: also merged. Set 0 on a cabled ring: the served settings put 2 in force when it is missing. |
 | `DSGB10_RING_RSBAL` | 1 | 0 | The prefill reduce-scatter spreads each neighbour's share over the card's two PCIe functions. Every rank. |
 | `DSGB10_MOVE_CHECK` | 1 | off | Each pair of chunks the store moves is summed on the device; a mismatch stops the rank. Costs time only inside a move. |
 
