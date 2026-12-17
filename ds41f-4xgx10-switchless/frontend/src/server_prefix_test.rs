@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT};
+use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener};
@@ -297,7 +297,7 @@ async fn an_engine_that_sends_no_held_is_served_at_once() {
 /// A frame type this front-end does not know (an engine newer than it) is skipped by its length: the connection stays and serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_frame_from_a_newer_engine_is_skipped_and_the_connection_serves() {
-    let r = rig("unknown-frame", VERSION_LEASE).await;
+    let r = rig("unknown-frame", VERSION_KEYS).await;
     let mut f = 7u32.to_le_bytes().to_vec();
     f.extend_from_slice(&0x9fu16.to_le_bytes());
     f.extend_from_slice(&0u16.to_le_bytes());
@@ -400,9 +400,9 @@ async fn against_an_engine_of_the_older_version_it_keeps_the_older_frames() {
     assert_eq!(s[1].3 as u64, n(&b, &["usage", "prompt_tokens"]), "the whole prompt");
     let seen = r.seen.lock().unwrap().clone();
     assert_eq!(
-        &seen[..17],
+        &seen[..20],
         &[
-            Seen::Open,
+            Seen::Open, Seen::Hello(VERSION_KEYS), Seen::Closed, Seen::Open,
             Seen::Hello(VERSION_LEASE),
             Seen::Closed,
             Seen::Open,
@@ -437,9 +437,9 @@ async fn against_an_engine_of_version_5_it_says_8_7_and_6_once_then_5() {
     assert!(submits(&r)[1].2.is_some(), "the second turn names its prefix: version 5's frames");
     let seen = r.seen.lock().unwrap().clone();
     assert_eq!(
-        &seen[..14],
+        &seen[..17],
         &[
-            Seen::Open,
+            Seen::Open, Seen::Hello(VERSION_KEYS), Seen::Closed, Seen::Open,
             Seen::Hello(VERSION_LEASE),
             Seen::Closed,
             Seen::Open,
@@ -471,8 +471,8 @@ async fn against_an_engine_of_version_6_it_says_8_and_7_once_then_6() {
     assert!(submits(&r)[1].2.is_some(), "version 6 carries the prefix frames too");
     let seen = r.seen.lock().unwrap().clone();
     assert_eq!(
-        &seen[..11],
-        &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_WAIT)],
+        &seen[..14],
+        &[Seen::Open, Seen::Hello(VERSION_KEYS), Seen::Closed, Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_WAIT)],
         "{seen:?}"
     );
     assert!(never_two_open(&seen));
@@ -490,7 +490,7 @@ async fn against_an_engine_of_version_7_it_says_8_once_then_7() {
     assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
     assert!(submits(&r)[1].2.is_some(), "version 7 carries the prefix frames too");
     let seen = r.seen.lock().unwrap().clone();
-    assert_eq!(&seen[..8], &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE)], "{seen:?}");
+    assert_eq!(&seen[..11], &[Seen::Open, Seen::Hello(VERSION_KEYS), Seen::Closed, Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL), Seen::Closed, Seen::Open, Seen::Hello(VERSION_REFUSE)], "{seen:?}");
     assert!(never_two_open(&seen));
 }
 
@@ -506,7 +506,7 @@ async fn against_an_engine_of_version_8_it_says_8_and_reads_its_caps() {
     let b = chat(r.addr, turn_two(&reply_of(&a))).await;
     assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
     assert!(submits(&r)[1].2.is_some(), "version 8 carries the prefix frames too");
-    assert_eq!(&r.seen.lock().unwrap()[..5], &[Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL)]);
+    assert_eq!(&r.seen.lock().unwrap()[..8], &[Seen::Open, Seen::Hello(VERSION_KEYS), Seen::Closed, Seen::Open, Seen::Hello(VERSION_LEASE), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PULL)]);
 }
 
 /// An engine that ignores a HELLO it does not know (it neither closes nor answers) is served with the version-4 frames once the second
@@ -536,7 +536,7 @@ async fn an_engine_that_never_answers_version_5_is_served_with_version_4() {
     let info = engine.wait_connected(Duration::from_secs(10)).await.expect("connected");
     assert_eq!(info.version, VERSION);
     assert!(t.elapsed() >= Duration::from_millis(250), "it waited for the second HELLO: {:?}", t.elapsed());
-    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_LEASE], "it said version 9 once and did not reconnect");
+    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_KEYS], "it said version 10 once and did not reconnect");
     let _ = std::fs::remove_file(&path);
 }
 

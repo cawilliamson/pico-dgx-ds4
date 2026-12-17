@@ -17,6 +17,7 @@
 #include "engram/engram.h"
 #include "model/config.h"
 #include "model/exact_rule.h"
+#include "model/img_results.h"
 #include "model/ops.h"
 #include "model/vit_slots.h"
 #include "weights/loader.h"
@@ -356,6 +357,19 @@ class Model {
   int vision_out_free() const;  // the output slots free now: a job beside decode is queued only when one is (model/vit_slots.h)
   bool vision_out_due() const;  // a job whose rows wait in a slot is done: its copy is due (the server's next pass frees its slot)
   void vision_copy(int key, int span);                               // kCmdVitCopy: the job whose first image is (key, span) into the store
+  // ---- stored image results (vit_cmd.cu; img_results.h): result_arm (kCmdResArm): image `span` of flight `key` is stored under `rk` once written.
+  // vision_load (kCmdVitLoad): the stored image `rk` is read back as a worker job into an output slot; kVitLoadBad: a rank's rows were not whole.
+  void result_arm(int key, int span, const imgres::Key& rk);
+  void vision_load(int key, int span, int row0, const imgres::Key& rk);
+  // rank 0: whether the entry for `rk`, with the rows it holds, is stored and ready (a counted look-up)
+  bool result_has(const imgres::Key& rk);
+  void results_open();  // every rank, once the disk tier is open (main.cpp): the file side and the writer's thread are made now, never at a request
+  bool results_on();  // true when the disk tier is open and the encoder beside decode runs, so results can be stored and read back
+  struct ResultStats {
+    uint64_t entries = 0, blocks = 0, lookups = 0, hits = 0, loaded = 0, begun = 0, refused = 0, dropped_for_room = 0, dropped_bad = 0, dropped_cut = 0, recovered = 0;
+    uint64_t written = 0, write_failed = 0, write_refused = 0, bytes_written = 0;
+  };
+  ResultStats result_stats() const;
   // 0: no encoder (no vision weights); 1: ready (the work area is held on this rank); 2: weights loaded, no work area (the start's take failed)
   int vision_state() const;
   uint64_t vision_area_held() const;     // the work area's bytes on this rank
@@ -367,7 +381,7 @@ class Model {
   // b0 = 0), the others null. At b1 = the last block the span's rows are written straight into the flight's numbers and the four
   // ranks vote on them. Returns the same value on every rank. The engine stops (die) when a range is not the next of the one image
   // that is between its blocks, or an image starts while one is.
-  enum VitStatus { kVitOk = 0, kVitVote, kVitFail };
+  enum VitStatus { kVitOk = 0, kVitVote, kVitFail, kVitLoadBad };  // kVitLoadBad: a stored image's load failed because one rank's rows were not whole (the vote said no)
   static constexpr int kVitBlocks = 32;
   int vision_run(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels);
   // The encoder beside decode (vit_cmd.cu). vision_beside_start (every rank, serve, after set_vision): a
@@ -386,7 +400,9 @@ class Model {
   // Image `span` of flight `key` run beside decode: 0 queued or running, 1 written and the four ranks agree, -1 they disagree
   // (VitStatus kVitVote). *ms: its time on the worker
   int vision_span_state(int key, int span, double* ms = nullptr) const;
-  void vision_drain(int key = 0);  // until no image of flight `key` (0: of any) is queued or running beside decode
+  // Waits until no job of flight `key` (0 means any flight) is queued or running beside decode; with encodes_only, the load of a stored image is not waited for.
+  void vision_drain(int key = 0, bool encodes_only = false);
+  void vision_on_done(std::function<void()> f);  // called by the worker after each job it ends
   bool vision_busy() const;
   // Two or more whole images of flight `key` in one command, two in flight (vit::run_overlapped: each image's compute on its slot's
   // stream in its own work area, every gather on one comm stream in one order every rank computes from the images alone), the same
@@ -667,7 +683,7 @@ class Model {
   // The conversations this start kept (the file's blocks gave them back), with rank 0's part of each marker's record; the server makes its sessions from them. They are handed over once.
   struct KeptConv {
     int h = 0, saved = 0, end_pos = -1;
-    uint64_t conv = 0;
+    uint64_t conv = 0, newest_save = 0;  // newest_save: the largest save number of the blocks it names
     std::vector<uint8_t> part;
   };
   std::vector<KeptConv> state_take_kept();
@@ -677,6 +693,8 @@ class Model {
   bool state_ids_on_disk(int h, size_t n) const;
   // Whether the reused file's image-encoder number is not this build's. If so, the conversations that hold images are not kept (the server drops them) and the header is raised
   bool state_encoder_stale() const;
+  // The first save number the file's image-encoder number counts from: a conversation with images whose blocks are all below it was made by another encoder
+  uint64_t state_image_from_save() const;
   std::vector<int> state_sessions() const;  // the sessions in the store
   // the first handle that no valid head in any rank's file names (the start's scan of a reused file; 1 when there was none): a session handle the server gives
   // must not be below it, or a head left in the file by a conversation the scan no longer gives back would be read as a new conversation's
@@ -756,6 +774,7 @@ class Model {
   SyncStats sync_stats() const;
   // the disk tier's free-block reserve (store_geom.h): rank 0's percent is every rank's, set before the file is opened
   void state_set_reserve(int pct);
+  void state_set_results(bool on);  // called before state_disk; turns stored image results on or off (rank 0's setting applies to every rank)
   struct ReserveCounts {
     uint64_t takes = 0, early_frees = 0, early_blocks = 0, into_reserve = 0, ns = 0, ns_max = 0;
   };

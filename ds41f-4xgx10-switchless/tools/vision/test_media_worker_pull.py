@@ -99,6 +99,20 @@ class PlanPerFormatTests(unittest.TestCase):
             self.assertEqual(hdr["hash"], self.mw.digest_of(raw), fmt)
             self.assertEqual(data, b"", "an inline record: no bytes back (" + fmt + ")")
 
+    def test_the_plan_says_the_whole_sha256_and_the_detail(self):
+        import hashlib
+
+        raw = encoded(300, 200, "PNG")
+        hdr, _ = self.mw.plan_call({"plan": record(raw)})
+        self.assertEqual(hdr["sha"], hashlib.sha256(raw).hexdigest(), "the image's bytes' SHA-256, whole: the engine's key for what it stores")
+        self.assertEqual(hdr["low"], False)
+        self.assertEqual(hdr["hash"], int.from_bytes(bytes.fromhex(hdr["sha"])[:8], "little"), "the 64-bit hash is the first 8 bytes of it")
+        low = dict(record(raw), detail="low")
+        hl, _ = self.mw.plan_call({"plan": low})
+        self.assertEqual(hl["sha"], hashlib.sha256(raw + b"\0detail=low").hexdigest(), "at detail low the detail's mark is in it")
+        self.assertEqual(hl["low"], True)
+        self.assertNotEqual(hl["sha"], hdr["sha"], "low and original of the same bytes are two keys")
+
     def test_the_check_by_format(self):
         from PIL import GifImagePlugin, JpegImagePlugin, PngImagePlugin
 

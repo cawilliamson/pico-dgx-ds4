@@ -264,6 +264,39 @@ int main() {
           "pull: version 8 is accepted, has everything 7 has, and pulls");
   }
 
+  // ---- stored results' keys (kFlagImageKeys, version 10): after the grids, one 40-byte key per image
+  {
+    constexpr uint32_t PK = fe::kFlagPixels | fe::kFlagPixelsPull | fe::kFlagImageKeys;
+    std::vector<fe::ImageKey> ks(3);
+    for (size_t i = 0; i < ks.size(); ++i) {
+      std::memset(&ks[i], 0, sizeof ks[i]);
+      for (int b = 0; b < 32; ++b) ks[i].sha[b] = uint8_t(7 * i + b);
+      ks[i].low = uint32_t(i % 2);
+    }
+    const auto keyed = [&](const std::vector<fe::ImageKey>& k, uint32_t flags) {
+      std::vector<char> f = frame(flags, false, three, -1, 0, 40, false);
+      for (const fe::ImageKey& x : k) put(f, x);
+      return f;
+    };
+    pixels::Parsed px;
+    check(read(keyed(ks, PK), fe::kVersionKeys, &px) == V::kOk && px.keys.size() == 3 && px.keys[2].sha[1] == 15 && px.keys[1].low == 1 && px.keys[0].low == 0,
+          "keys: version 10 reads each image's key after the grids");
+    check(read(keyed(ks, PK), fe::kVersionLease) == V::kMalformed, "keys: the flag on a version 9 connection: malformed");
+    check(read(frame(PK, false, three, -1, 0, 40, false), fe::kVersionKeys) == V::kMalformed, "keys: the flag with no keys in the frame: malformed");
+    check(read(keyed({ks[0], ks[1]}, PK), fe::kVersionKeys) == V::kMalformed, "keys: two keys for three images: malformed");
+    std::vector<fe::ImageKey> bad = ks;
+    bad[1].low = 2;
+    check(read(keyed(bad, PK), fe::kVersionKeys) == V::kMalformed, "keys: a detail other than 0 and 1: malformed");
+    bad = ks, bad[2].reserved = 1;
+    check(read(keyed(bad, PK), fe::kVersionKeys) == V::kMalformed, "keys: a reserved word that is not 0: malformed");
+    check(read(keyed(ks, fe::kFlagPixels | fe::kFlagImageKeys), fe::kVersionKeys) == V::kMalformed, "keys: the flag without kFlagPixelsPull: malformed");
+    check(read(frame(fe::kFlagPixels | fe::kFlagPixelsPull, false, three, -1, 0, 40, false), fe::kVersionKeys, &px) == V::kOk && px.keys.empty(),
+          "keys: a version 10 request that sends none has none (nothing of it is stored or read back)");
+    check(frames::version_ok(fe::kVersionKeys) && frames::has_keys(fe::kVersionKeys) && !frames::has_keys(fe::kVersionLease) && frames::has_lease(fe::kVersionKeys) &&
+              frames::has_pull(fe::kVersionKeys) && frames::has_prefix(fe::kVersionKeys),
+          "keys: version 10 is accepted and has everything version 9 has");
+  }
+
   std::printf(fails ? "pixels_test FAILED (%d)\n" : "pixels_test passed\n", fails);
   return fails != 0;
 }

@@ -136,7 +136,7 @@ each with a generation, a check, the sizes the file's blocks were written with, 
 the cache format, the model's results, the image encoder), each counting from a save number. A new file has both, written A, synced, B, synced, before
 anything else; a start reads both and takes the good one with the higher generation, so one torn copy is passed over. A file with no good copy, other
 sizes, another rank's or another file set on one of the four, or another cache format or model-results number, is not reused: all four ranks make new files.
-Another image-encoder number keeps the file and drops the conversations that hold images; the header is then written with the new number.
+Another image-encoder number keeps the file and drops the conversations that hold images and the stored image results; the header is then written with the new number, counting from the next save number. What was saved before it stays in the file, and no later start gives it back either (a conversation with images whose newest block is below that save, a stored result written below it); text conversations stay.
 
 Every block ends with a zone of 14 pages of 4 KiB: the head (what the block is, its save number and the checksums; one page, written whole or not at all),
 a page kept zero, and twelve pages for what the block carries besides its data. A list-3 piece's twelve pages hold its token ids. The first block of a window

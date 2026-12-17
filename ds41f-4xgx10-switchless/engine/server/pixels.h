@@ -38,6 +38,7 @@ struct Parsed {
   std::vector<fe::ImageSpan> spans;
   std::vector<Grid> grids;
   std::vector<size_t> off;  // each image's first byte in the payload; its bytes are 588 * n_h * n_w (empty with fe::kFlagPixelsPull)
+  std::vector<fe::ImageKey> keys;  // with fe::kFlagImageKeys: each image's key (a request without them keeps none: nothing of it is stored or read back)
 };
 
 struct Result {
@@ -72,12 +73,21 @@ inline Result parse(const char* p, size_t n, size_t base, uint32_t flags) {
   uint32_t ni = 0;
   std::memcpy(&ni, p + base, 4);
   if (ni < 1 || ni > (pull ? fe::kMaxImages : fe::kMaxFrameImages)) return r;
-  const size_t spans_at = base + 4, grids_at = spans_at + size_t(ni) * sizeof(fe::ImageSpan), data_at = grids_at + pad8(size_t(ni) * 4);
+  const bool keyed = flags & fe::kFlagImageKeys;
+  if (keyed && !pull) return r;  // the keys belong to a pulling request
+  const size_t spans_at = base + 4, grids_at = spans_at + size_t(ni) * sizeof(fe::ImageSpan), keys_at = grids_at + pad8(size_t(ni) * 4),
+               data_at = keys_at + (keyed ? size_t(ni) * sizeof(fe::ImageKey) : 0);
   if (n < data_at) return r;
   r.px.spans.resize(ni);
   std::memcpy(r.px.spans.data(), p + spans_at, size_t(ni) * sizeof(fe::ImageSpan));
   r.px.grids.resize(ni);
   std::memcpy(r.px.grids.data(), p + grids_at, size_t(ni) * 4);
+  if (keyed) {
+    r.px.keys.resize(ni);
+    std::memcpy(r.px.keys.data(), p + keys_at, size_t(ni) * sizeof(fe::ImageKey));
+    for (const fe::ImageKey& k : r.px.keys)
+      if (k.low > 1 || k.reserved != 0) return r;  // a key the engine does not know
+  }
   size_t at = data_at;  // u16 x u16 x 588 stays far below 2^63: no overflow
   if (!pull)
     for (const Grid& g : r.px.grids) {

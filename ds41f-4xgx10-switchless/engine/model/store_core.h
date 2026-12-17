@@ -29,6 +29,7 @@
 #include "model/block_pool.h"
 #include "model/chunks.h"
 #include "model/config.h"
+#include "model/img_results.h"
 #include "model/img_rows.h"
 #include "model/file_header.h"
 #include "model/head_scan.h"
@@ -39,7 +40,7 @@
 namespace model::detail {
 
 // The ids of the store's host all-gathers (comm/host_gather.h HostCall: state.cu static_asserts they are the same numbers)
-constexpr uint32_t kSiteDiskRoom = 22, kSiteUnspill = 23, kSiteJoin = 24, kSiteScan = 25, kSiteRecoverCount = 26, kSiteRecoverEntries = 27, kSiteRecoverMasks = 28;
+constexpr uint32_t kSiteDiskRoom = 22, kSiteUnspill = 23, kSiteJoin = 24, kSiteScan = 25, kSiteRecoverCount = 26, kSiteRecoverEntries = 27, kSiteRecoverMasks = 28, kSiteRecoverResults = 29;
 
 constexpr size_t kPoolGrain = sgeom::kPoolGrain;  // the disk tier's blocks: multiples of 64 KiB, at 64 KiB offsets
 
@@ -155,6 +156,7 @@ struct Store {
   struct Kept {
     int h = 0, saved = 0, end_pos = -1, factor = 16;
     uint64_t used = 0, conv = 0;           // the store's clock when it was last used; the front end's conversation id
+    uint64_t newest_save = 0;              // the largest save number of the blocks it names
     std::vector<uint8_t> server;           // rank 0's part of the marker's record (the server builds its session from it)
     std::vector<std::pair<size_t, uint64_t>> ents[kKvSlots];
     std::map<int, std::pair<size_t, uint64_t>> snaps;
@@ -218,6 +220,8 @@ struct Store {
   uint64_t run_id = 0;              // (a trace's old run id: nothing decides by it)
   bool encoder_stale = false;       // the reused file's image-encoder number is not this build's, so its conversations with images are dropped (the server drops them) and the header is raised
   std::vector<Kept> kept;           // the conversations the start's scan returned, for the disk and then for the server (take_kept)
+  imgres::Table res;                // the stored image results (img_results.h): they use file blocks like the conversations' and the same clock; no conversation names them
+  std::vector<imgres::Entry> res_found;  // the entries that all four files return whole, from the start's scan until disk() turns them into the table
   bool reused = false;              // this start reused the file
   fileheader::FileHeader file_header;  // the header of the kept file, as read by kept_check (the sizes its blocks were written with, and the three version numbers)
   uint64_t next_handle = 1;         // the first handle that no valid head on any rank names (from the start's scan; 1 means none)
@@ -596,6 +600,11 @@ class StoreCore {
     uint64_t copies_for_room = 0;
     uint64_t freed_no_tier = 0;
   } tier_loss;
+  // The stored image results' counters since the start (img_results.h): entries begun, refused for lack of room, found by a look-up, read (hits that
+  // loaded), dropped as victims, dropped because a load or a write failed or a smaller file cut them, and what the start's scan returned
+  struct ResultCounts {
+    uint64_t begun = 0, refused = 0, lookups = 0, hits = 0, loaded = 0, dropped_for_room = 0, dropped_bad = 0, dropped_cut = 0, recovered = 0, not_whole = 0;
+  } res_counts;
   int join_pieces = 64;  // J: the most pieces one join command takes (--kv-join-pieces)
   // Fault seam (DSGB10_JOIN_SHORT=N, a fault build): the N-th take of a join is refused once, as if no number were to be had. 0: none.
   int fault_join_take = 0, join_take_n = 0;
@@ -700,6 +709,8 @@ class StoreCore {
   uint64_t kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why, uint64_t* ident = nullptr);
   void recover_kept(const blockhead::ScanResult& found);
   bool encoder_stale() const { return store_s && store_s->encoder_stale; }  // true when the file's image-encoder number differs from this build's
+  // The first save number from which this build's image encoder wrote, as the file's header records it (1 in a file this build made); anything below it came from another encoder
+  uint64_t image_from_save() const { return store_s ? store_s->file_header.image_encoder.from_save : 0; }
   // Rank 0: the first `n` token ids of session h's history, read back from its list-3 pieces' zones (each checked against the sum its head carries). Returns false, with `why`, if a piece has no image, or
   // no ids in it, or its zone is not what was written. This is a local read; nothing is changed.
   bool read_ids(int h, size_t n, std::vector<int32_t>* out, std::string* why);
@@ -709,7 +720,7 @@ class StoreCore {
   // The sessions this start kept, with rank 0's part of each marker's record (the server builds its sessions from them); the parts are handed over once
   struct KeptConv {
     int h = 0, saved = 0, end_pos = -1;
-    uint64_t conv = 0;
+    uint64_t conv = 0, newest_save = 0;  // the largest save number of the blocks it names
     std::vector<uint8_t> part;
   };
   std::vector<KeptConv> take_kept();
@@ -806,6 +817,25 @@ class StoreCore {
   Holders holders_from(uint32_t from) const;
   size_t disk_capacity() const;
   size_t disk_bytes() const;
+  // ---- stored image results (img_results.h): all but result_find are operations every rank does in the same order; the file is ResultIO's (result_io.h).
+  // result_begin: takes the entry's blocks as a conversation's are taken (oldest use number first, the reserve kept); the entry is not ready until result_ready; ok is false when there is no room.
+  struct ResultPlan {
+    bool ok = false;
+    uint64_t save = 0, used = 0;
+    std::vector<uint32_t> blocks;
+  };
+  ResultPlan result_begin(const imgres::Key& key);
+  // called with an entry's save number before its blocks go back to the pool (the engine's callback cancels the write of that entry if it is not done); never waits for the file
+  std::function<void(uint64_t)> on_result_free;
+  void result_ready(const imgres::Key& key);                     // its write is queued, so it can be found and is a victim by its age
+  const imgres::Entry* result_find(const imgres::Key& key);       // a ready entry, or null (counted as a look-up)
+  void result_use(const imgres::Key& key);                       // a hit: the entry is pinned while it loads, and its use number is set from the clock
+  void result_release(const imgres::Key& key, bool ok);          // the load ended: the entry is unpinned; if not ok, the entry is removed on every rank
+  void result_drop(const imgres::Key& key);                      // the entry is removed and its blocks are freed (after a write that failed or a load that disagreed)
+  bool has_disk_tier() const { return store_s && store_s->has_disk; }
+  size_t result_count() const { return store_s ? store_s->res.size() : 0; }
+  size_t result_blocks() const { return store_s ? store_s->res.blocks() : 0; }
+  const imgres::Entry* result_peek(const imgres::Key& key) const { return store_s ? store_s->res.find(key) : nullptr; }  // not counted; returns the entry whether or not it is ready
   // What the start's scan of the file's heads found (all zero when no file was reused)
   DiskScan disk_scan() const;
   // the first handle that no valid head of any rank's file names, or 1 when there was no scan; no handle the server gives a conversation is below it
@@ -860,6 +890,8 @@ class StoreCore {
   bool grow(int s, int upto);
   void ensure_more(int s, int upto);
   size_t disk_take(int h, size_t bytes, bool victims = true);  // victims false: no other conversation's images are dropped for the space
+  void result_free(const imgres::Key& key);                    // removes the entry from the table and returns its blocks to the pool
+  void recover_results(const blockhead::ScanResult& found, const std::set<uint32_t>& taken);  // at start, the entries this file holds whole are agreed with the other ranks (res_found)
   void img_drop(size_t off);
   void space_free(size_t off);
   void image_blocks(size_t off, std::vector<size_t>* out) const;  // the blocks of the image at off, in order

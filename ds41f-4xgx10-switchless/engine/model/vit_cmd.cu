@@ -100,10 +100,12 @@ int Model::Impl::vit_run(int key, int span, int row0, int nh, int nw, int b0, in
     const Model::VitUnitImage im{span, row0, nh, nw};
     const uint8_t* px = pixels;
     int bad = -1;
-    return vit_unit(key, &im, 1, &px, &bad);
+    return vit_unit(key, &im, 1, &px, &bad);  // stores its rows itself (below)
   }
-  vit_drain(0);
-  return vit_run_on(key, span, row0, nh, nw, b0, b1, pixels, st, ch, host_ring, nullptr);
+  vit_drain(0, true);  // the encode jobs queued beside decode end first; a stored image's load is not waited for
+  const int stt = vit_run_on(key, span, row0, nh, nw, b0, b1, pixels, st, ch, host_ring, nullptr);
+  if (stt == Model::kVitOk && vit.w && b1 == (int)vit.w->blocks.size()) res_save(key, span, row0, vit::make_grid(nh, nw).rows(), nullptr, true);  // this is the image's last block, so its rows are written
+  return stt;
 }
 
 int Model::Impl::vit_run_on(int key, int span, int row0, int nh, int nw, int b0, int b1, const uint8_t* pixels, cudaStream_t s,
@@ -235,12 +237,15 @@ int Model::Impl::vit_run_on(int key, int span, int row0, int nh, int nw, int b0,
 //   on_image_done: the image's quarter rows into the flight's numbers out of the slot's area, before the next image there;
 //   g1_sum: merger 1's digest on the device after its gather, one word an image after the two areas; one host all-gather votes on all.
 int Model::Impl::vit_unit(int key, const Model::VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad) {
-  vit_drain(0);  // in place: what was queued beside decode goes first (the work area is one encoder's at a time)
+  vit_drain(0, true);  // in place: what was queued beside decode goes first (the work area belongs to one encoder at a time); a stored image's load is not waited for
   UnitEnv e;
   e.base = st, e.vs0 = vit.vs[0], e.vs1 = vit.vs[1], e.comm = vit.vcomm;
   e.fork = vit.fork_ev, e.join = vit.join_ev, e.stage0 = vit.stage_ev, e.stage1 = vit.stage1_ev;
   e.ch = &ch, e.hr = host_ring, e.gather_blocks = vit::kOverlapGatherBlocks;
-  return vit_unit_on(key, im, n, pixels, bad, e);
+  const int stt = vit_unit_on(key, im, n, pixels, bad, e);
+  if (stt == Model::kVitOk)
+    for (int i = 0; i < n; ++i) res_save(key, im[i].span, im[i].row0, vit::make_grid(im[i].nh, im[i].nw).rows(), nullptr, true);
+  return stt;
 }
 
 int Model::Impl::vit_unit_on(int key, const Model::VitUnitImage* im, int n, const uint8_t* const* pixels, int* bad, const UnitEnv& env) {
@@ -546,7 +551,9 @@ void Model::vision_run_beside_unit(int key, const VitUnitImage* im, int n, const
   if (n > 2) die("model: an image unit of %d images beside decode: its output slot holds two (pull::kBesideUnitMax)", n);
   Impl::Vit::Job j;
   j.key = key, j.unit.assign(im, im + n);
+  for (int i = 0; i < n; ++i) j.save.push_back(V.arm.count({key, im[i].span}) ? 1 : 0);  // an armed image's rows are copied out of the slot by the worker
   Impl::Vit::OutJob oj;
+  oj.keep.assign((size_t)n, nullptr);
   {
     std::lock_guard<std::mutex> l(V.mu);
     j.slot = oj.slot = V.out.take(&j.use);
@@ -594,12 +601,14 @@ void Model::vision_run_beside(int key, int span, int row0, int nh, int nw, const
     die("model: image %d of flight %d: its %d rows from row %d are not among the flight's %zu", span, key, g.rows(), row0, fr ? fr->rows : 0);
   Impl::Vit::Job j;
   j.key = key, j.span = span, j.row0 = row0, j.nh = nh, j.nw = nw;
+  j.save.push_back(V.arm.count({key, span}) ? 1 : 0);  // an armed image's rows are copied out of the slot by the worker
   if (I.rank == 0) {
     if (!pixels) die("model: image %d of flight %d beside decode: rank 0 has no pixels", span, key);
     j.px.assign(pixels, pixels + (size_t)g.patches() * vit::kPatchK);
   }
   // its rows go to the job's output slot: the worker writes nothing of the store; the engine copies them in when the job is done
   Impl::Vit::OutJob oj;
+  oj.keep.assign(1, nullptr);
   {
     std::lock_guard<std::mutex> l(V.mu);
     j.slot = oj.slot = V.out.take(&j.use);
@@ -624,10 +633,11 @@ int Model::vision_span_state(int key, int span, double* ms) const {
   const auto it = V.bdone.find({key, span});
   if (it == V.bdone.end()) return 0;
   if (ms) *ms = it->second.second;
-  return it->second.first == kVitOk ? 1 : -1;
+  return it->second.first == kVitOk ? 1 : it->second.first == kVitLoadBad ? 2 : -1;  // 2 means a stored image's load said no, so the image is to be encoded
 }
 
-void Model::vision_drain(int key) { d_->vit_drain(key); }
+void Model::vision_drain(int key, bool encodes_only) { d_->vit_drain(key, encodes_only); }
+void Model::vision_on_done(std::function<void()> f) { d_->vit.on_done = std::move(f); }
 
 bool Model::vision_busy() const {
   std::lock_guard<std::mutex> l(d_->vit.mu);
@@ -660,6 +670,9 @@ void Model::Impl::vit_copy(int key, int span) {
       ok = ok && b != vit.bdone.end() && b->second.first == Model::kVitOk;
     }
   }
+  // a stored image's load ends here, on every rank in the same command: its vote was the same on every rank, so the entry is released (read: free to be a victim
+  // again) or, when any rank's rows were not whole, dropped on all of them
+  if (oj.load) core->result_release(oj.rkey, ok);
   const uint8_t* base = out_place(oj.slot, 0);
   if (ok)
     for (size_t i = 0; i < oj.imgs.size(); ++i) {
@@ -670,6 +683,9 @@ void Model::Impl::vit_copy(int key, int span) {
       });
     }
   CUDA_CHECK(cudaEventRecord(vit.out_ev[oj.slot], st));
+  if (ok && !oj.load)
+    for (size_t i = 0; i < oj.imgs.size(); ++i)  // armed images: their rows are in the store now; the worker copied them out of the slot for the writer (when it could)
+      res_save(key, oj.imgs[i][0], oj.imgs[i][1], oj.imgs[i][2], i < oj.keep.size() ? oj.keep[i] : nullptr, false);
   {
     std::lock_guard<std::mutex> l(vit.mu);
     vit.out_ev_set[oj.slot] = true;
@@ -682,9 +698,162 @@ void Model::Impl::vit_copy(int key, int span) {
   vit.cv.notify_all();
 }
 
+// ---- stored image results (img_results.h, result_io.h) -----------------------------------------------------------------------------------
+// The file side and the writer's thread, made with the tier (there is no buffer: an image's rows are copied into heap memory when it is handled). Returns false when there is no tier or no file.
+bool Model::Impl::res_open() {
+  Vit& V = vit;
+  if (V.rw) return true;
+  if (V.ropen_tried || !core->g.results) return false;
+  V.ropen_tried = true;
+  const std::string path = core->disk_path();
+  if (path.empty()) return false;
+  auto io = std::make_unique<resio::ResultIO>(path, (uint32_t)rank);
+  if (!io->ok()) {
+    std::printf("model: rank %d: the stored image results cannot open %s: none is stored or read on this rank\n", rank, path.c_str());
+    return false;
+  }
+  V.rio = std::move(io);
+  V.rw = std::make_shared<resio::ResultWriter>(V.rio.get(), Vit::kKeepCap, [this](size_t n) { file_note_written(n); });
+  file_set_gate(V.rw->gate());
+  core->on_result_free = [w = std::weak_ptr<resio::ResultWriter>(V.rw)](uint64_t save) {  // when an entry is dropped, its write is cancelled and its outcome forgotten
+    if (const auto rw = w.lock()) rw->cancel(save);
+  };
+  if (rank == 0) std::printf("model: stored image results: %s is read and written with %s I/O\n", path.c_str(), V.rio->direct() ? "direct" : "buffered");
+  return true;
+}
+
+// A heap buffer of `bytes` for rows on their way to the writer, counted against kKeepCap and freed when the last holder lets go (the write's end, or a job dropped).
+// Null when over the cap or out of memory; the image is then not stored (never a wait, never an error of the request).
+Model::Impl::Vit::Keep Model::Impl::res_keep(size_t bytes) {
+  Vit& V = vit;
+  if (V.kept_bytes.load() + bytes > Vit::kKeepCap) return nullptr;
+  try {
+    auto* v = new std::vector<uint8_t>(bytes);
+    V.kept_bytes += bytes;
+    return Vit::Keep(v, [&V](std::vector<uint8_t>* p) {
+      V.kept_bytes -= p->size();
+      delete p;
+    });
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void Model::result_arm(int key, int span, const imgres::Key& rk) {
+  if (!d_->core->has_disk_tier() || !d_->core->g.results) return;
+  d_->vit.arm[{key, span}] = rk;
+}
+
+void Model::results_open() {
+  if (d_->core->has_disk_tier()) (void)d_->res_open();
+}
+
+bool Model::result_has(const imgres::Key& rk) { return d_->core->result_find(rk) != nullptr; }
+
+bool Model::results_on() { return d_->vit.bsms > 0 && !d_->core->disk_path().empty() && d_->core->g.results; }
+
+Model::ResultStats Model::result_stats() const {
+  ResultStats r;
+  const StoreCore& c = *d_->core;
+  r.entries = c.result_count(), r.blocks = c.result_blocks();
+  r.lookups = c.res_counts.lookups, r.hits = c.res_counts.hits, r.loaded = c.res_counts.loaded, r.begun = c.res_counts.begun, r.refused = c.res_counts.refused;
+  r.dropped_for_room = c.res_counts.dropped_for_room, r.dropped_bad = c.res_counts.dropped_bad, r.dropped_cut = c.res_counts.dropped_cut, r.recovered = c.res_counts.recovered;
+  if (d_->vit.rw) {
+    const auto w = d_->vit.rw->stats();
+    r.written = w.written, r.write_failed = w.failed, r.write_refused = w.refused, r.bytes_written = w.bytes;
+  }
+  return r;
+}
+
+// Armed image `span` of flight `key` is in the store: its entry is begun (the same on every rank) and its rows go to the writer's thread in a heap buffer: the one the
+// worker copied out of the job's slot (`keep`), or, in place (`in_place`: the stream is idle after the vote), copied now. If there is none, the entry is marked failed and a load says no at its vote.
+void Model::Impl::res_save(int key, int span, int row0, int rows, Vit::Keep keep, bool in_place) {
+  Vit& V = vit;
+  const auto it = V.arm.find({key, span});
+  if (it == V.arm.end()) return;
+  const imgres::Key rk = it->second;
+  V.arm.erase(it);
+  if (rk.rows != (uint32_t)rows) die("model: image %d of flight %d: %d rows armed, %d written", span, key, (int)rk.rows, rows);
+  const StoreCore::ResultPlan p = core->result_begin(rk);
+  if (!p.ok) return;
+  core->result_ready(rk);
+  const bool open = res_open();
+  const size_t n = imgres::bytes_of((size_t)rows);
+  if (!keep && open && in_place && (keep = res_keep(n))) {
+    imgrows::runs((size_t)row0, (size_t)row0 + (size_t)rows, [&](size_t r, size_t cnt) {
+      CUDA_CHECK(cudaMemcpyAsync(keep->data() + (r - (size_t)row0) * imgrows::kQuarterBytes, img_row(key, r), cnt * imgrows::kQuarterBytes, cudaMemcpyDeviceToHost, st));
+    });
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
+  if (!open) return;
+  if (!keep || keep->size() != n || !V.rw->submit(rk, p.save, p.used, p.blocks, keep->data(), n, nullptr, [keep] {})) V.rw->mark_failed(p.save);
+}
+
+// kCmdVitLoad on every rank: the stored image `rk`, as a job of the worker in the order the commands came, into an output slot like an encode's. The entry is
+// held (its use number moves and it is not a victim) until the job's copy or the flight's end releases it. Nothing here waits for the file.
+void Model::vision_load(int key, int span, int row0, const imgres::Key& rk) {
+  Impl& I = *d_;
+  Impl::Vit& V = I.vit;
+  if (!V.bsms) die("model: a stored image beside decode on rank %d, which has no green context for it", I.rank);
+  if (!V.area || V.area_bytes < Model::vision_area_bytes()) die("model: a stored image on rank %d, which holds no image encoder work area", I.rank);
+  const imgrows::Ledger::Rows* fr = I.core->img_find(key);
+  const int rows = (int)rk.rows;
+  if (!fr || row0 < 0 || rows < 3 || rows > 1024 || (size_t)row0 + (size_t)rows > fr->rows)
+    die("model: stored image %d of flight %d: its %d rows from row %d are not among the flight's %zu", span, key, rows, row0, fr ? fr->rows : 0);
+  Impl::Vit::Job j;
+  j.key = key, j.span = span, j.row0 = row0, j.load = true;
+  if (const imgres::Entry* e = I.core->result_peek(rk)) j.ent = *e;  // if there is none (it was dropped meanwhile), the job's vote says no
+  else j.ent.key = rk;
+  I.core->result_use(rk);
+  Impl::Vit::OutJob oj;
+  oj.load = true, oj.rkey = rk;
+  {
+    std::lock_guard<std::mutex> l(V.mu);
+    j.slot = oj.slot = V.out.take(&j.use);
+  }
+  if (j.slot < 0) die("model: BUG: a stored image queued on rank %d with no output slot free (flight %d)", I.rank, key);
+  j.dst.push_back({0, rows, I.out_place(j.slot, 0)});
+  oj.imgs.push_back({span, row0, rows}), oj.off.push_back(0);
+  {
+    std::lock_guard<std::mutex> l(V.mu);
+    V.bdone.erase({key, span});
+    ++V.inflight[key];
+    ++V.loads[key];
+    V.out_jobs[{key, span}] = std::move(oj);
+    V.q.push_back(std::move(j));
+  }
+  V.cv.notify_all();
+}
+
+// The worker's load job: the entry's write has ended (it is a hit right after its save), its blocks are read and every head, zone and sum checked, and the rows
+// go to the slot; then one vote on the same host all-gather an encode's vote uses: every rank says whether its quarter is whole, and any no becomes every rank's answer.
+int Model::Impl::vit_load_on(const Vit::Job& j) {
+  Vit& V = vit;
+  bool ok = V.rio && V.rw && !j.ent.blocks.empty();
+  const size_t n = imgres::bytes_of((size_t)j.ent.key.rows);
+  std::vector<uint8_t> rows;
+  if (ok) ok = V.rw->wait(j.ent.save);  // false means this rank's write failed or was never made
+  if (ok) {
+    rows.resize(n);
+    ok = V.rio->read(j.ent, rows.data()) == resio::Verdict::kOk;
+  }
+  if (ok && (j.dst.size() != 1 || (size_t)j.dst[0].cnt * imgrows::kQuarterBytes != n)) ok = false;
+  if (ok) {
+    CUDA_CHECK(cudaMemcpyAsync(j.dst[0].dst, rows.data(), n, cudaMemcpyHostToDevice, V.bst));
+    CUDA_CHECK(cudaStreamSynchronize(V.bst));
+  }
+  uint64_t vote = ok ? 1 : 0, all[comm::kRanks] = {};
+  V.bring->allgather_host(&vote, all, sizeof vote, comm::kCallVit);
+  bool all_ok = true;
+  for (int r = 0; r < comm::kRanks; ++r) all_ok = all_ok && all[r] == 1;
+  if (!all_ok && rank == 0) std::printf("model: stored image %d of flight %d: not whole on every rank (votes %llu %llu %llu %llu): it is encoded\n", j.span, j.key, (unsigned long long)all[0], (unsigned long long)all[1], (unsigned long long)all[2], (unsigned long long)all[3]);
+  return all_ok ? Model::kVitOk : Model::kVitLoadBad;
+}
+
 // A flight's rows freed (img_free; key 0: every flight's): its jobs never reach the store, and their slots are free now (one still queued
 // or running writes only its slot, before any later job of that slot: the queue's order); nothing waits for the encoder
 void Model::Impl::vit_out_drop(int key) {
+  std::vector<imgres::Key> held;  // the loads that will never reach their copy: their entries are released (read: unpinned, kept)
   {
     std::lock_guard<std::mutex> l(vit.mu);
     for (auto it = vit.out_jobs.begin(); it != vit.out_jobs.end();) {
@@ -692,10 +861,13 @@ void Model::Impl::vit_out_drop(int key) {
         ++it;
         continue;
       }
+      if (it->second.load) held.push_back(it->second.rkey);
       vit.out.release(it->second.slot);  // free at once: a job queued into it later runs after this one (vit_slots.h)
       it = vit.out_jobs.erase(it);
     }
   }
+  for (const imgres::Key& k : held) core->result_release(k, true);
+  for (auto it = vit.arm.begin(); it != vit.arm.end();) it = key == 0 || it->first.first == key ? vit.arm.erase(it) : std::next(it);  // its images will not be written
   vit.cv.notify_all();
 }
 
@@ -717,9 +889,19 @@ bool Model::vision_out_due() const {
 }
 
 
-void Model::Impl::vit_drain(int key) {
+// Waits until no job of flight `key` (0 means any flight) is queued or running. With `encodes_only`, a stored image's load is not waited for (it writes only its slot,
+// and the engine's loop never waits for the SSD); a stop or a change of the work area waits for all.
+void Model::Impl::vit_drain(int key, bool encodes_only) {
   std::unique_lock<std::mutex> l(vit.mu);
-  vit.cv.wait(l, [&] { return key == 0 ? vit.inflight.empty() : vit.inflight.count(key) == 0; });
+  vit.cv.wait(l, [&] {
+    if (!encodes_only) return key == 0 ? vit.inflight.empty() : vit.inflight.count(key) == 0;
+    int jobs = 0, loads = 0;
+    for (const auto& [k, n] : vit.inflight)
+      if (key == 0 || k == key) jobs += n;
+    for (const auto& [k, n] : vit.loads)
+      if (key == 0 || k == key) loads += n;
+    return jobs <= loads;
+  });
 }
 
 void Model::Impl::vit_beside_loop() {
@@ -780,6 +962,20 @@ void Model::Impl::vit_beside_loop() {
       }
     }
 #endif
+    if (j.load) {  // a stored image: it is read and checked, its rows go into the slot, and there is one vote (no GPU work of the encoder's)
+      const int lst = vit_load_on(j);
+      const double lms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      {
+        std::lock_guard<std::mutex> l(vit.mu);
+        vit.bdone[{j.key, j.span}] = {lst, lms};
+        if (--vit.inflight[j.key] <= 0) vit.inflight.erase(j.key);
+        if (--vit.loads[j.key] <= 0) vit.loads.erase(j.key);
+      }
+      vit.job_t0 = 0;
+      vit.cv.notify_all();
+      if (vit.on_done) vit.on_done();
+      continue;
+    }
     const int n = j.unit.empty() ? 1 : (int)j.unit.size();
     int stt;
     const bool unit1 = n == 1 && vit_one_as_unit(j.nh, j.nw);
@@ -805,9 +1001,22 @@ void Model::Impl::vit_beside_loop() {
       stt = vit_run_on(j.key, j.span, j.row0, j.nh, j.nw, 0, (int)vit.w->blocks.size(), j.px.empty() ? nullptr : j.px.data(), vit.bst, vit.bch,
                        vit.bring, &j.dst, vit.bcompute_green ? nullptr : vit.bcomm);
     }
+    // the rows of an armed image go to heap memory now, from the slot, by this thread (the engine's thread never waits for the GPU for them); none when over the cap
+    std::vector<Vit::Keep> kept((size_t)n);
+    if (stt == Model::kVitOk)
+      for (int i = 0; i < n && i < (int)j.save.size(); ++i) {
+        if (!j.save[(size_t)i]) continue;
+        const Vit::RowDst& d = n >= 2 ? j.udst[(size_t)i][0] : j.dst[0];
+        const size_t bytes = (size_t)d.cnt * imgrows::kQuarterBytes;
+        if ((kept[(size_t)i] = res_keep(bytes))) {
+          CUDA_CHECK(cudaMemcpyAsync(kept[(size_t)i]->data(), d.dst, bytes, cudaMemcpyDeviceToHost, vit.bst));
+          CUDA_CHECK(cudaStreamSynchronize(vit.bst));
+        }
+      }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     {
       std::lock_guard<std::mutex> l(vit.mu);
+      if (const auto oj = vit.out_jobs.find({j.key, n >= 2 ? j.unit[0].span : j.span}); oj != vit.out_jobs.end() && oj->second.keep.size() == (size_t)n) oj->second.keep = std::move(kept);
       if (n >= 2) {
         for (const Model::VitUnitImage& u : j.unit) vit.bdone[{j.key, u.span}] = {stt, ms / n};  // a failed vote fails every image of it
       } else {
@@ -818,6 +1027,7 @@ void Model::Impl::vit_beside_loop() {
     }
     vit.job_t0 = 0;
     vit.cv.notify_all();
+    if (vit.on_done) vit.on_done();
   }
 }
 

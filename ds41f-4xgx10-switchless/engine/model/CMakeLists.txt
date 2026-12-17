@@ -148,6 +148,17 @@ add_executable(store_crash_test tests/store_crash_test.cpp store_core.cpp chunks
 target_include_directories(store_crash_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_definitions(store_crash_test PRIVATE STORE_CORE_TEST_RULES)
 
+# Stored image results (img_results.h, result_io.h): the key and its zone, the table's order of victims, the file side with every kind of damage (host only)
+add_executable(img_results_test tests/img_results_test.cpp)
+target_include_directories(img_results_test PRIVATE ${CMAKE_SOURCE_DIR})
+find_package(Threads REQUIRED)
+target_link_libraries(img_results_test PRIVATE Threads::Threads)
+
+# Stored image results in the store: file space, the victim rule shared with the conversations, a smaller file, the start's scan (host only, over the fake device)
+add_executable(img_results_store_test tests/img_results_store_test.cpp store_core.cpp chunks.cpp store_trace.cpp disk_file.cpp)
+target_include_directories(img_results_store_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_definitions(img_results_store_test PRIVATE STORE_CORE_TEST_RULES)
+
 # A request's image rows as store numbers: geometry, runs, the flights' ledger against the allocator, the reservation (host only)
 add_executable(img_rows_test tests/img_rows_test.cpp chunks.cpp)
 target_include_directories(img_rows_test PRIVATE ${CMAKE_SOURCE_DIR})

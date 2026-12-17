@@ -29,7 +29,9 @@
 #include "kernels/dsk.h"
 #include "model/ablit.h"
 #include "model/chunks.h"
+#include "model/img_results.h"
 #include "model/img_rows.h"
+#include "model/result_io.h"
 #include "model/tokwin.h"
 #include "model/lend.h"
 #include "model/tenant.h"
@@ -384,6 +386,7 @@ struct Model::Impl {
       int r = 0, cnt = 0;  // rows [r, r + cnt) of the image
       void* dst = nullptr; // their place in the flight's numbers, read when the image was queued
     };
+    using Keep = std::shared_ptr<std::vector<uint8_t>>;  // rows of an image on the way to the writer (res_keep)
     struct Job {
       int key = 0, span = 0, row0 = 0, nh = 0, nw = 0;
       int slot = -1;     // its output slot (vit_slots.h)
@@ -394,6 +397,10 @@ struct Model::Impl {
       std::vector<Model::VitUnitImage> unit;
       std::vector<std::vector<uint8_t>> upx;
       std::vector<std::vector<RowDst>> udst;
+      // a stored image's load (vision_load): the entry as the store holds it (every rank's own blocks); the job reads it, checks it, puts the rows in its slot
+      bool load = false;
+      imgres::Entry ent;
+      std::vector<char> save;  // per image of the job: its key is armed, so the worker copies its rows out of the slot when it is done
     };
     mutable std::mutex mu;
     std::condition_variable cv;
@@ -409,6 +416,9 @@ struct Model::Impl {
       int slot = 0;
       std::vector<std::array<int, 3>> imgs;  // span, row0, rows
       std::vector<size_t> off;
+      bool load = false;  // a stored image's load: its end releases the entry (ok, or dropped on every rank)
+      imgres::Key rkey;
+      std::vector<Keep> keep;  // per image: the rows the worker copied out of the slot for the writer (null: none, or the image is not stored)
     };
     std::map<std::pair<int, int>, OutJob> out_jobs;
     std::map<std::pair<int, int>, std::pair<int, double>> bdone;  // (key, span) -> (VitStatus, the image's time on the worker, ms)
@@ -426,6 +436,17 @@ struct Model::Impl {
     int bcap = 48;                 // the main collectives' most blocks once it has started (the SMs outside its context)
     cudaStream_t bvs[2] = {}, bcomm = nullptr;                               // a unit's streams in the green context (two in flight)
     cudaEvent_t bfork = nullptr, bjoin = nullptr, bstage_ev[2] = {};          // ... and its events, made by the worker in its context
+    // stored image results (vit_cmd.cu): the keys of the images in flight, the loads queued by flight (an in-place encode does not wait for them), and the
+    // heap buffers the rows of images to be stored are copied into while they wait for the writer (held only then, capped by kKeepCap)
+    std::map<std::pair<int, int>, imgres::Key> arm;
+    std::map<int, int> loads;
+    static constexpr size_t kKeepCap = 4 * imgres::bytes_of(1024);
+    std::atomic<size_t> kept_bytes{0};
+    bool ropen_tried = false;
+    std::function<void()> on_done;  // after each job the worker ends (the server's wake), set once before any job
+    std::unique_ptr<resio::ResultIO> rio;      // declared after kept_bytes: the writer's thread is ended first and frees buffers that count in it
+    std::shared_ptr<resio::ResultWriter> rw;   // shared: the store's drop hook holds it weakly
+
     ~Vit() {
       {
         std::lock_guard<std::mutex> l(mu);
@@ -437,7 +458,13 @@ struct Model::Impl {
     }
   } vit;
   void vit_beside_loop();  // vit_cmd.cu: the worker
-  void vit_drain(int key);  // vit_cmd.cu: until no image of flight `key` (0: of any) is queued or running on the worker
+  bool res_open();  // vit_cmd.cu: the file side of the stored results and the writer thread, made by results_open with the tier or at the first save (false if none: results off, no disk tier, or it cannot be opened)
+  void file_note_written(size_t bytes);                          // state.cu: bytes the results' writer wrote, counted by the file's sync thread
+  void file_set_gate(std::shared_ptr<WriteGate> gate);           // state.cu: the gate the file's writer waits at (write_gate.h)
+  void res_save(int key, int span, int row0, int rows, Vit::Keep keep, bool in_place);  // vit_cmd.cu: armed image `span` of flight `key` is in the store; begins its entry and hands its rows to the writer
+  Vit::Keep res_keep(size_t bytes);  // a heap buffer for rows on the way to the writer (null when over the cap or out of memory, in which case the image is not stored)
+  int vit_load_on(const Vit::Job& j);  // vit_cmd.cu: the worker's load job: reads and checks the entry, puts its rows into the slot, and casts one vote
+  void vit_drain(int key, bool encodes_only = false);  // vit_cmd.cu: waits until no job of flight `key` (0 means any) is queued or running on the worker (with encodes_only, a stored image's load is not waited for)
   void vit_copy(int key, int span);  // vit_cmd.cu: a done job's rows from its output slot into the store, on the engine's stream
   void vit_out_drop(int key);        // a flight's rows freed (img_free): its jobs' slots freed now (done) or at their end
   uint8_t* out_place(int slot, size_t off);  // vit_cmd.cu: a place in the encoder's output slot `slot`

@@ -74,7 +74,7 @@ inline uint64_t identity(const FileHeader& f) {
 }
 
 // why this build cannot reuse a file whose header says `f`, or empty if it can: the engine's sizes or the rank are not this run's, or the cache format or the
-// model-results number is another (the image encoder's is stored and not acted on yet)
+// model-results number differs (the image encoder's number is handled by the start, which raises it: store_core.cpp)
 inline std::string refusal_of(const FileHeader& f, uint64_t image_bytes, uint64_t snap_bytes, uint64_t end_bytes, uint32_t rank) {
   if (f.image_bytes != image_bytes || f.snap_bytes != snap_bytes || f.end_bytes != end_bytes)
     return "the file was written with another size of its images (piece " + std::to_string(f.image_bytes) + ", window marker " + std::to_string(f.snap_bytes) +

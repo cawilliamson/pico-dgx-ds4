@@ -243,6 +243,7 @@ struct KeptResult {
   bool reused = false;  // the result of main.cpp's rule over the four ranks' checks (the same generation, size and identity on all four)
   std::vector<uint64_t> first_digest;    // each rank's store digest at the first start's stop
   std::vector<size_t> heads_conv, heads_all;  // the heads each rank's file holds that name the conversation, and all the heads
+  std::vector<uint64_t> newest, from_save;      // for each rank, the largest save number of the conversation the file gave back and the image-encoder number's first save
   std::vector<int> stale, raised;               // for each rank, the file's image-encoder number was not this build's, and headers were written anew (the raised one is in `raised_header`)
   model::fileheader::FileHeader raised_header;  // rank 0's raised header, if any
 };
@@ -289,7 +290,7 @@ static KeptResult kept_scenario(const KeptOpts& o, const std::string& dir) {
     const int fd = open((dir + "/rank" + std::to_string(k) + ".spill").c_str(), O_CREAT | O_WRONLY, 0600);
     if (fd >= 0) (void)!ftruncate(fd, (off_t)r1[k]->dev.file_size), close(fd);
   });
-  res.first_digest.assign(4, 0), res.heads_conv.assign(4, 0), res.heads_all.assign(4, 0);
+  res.first_digest.assign(4, 0), res.heads_conv.assign(4, 0), res.heads_all.assign(4, 0), res.newest.assign(4, 0), res.from_save.assign(4, 0);
   for (int k = 0; k < 4; ++k) {
     res.first_digest[k] = r1[k]->core->digest();  // the one the engine's store check prints
     for (const auto& [off, hd] : r1[k]->dev.latest) ++res.heads_all[k], res.heads_conv[k] += o.conv && hd.conv == o.conv;
@@ -350,6 +351,8 @@ static KeptResult kept_scenario(const KeptOpts& o, const std::string& dir) {
     res.missing[k] = r2[k]->core->disk_scan().missing, res.read[k] = r2[k]->core->disk_scan().read, res.failed[k] = r2[k]->core->disk_scan().failed;
     res.next_save[k] = r2[k]->core->store_of().save_next;
     res.next_handle[k] = (uint32_t)r2[k]->core->next_handle();
+    res.from_save[k] = r2[k]->core->image_from_save();
+    for (const StoreCore::KeptConv& c : r2[k]->core->take_kept()) res.newest[k] = std::max(res.newest[k], c.newest_save);
   });
   return res;
 }
@@ -654,9 +657,20 @@ int main() {
     bool quiet = again.reused;
     for (int k = 0; k < 4; ++k) quiet = quiet && again.stale[k] == 0 && again.raised[k] == 0 && again.sessions[k] == 1;
     check(quiet, "the start after it, from the raised header: the number is this build's, nothing is dropped, nothing is written");
-    check(model::cachever::survives_encoder(true, false) && !model::cachever::survives_encoder(true, true) && model::cachever::survives_encoder(false, true) &&
-              model::cachever::survives_encoder(false, false),
-          "the rule: with another encoder's number a conversation that holds images goes and a text conversation stays; with the same number both stay");
+    {  // the raise leaves the old encoder's blocks in the file, still valid, but the start after it must not give them back
+      namespace cv = model::cachever;
+      const uint64_t from = again.from_save[0], newest = again.newest[0];
+      bool numbers = from == r.raised_header.image_encoder.from_save && newest > 0 && newest < from;
+      for (int k = 0; k < 4; ++k) numbers = numbers && again.from_save[k] == from && again.newest[k] == newest && r.newest[k] == newest;
+      check(numbers, "the conversation of both starts was written before the raise: its newest save " + std::to_string(newest) + " is below the number's first save " + std::to_string(from) + " on all four ranks");
+      check(!cv::survives_encoder(true, true, newest, 1) && cv::survives_encoder(true, false, newest, 1),
+            "the starting rule, the start that raises: a conversation with images goes, a text conversation stays");
+      check(!cv::survives_encoder(false, true, newest, from) && cv::survives_encoder(false, false, newest, from),
+            "the start after the raise (the number is this build's): a conversation with images written before it still goes, a text conversation stays");
+      check(cv::survives_encoder(false, true, from, from) && cv::survives_encoder(false, true, from + 40, from) && cv::survives_encoder(false, false, from + 40, from),
+            "a conversation continued after the raise (its newest block counts from the number's first save) stays, with images or without");
+      check(cv::survives_encoder(false, true, 1, 1) && cv::survives_encoder(false, true, 7, 1), "a file this build made (the number counts from save 1): nothing is dropped");
+    }
   }
   {  // H4: a take with evictions and moves, on four cores in the same commands
     MoveResult m[4];

@@ -250,9 +250,11 @@ void StoreCore::recover_kept(const blockhead::ScanResult& found) {
       continue;
     }
     for (const auto& [b, sv] : mine) block_save[b] = sv;
+    uint64_t newest = 0;
+    for (const auto& [b, sv] : mine) newest = std::max(newest, sv);
     const auto off_of = [](uint32_t b) { return (size_t)b * BlockPool::kBlock; };
     Store::Kept k;
-    k.h = r.h, k.saved = r.saved, k.end_pos = r.end_pos, k.factor = r.factor, k.used = r.used, k.conv = r.conv, k.server = r.server;
+    k.h = r.h, k.saved = r.saved, k.end_pos = r.end_pos, k.factor = r.factor, k.used = r.used, k.conv = r.conv, k.server = r.server, k.newest_save = newest;
     const auto image_of = [&](const scanrec::Image& im) {
       if (!im.tail.empty()) {
         std::vector<size_t>& t = k.tails[off_of(im.block)];
@@ -327,6 +329,14 @@ void StoreCore::disk(const std::string& base, size_t bytes, size_t staging, bool
     }
   std::sort(used.begin(), used.end());
   used.erase(std::unique(used.begin(), used.end()), used.end());  // a shared image is named by every session that holds it
+  if (reuse) {  // the stored image results that all four files hold whole; their blocks are in use too (a block taken by a conversation does not belong to them)
+    std::set<uint32_t> taken;
+    for (const size_t o : used) taken.insert((uint32_t)(o / BlockPool::kBlock));
+    recover_results(found, taken);
+    for (const imgres::Entry& e : s.res_found)
+      for (const uint32_t b : e.blocks) used.push_back((size_t)b * BlockPool::kBlock);
+    std::sort(used.begin(), used.end());
+  }
   if (!s.dpool.open(file, used, BlockPool::kHeaderBlocks)) die("state: a kept image is not a block of the file");
   refresh_reserve();
   unlink((base + ".index").c_str()), unlink((base + ".index.new").c_str());  // an index left by an earlier engine; nothing reads it
@@ -399,6 +409,11 @@ void StoreCore::disk(const std::string& base, size_t bytes, size_t staging, bool
       cuts.emplace_back(k.h, cut == INT32_MAX ? cut : std::max(cut, 0));
     }
     s.scan.named = named_blocks.size();
+    for (imgres::Entry& e : s.res_found) {  // the stored image results are ready at once and are as old as their write
+      s.clock = std::max(s.clock, e.used);
+      if (s.res.add(e.key, e.blocks, e.save, e.used)) s.res.set_ready(e.key), ++res_counts.recovered;
+    }
+    s.res_found.clear();
     {
       // The four ranks agree on the counters (one all-gather) and on whether any rank found an image missing. The cut of a conversation is the
       // smallest of the four ranks' cuts (they all hold the same sessions, which the ranks chose together), so a file that lost an image
@@ -1092,6 +1107,19 @@ size_t StoreCore::disk_take(int h, size_t bytes, bool victims) {
         for (const size_t o : d) g(o);
       if (gives) victim = k, oldest = ss.used;
     }
+    // a stored image result is a victim by its use number, as a conversation is: the older of the two goes first (a held one, which is being loaded, is not offered)
+    if (const imgres::Entry* re = s.res.oldest(); re && (victim < 0 || re->used < oldest)) {
+      const size_t before = s.dpool.free_blocks();
+      const imgres::Key rk = re->key;
+      result_free(rk);
+      ++res_counts.dropped_for_room;
+      if (low) {  // freed to keep the reserve, not to find room
+        ++reserve_counts.early_frees, ++early_victims;
+        const size_t gained = s.dpool.free_blocks() - before;
+        early += gained, reserve_counts.early_blocks += gained;
+      }
+      continue;
+    }
     if (victim < 0) {  // no one can be freed, so the reserve itself is taken from, as the whole file is when there is no reserve
       if (!short_) ++reserve_counts.into_reserve;
       return done(take_blocks(bytes));
@@ -1132,6 +1160,176 @@ void StoreCore::img_drop(size_t off) {
   }
   if (g.imager) ghost_group_dissolve(off, UINT32_MAX);
   space_free(off);
+}
+
+// ---- stored image results (img_results.h) ----------------------------------------------------------------------------------------------
+// An entry's blocks go back to the pool and the entry is removed from the table (this is not a conversation's image; nothing names it)
+void StoreCore::result_free(const imgres::Key& key) {
+  Store& s = store_of();
+  std::vector<uint32_t> blocks;
+  const imgres::Entry* e = s.res.find(key);
+  const uint64_t save = e ? e->save : 0;
+  if (!s.res.drop(key, &blocks)) return;
+  if (on_result_free) on_result_free(save);  // before the blocks can be handed on, so a write of the entry that has not started never starts
+  for (const uint32_t b : blocks) s.dpool.give((size_t)b * BlockPool::kBlock);
+  account(s);
+}
+
+// File space for the entry of `key`: one block at a time, as a piece takes one, so the victim rule, the reserve and the order of free blocks are the
+// conversations' own; the oldest use number goes first, whatever it belongs to. A take that finds no block gives back what it took.
+StoreCore::ResultPlan StoreCore::result_begin(const imgres::Key& key) {
+  ResultPlan p;
+  Store& s = store_of();
+  if (!s.has_disk || key.empty() || s.res.find(key)) return ++res_counts.refused, p;
+  const size_t n = imgres::blocks_for(key.rows);
+  if (n == 0 || n > imgres::kMaxBlocks) return ++res_counts.refused, p;
+  std::vector<uint32_t> blocks;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t off = disk_take(-1, BlockPool::kBlock, true);
+    if (off == Pool::kNone) {
+      for (const uint32_t b : blocks) s.dpool.give((size_t)b * BlockPool::kBlock);
+      account(s);
+      return ++res_counts.refused, p;
+    }
+    blocks.push_back((uint32_t)(off / BlockPool::kBlock));
+  }
+  p.save = s.save_next++, p.used = ++s.clock;
+  s.res.add(key, blocks, p.save, p.used);
+  p.blocks = std::move(blocks), p.ok = true;
+  ++res_counts.begun;
+  return p;
+}
+
+void StoreCore::result_ready(const imgres::Key& key) { store_of().res.set_ready(key); }
+
+const imgres::Entry* StoreCore::result_find(const imgres::Key& key) {
+  Store& s = store_of();
+  ++res_counts.lookups;
+  const imgres::Entry* e = s.res.find(key);
+  return e && e->ready ? e : nullptr;
+}
+
+void StoreCore::result_use(const imgres::Key& key) {
+  Store& s = store_of();
+  if (!s.res.find(key)) return;
+  s.res.touch(key, ++s.clock);  // in memory only: nothing is rewritten in the file, so after a crash an entry is as old as its write
+  s.res.pin(key);
+  ++res_counts.hits;
+}
+
+void StoreCore::result_release(const imgres::Key& key, bool ok) {
+  Store& s = store_of();
+  s.res.unpin(key);
+  if (ok) return void(++res_counts.loaded);
+  if (s.res.find(key)) result_free(key), ++res_counts.dropped_bad;
+}
+
+void StoreCore::result_drop(const imgres::Key& key) {
+  Store& s = store_of();
+  if (s.res.find(key)) result_free(key), ++res_counts.dropped_bad;
+}
+
+// At start: recover the entries that this rank's file holds whole (a kImage head, a zone that checks out, every later block from the same save) and that all four files hold:
+// the ranks exchange (digest of the key, save), and an entry stays only if every rank has it. A block taken by a conversation (`taken`) does not belong to an entry.
+void StoreCore::recover_results(const blockhead::ScanResult& found, const std::set<uint32_t>& taken) {
+  Store& s = store_of();
+  s.res_found.clear();
+  if (s.encoder_stale) return;  // the stored rows come from the old encoder, so the entries are not kept and their blocks are free
+  if (!g.results) return;       // stored results are off (identically on every rank), so none is recovered and the blocks are free
+  // after the raise the old heads are still in the file and valid: anything written before the number's first save belongs to another encoder, at every later start too
+  const uint64_t from_save = s.file_header.image_encoder.from_save;
+  struct Cand {
+    imgres::Key key;
+    uint64_t save = 0, used = 0, dig = 0;
+    std::vector<uint32_t> blocks;
+  };
+  std::map<uint64_t, uint32_t> cont;  // maps (save << 8 | index) to block: the result continuations of this rank
+  for (const blockhead::ScanHead& h : found.heads)
+    if (h.kind == blockhead::kContinuation && h.list == imgres::kList && h.rank == (uint32_t)rank && h.index > 0) cont[(h.save << 8) | h.index] = h.block;
+  std::vector<Cand> cands;
+  std::vector<const blockhead::ScanHead*> firsts;
+  for (const blockhead::ScanHead& h : found.heads)
+    if (h.kind == blockhead::kImage && h.list == imgres::kList && h.rank == (uint32_t)rank && h.index == 0 && h.count >= 1 && h.count <= imgres::kMaxBlocks &&
+        h.zone_len == imgres::kZoneLen && !taken.count(h.block) && h.save >= from_save)
+      firsts.push_back(&h);
+  size_t not_whole = 0;
+  for (size_t at = 0; at < firsts.size(); at += 256) {  // the zones are read in batches, since a file of small images has hundreds of thousands
+    const size_t m = std::min<size_t>(256, firsts.size() - at);
+    std::vector<size_t> blocks;
+    for (size_t i = 0; i < m; ++i) blocks.push_back(firsts[at + i]->block);
+    std::vector<std::vector<uint8_t>> zones;
+    std::vector<uint8_t> ok;
+    dev.zone_read(blocks, &zones, &ok);
+    for (size_t i = 0; i < m; ++i) {
+      const blockhead::ScanHead& sh = *firsts[at + i];
+      const BlockHead hd = blockhead::head_of(sh);
+      Cand c;
+      uint32_t nb = 0;
+      bool whole = ok[i] && zones[i].size() >= blockhead::kAfterStampBytes && blockhead::zone_ok(zones[i].data(), hd) &&
+                   imgres::zone_unpack(zones[i].data(), hd.zone_len, &c.key, &nb) && nb == hd.count && c.key.rows == hd.written;
+      c.blocks.push_back(sh.block);
+      for (uint32_t k = 1; whole && k < sh.count; ++k) {
+        const auto it = cont.find((sh.save << 8) | k);
+        const blockhead::ScanHead* ch = it == cont.end() ? nullptr : found.find(it->second);
+        whole = ch && !taken.count(ch->block) && imgres::continues(hd, blockhead::head_of(*ch), k, ch->block);
+        if (whole) c.blocks.push_back(ch->block);
+      }
+      if (!whole) {
+        ++not_whole;
+        continue;
+      }
+      c.save = sh.save, c.used = sh.used, c.dig = imgres::digest(c.key);
+      cands.push_back(std::move(c));
+    }
+  }
+  // one entry per key: the newest write (if a key is written twice, the older write is a pile of blocks that nobody asks for)
+  std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.dig != b.dig ? a.dig < b.dig : a.save > b.save; });
+  std::vector<Cand> uniq;
+  for (Cand& c : cands)
+    if (uniq.empty() || !(uniq.back().key == c.key)) uniq.push_back(std::move(c));
+  cands.clear();
+  // the four ranks' lists of (digest, save), in rounds of at most 65,536 bytes per rank
+  const int ranks = g.has_ring ? 4 : 1;
+  std::vector<std::pair<uint64_t, uint64_t>> theirs[4];
+  {
+    int counts[4] = {(int)uniq.size(), (int)uniq.size(), (int)uniq.size(), (int)uniq.size()};
+    if (ranks > 1) dev.agree_all((int)uniq.size(), kSiteRecoverResults, counts);
+    constexpr size_t kPer = 4096;  // 16 bytes each
+    int most = 0;
+    for (int r = 0; r < ranks; ++r) most = std::max(most, counts[r]);
+    for (size_t at = 0; (int)at < most; at += kPer) {
+      std::vector<uint8_t> mine(kPer * 16, 0), all;
+      for (size_t i = 0; i < kPer && at + i < uniq.size(); ++i) {
+        const uint64_t w[2] = {uniq[at + i].dig, uniq[at + i].save};
+        std::memcpy(mine.data() + 16 * i, w, 16);
+      }
+      if (ranks > 1) dev.gather_bytes(mine.data(), mine.size(), kSiteRecoverResults, &all);
+      for (int r = 0; r < ranks; ++r)
+        for (size_t i = 0; i < kPer && at + i < (size_t)counts[r]; ++i) {
+          uint64_t w[2];
+          if (ranks > 1 && all.size() >= (size_t)(r + 1) * mine.size()) std::memcpy(w, all.data() + (size_t)r * mine.size() + 16 * i, 16);
+          else std::memcpy(w, mine.data() + 16 * i, 16);
+          theirs[r].emplace_back(w[0], w[1]);
+        }
+    }
+    for (int r = 0; r < ranks; ++r) std::sort(theirs[r].begin(), theirs[r].end());
+  }
+  size_t kept = 0;
+  for (Cand& c : uniq) {
+    bool all_have = true;
+    for (int r = 0; r < ranks && all_have; ++r) all_have = std::binary_search(theirs[r].begin(), theirs[r].end(), std::make_pair(c.dig, c.save));
+    if (!all_have) {
+      ++not_whole;
+      continue;
+    }
+    imgres::Entry e;
+    e.key = c.key, e.blocks = std::move(c.blocks), e.save = c.save, e.used = c.used, e.ready = true;
+    s.res_found.push_back(std::move(e));
+    ++kept;
+  }
+  res_counts.not_whole += not_whole;
+  if (rank == 0)
+    std::printf("state: the stored image results the file's blocks give back: %zu entries (%zu candidates here, %zu not whole in all four files)\n", kept, firsts.size(), not_whole);
 }
 
 int64_t StoreCore::answered(const char* name, int64_t computed) {
@@ -1202,7 +1400,7 @@ std::vector<StoreCore::KeptConv> StoreCore::take_kept() {
   std::vector<KeptConv> v;
   for (Store::Kept& k : s.kept) {
     KeptConv c;
-    c.h = k.h, c.saved = k.saved, c.end_pos = k.end_pos, c.conv = k.conv, c.part = std::move(k.server);
+    c.h = k.h, c.saved = k.saved, c.end_pos = k.end_pos, c.conv = k.conv, c.newest_save = k.newest_save, c.part = std::move(k.server);
     v.push_back(std::move(c));
   }
   s.kept.clear(), s.kept.shrink_to_fit();
@@ -1632,6 +1830,10 @@ bool StoreCore::disk_resize(size_t bytes) {
       ++tier_loss.freed_for_room;
       free_session(h);
       s.evicted.push_back(h);
+    }
+    for (const imgres::Key& k : s.res.beyond((uint32_t)(nb / BlockPool::kBlock))) {  // a stored image result with a block that the smaller file does not hold
+      result_free(k);
+      ++res_counts.dropped_cut;
     }
     // nothing is in use at or past the new end now, so its blocks leave the queue and the retire list
     if (!s.dpool.shrink(nb)) die("state: a block at or past the new end of the disk tier is in use");

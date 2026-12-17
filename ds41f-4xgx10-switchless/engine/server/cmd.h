@@ -103,6 +103,10 @@ enum : int32_t {
   // the encoder beside decode's job whose first image is image vit_span of flight vit_key is done (rank 0 saw it): every rank copies its
   // rows from the encoder's output slot into the flight's numbers on the engine's stream (Model::vision_copy)
   kCmdVitCopy = 27,
+  // stored image results: vit_span of flight vit_key (its rows from vit_row0) is read back from the SSD cache as a worker job (kCmdVitLoad), or is
+  // stored under its key once written (kCmdResArm); the imgres::Key follows as the payload (bcast_payload).
+  kCmdVitLoad = 28,
+  kCmdResArm = 29,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfWatch: after queuing the chunk every rank runs the memory watch's reading and
 // joins its one host all-gather while the device computes (run_prefill; rank 0 asks for it when the period has passed: mem_watch.h chunk_ride_due).

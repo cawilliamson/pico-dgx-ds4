@@ -1235,8 +1235,10 @@ int main(int argc, char** argv) {
       if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
       std::random_device rd;  // the file set of a new file: rank 0's number, used in all four files
       const uint64_t drawn = ((uint64_t)rd() << 32 | rd()) | 1;
-      const uint64_t mine[6] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct)};
-      uint64_t all[4][6];
+      const char* results_env = std::getenv("DSGB10_IMAGE_RESULTS");  // rank 0's setting applies to every rank (a DSGB10_ line in rank 0's environment reaches no other rank)
+      const uint64_t mine[7] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), fit, kbytes, ident, drawn, (uint64_t)std::max(0, a.ssd_reserve_pct),
+                                (uint64_t)!(results_env && results_env[0] == '0')};
+      uint64_t all[4][7];
       ring.allgather_host(mine, all, sizeof mine, comm::kCallMain0 + 3);
       model::startrule::Check checks[4];
       for (int r = 0; r < 4; ++r) checks[r] = {all[r][0], all[r][1], all[r][2], all[r][3]};
@@ -1245,8 +1247,10 @@ int main(int argc, char** argv) {
       const uint64_t bytes = decision.bytes;
       if (bytes >= (1ull << 30)) {
         m.state_set_reserve((int)all[0][5]);  // rank 0's setting, so that the four ranks free the same conversations
+        m.state_set_results(all[0][6] != 0);  // and recover the same stored image results, or none
         m.state_disk(disk_base, bytes, 512ull << 20, reuse, all[0][4]);
       }
+      if (all[0][6]) m.results_open();  // the stored image results' file side and writer thread are made now, with the tier, never at a request; none are made when results are off
       std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
                   "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
                   m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,

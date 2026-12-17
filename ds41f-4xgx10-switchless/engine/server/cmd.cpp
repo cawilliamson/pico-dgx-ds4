@@ -1295,6 +1295,14 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       run_limits(ring, c, memlimit::Fe{}, all);
     } else if (c.op == kCmdVitCopy) {
       m.vision_copy(c.vit_key, c.vit_span);
+    } else if (c.op == kCmdVitLoad) {
+      model::imgres::Key rk;
+      bcast_payload(ring, &rk, sizeof rk, rank);
+      m.vision_load(c.vit_key, c.vit_span, c.vit_row0, rk);
+    } else if (c.op == kCmdResArm) {
+      model::imgres::Key rk;
+      bcast_payload(ring, &rk, sizeof rk, rank);
+      m.result_arm(c.vit_key, c.vit_span, rk);
     } else if (c.op == kCmdVitUnit) {
       if (c.n < 2 || c.n > model::Model::kVitUnitMax) die("cmd: an image unit of %d images", c.n);
       std::vector<model::Model::VitUnitImage> u((size_t)c.n);

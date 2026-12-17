@@ -1222,7 +1222,7 @@ the same and the file fits the smallest offer; otherwise every rank makes a new 
 Anything else makes new files, and every rank starts empty:
 - **A new build keeps everything.** Nothing about the program, the weights, the abliteration file or the options decides: only the
   file's layout and the three version numbers in its header (`model/cache_versions.h`). A raised cache-format or model-results number
-  makes new files; a raised image-encoder number drops the conversations that hold images and keeps the text ones (the header is
+  makes new files; a raised image-encoder number drops the conversations that hold images and the stored image results, at that start and every later one (only what was saved before the number was raised), and keeps the text ones (the header is
   then written anew with the build's number). A developer raises a number in the commit that makes the old bytes wrong.
 - **`--cache-wipe`** makes the cache file anew on all four ranks (a new file set) at that start, and says so in one line. It is for
   one start: remove it afterwards, or every start empties the cache.

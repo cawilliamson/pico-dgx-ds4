@@ -19,7 +19,7 @@ namespace comm {
 enum HostCall : uint32_t {
   kCallOther = 0, kCallFrame = 1, kCallPayload = 2, kCallAgree = 3, kCallRide = 4, kCallWatch = 5,
   kCallMain0 = 10,  // main.cpp's start-up calls: 10 + the order they are made in
-  kCallDiskRoom = 22, kCallUnspill = 23, kCallJoin = 24, kCallScan = 25, kCallRecoverCount = 26, kCallRecoverEntries = 27, kCallRecoverMasks = 28,  // the store's agreements (store_core.cpp)
+  kCallDiskRoom = 22, kCallUnspill = 23, kCallJoin = 24, kCallScan = 25, kCallRecoverCount = 26, kCallRecoverEntries = 27, kCallRecoverMasks = 28, kCallRecoverResults = 29,  // the store's agreements (store_core.cpp)
   kCallTenant0 = 30,  // tenant.cu: 30 and 31 the two tenant minimums, 32 the lend's vote
   kCallVit = 40, kCallWindowMin = 50, kCallWindowMax = 51, kCallCopyAgree = 60, kCallGSampleAgree = 61, kCallRowAttnAgree = 62, kCallMixSplitAgree = 63,
   kCallWideAgree = 64,
@@ -43,6 +43,7 @@ inline const char* host_call_name(uint32_t id) {
     case kCallRecoverCount: return "kept conversations: candidates offered";
     case kCallRecoverEntries: return "kept conversations: candidates";
     case kCallRecoverMasks: return "kept conversations: whole in each file";
+    case kCallRecoverResults: return "stored image results: whole in each file";
     case kCallDiskRoom: return "disk tier room";
     case kCallUnspill: return "read-back (unspill)";
     case kCallJoin: return "join";

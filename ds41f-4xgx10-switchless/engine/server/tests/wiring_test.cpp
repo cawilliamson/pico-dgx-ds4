@@ -148,8 +148,8 @@ int main() {
       const std::string tail = vit_cmd.substr(at, 120);
       vit_calls += has(tail, "comm::kCallVit"), off_calls += has(tail, "comm::kCallMain0 + 7");
     }
-    check(calls == 3 && vit_calls == 2 && off_calls == 1,
-          "W7 vit_cmd.cu holds three host all-gathers: the image vote and the unit's vote (kCallVit) and vision_beside_off's (kCallMain0 + 7), so no helper of the start holds a fourth (" +
+    check(calls == 4 && vit_calls == 3 && off_calls == 1,
+          "W7 vit_cmd.cu holds four host all-gathers: the image vote, the unit's vote and a stored image's load vote (kCallVit) and vision_beside_off's (kCallMain0 + 7), so no helper of the start holds a fifth (" +
               std::to_string(calls) + " found)");
   }
   {  // W8

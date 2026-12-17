@@ -299,6 +299,8 @@ pub struct Encoded {
     pub pixels: bool,
     /// The part is the spans and the grids only (FLAG_PIXELS_PULL): the engine pulls each image (`PulledImages`).
     pub pull: bool,
+    /// The part ends with each image's key (FLAG_IMAGE_KEYS): the engine may keep and read back the images' rows (`pull_part`).
+    pub keys: bool,
 }
 
 /// A loopback encoder RPC whose answer is its JSON header: video expansion (video.rs), which returns
@@ -416,7 +418,7 @@ pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: 
         Ok::<_, String>((rows, hashes, data))
     };
     let (rows, hashes, data) = tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: false, pull: false })
+    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: false, pull: false, keys: false })
 }
 
 /// One image of the media worker's reply, from its frame's JSON `{"ok": true, "image": {rows, hash, grid, bytes, ...}}`: its span rows,
@@ -540,7 +542,7 @@ pub async fn encode_pixels_counted(addr: &str, records: &[Value], timeout: Durat
         }
     }
     let (rows, hashes, data) = r?;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: true, pull: false })
+    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3, pixels: true, pull: false, keys: false })
 }
 
 // ------------------------------------------------------------------ pulled images: an engine of protocol version 8
@@ -1286,6 +1288,9 @@ pub struct Planned {
     pub raw_len: Option<usize>,
     /// protocol 9: its pixel call's charge (charge.rs, from its header); 0 with no lease
     pub pixel_charge: u64,
+    /// The SHA-256 of the image's bytes (an image at detail low: of the bytes and the detail's mark), as the worker made it, and whether it is at
+    /// detail low: the image's key for the engine's stored results (protocol 10). None means a worker that did not say.
+    pub sha: Option<([u8; 32], bool)>,
 }
 
 /// How long a worker that gave no answer is tried last (`Workers`).
@@ -1420,7 +1425,7 @@ async fn plan_for(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<Valu
     if !data.is_empty() && data.len() != bytes {
         return Err("image encoder: the fetched bytes do not match the plan".into());
     }
-    Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: (!data.is_empty()).then_some(data), raw_len: raw_n, pixel_charge: 0 })
+    Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: (!data.is_empty()).then_some(data), raw_len: raw_n, pixel_charge: 0, sha: sha_of(i) })
 }
 
 /// `plan_for` under the request's lease: an inline image's first look is charged by its header (charge.rs)
@@ -1524,7 +1529,7 @@ async fn plan_leased(workers: &Workers, load: &Load, recs: &std::sync::Arc<Vec<V
         let num = |k: &str| im.get(k).and_then(Value::as_u64).ok_or_else(|| format!("image encoder: no {k} in its plan"));
         let (bytes, width, height) = (num("bytes")? as usize, num("width")?, num("height")?);
         let url_raw = fetched.is_some();
-        return Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: fetched, raw_len: if url_raw { None } else { raw_n }, pixel_charge: c.pixel });
+        return Ok(Planned { rows, hash, grid, bytes, width, height, url_bytes: fetched, raw_len: if url_raw { None } else { raw_n }, pixel_charge: c.pixel, sha: sha_of(im) });
     }
     Err("cannot read the image: its charge does not fit its lease (a charge bug)".into())
 }
@@ -1595,12 +1600,36 @@ pub async fn plan_images_under(workers: &std::sync::Arc<Workers>, records: &std:
     Ok(out)
 }
 
+/// A plan's full SHA-256 (64 hex digits, "sha") and its detail ("low"), as the worker made them
+fn sha_of(image: &Value) -> Option<([u8; 32], bool)> {
+    let hex = image.get("sha")?.as_str()?;
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (k, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).ok()?;
+    }
+    Some((out, image.get("low").and_then(Value::as_bool).unwrap_or(false)))
+}
+
 /// The SUBMIT's image part of a pulled request (FLAG_PIXELS | FLAG_PIXELS_PULL): room for the span table (`payload` writes it), then
 /// the grids (u16 n_h, u16 n_w each) padded to 8 bytes; no pixels. The hashes carry `ENGINE_ENCODER_KIND`, as `encode_pixels`'s do.
-pub fn pull_part(planned: &[Planned]) -> Encoded {
+/// `keys` (the connection speaks `VERSION_KEYS`) and every image has its SHA-256: each image's key follows the grids (FLAG_IMAGE_KEYS), 40 bytes:
+/// the SHA-256, the detail (u32, 1 at low), a zero u32. The engine keeps the encoder's rows of an image under it, and reads them back for the same image.
+pub fn pull_part(planned: &[Planned], keys: bool) -> Encoded {
     let n = planned.len();
+    let keyed = keys && !planned.is_empty() && planned.iter().all(|p| p.sha.is_some());
     let grid_at = span_table_len(n);
-    let mut data = vec![0u8; grid_at + pad8(4 * n)];
+    let mut data = vec![0u8; grid_at + pad8(4 * n) + if keyed { 40 * n } else { 0 }];
+    if keyed {
+        let at = grid_at + pad8(4 * n);
+        for (i, p) in planned.iter().enumerate() {
+            let (sha, low) = p.sha.unwrap_or_default();
+            data[at + 40 * i..at + 40 * i + 32].copy_from_slice(&sha);
+            data[at + 40 * i + 32..at + 40 * i + 36].copy_from_slice(&(low as u32).to_le_bytes());
+        }
+    }
     for (i, p) in planned.iter().enumerate() {
         data[grid_at + 4 * i..grid_at + 4 * i + 2].copy_from_slice(&p.grid.0.to_le_bytes());
         data[grid_at + 4 * i + 2..grid_at + 4 * i + 4].copy_from_slice(&p.grid.1.to_le_bytes());
@@ -1612,6 +1641,7 @@ pub fn pull_part(planned: &[Planned]) -> Encoded {
         ms: 0.0,
         pixels: true,
         pull: true,
+        keys: keyed,
     }
 }
 
@@ -2939,7 +2969,7 @@ pub(crate) mod tests {
             let data = if http { rec["url"].as_str().unwrap().as_bytes().to_vec() } else { Vec::new() };
             // the bytes a plan reports are the file's (`bytes` in the record); a fetched URL's are what came, here the URL's own text
             let b = if http { data.len() as u64 } else { bytes };
-            (json!({"ok": true, "image": {"rows": rows, "hash": hash, "grid": [nh, nw, nh.div_ceil(3), nw.div_ceil(3)], "bytes": b, "width": w, "height": h, "ms": 1.0}}), data)
+            (json!({"ok": true, "image": {"rows": rows, "hash": hash, "sha": format!("{hash:064x}"), "grid": [nh, nw, nh.div_ceil(3), nw.div_ceil(3)], "bytes": b, "width": w, "height": h, "ms": 1.0}}), data)
         } else {
             let px = vec![tag as u8; PATCH_BYTES * (nh * nw) as usize];
             (json!({"ok": true, "image": {"rows": rows, "hash": hash, "grid": [nh, nw, nh.div_ceil(3), nw.div_ceil(3)], "bytes": bytes, "ms": 1.0}}), px)
@@ -3101,7 +3131,7 @@ pub(crate) mod tests {
     async fn the_pulled_part_is_spans_and_grids_only() {
         let (a, _) = fake_worker(false).await;
         let p = plan_images(&workers(&[&a]), &std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 2), pimg(544, 544, 1000, 3)]), PT, 614_400, None).await.unwrap();
-        let e = pull_part(&p);
+        let e = pull_part(&p, false);
         assert!(e.pixels && e.pull);
         assert_eq!(e.data.len(), 4 + 16 * 3 + 16, "the span table's room, three grids padded to 16, nothing more");
         assert_eq!(&e.data[52..64], &[39, 0, 39, 0, 39, 0, 39, 0, 39, 0, 39, 0]);
@@ -3109,6 +3139,33 @@ pub(crate) mod tests {
         let part = payload(&[10, 300, 600], e);
         assert_eq!(u32::from_le_bytes(part[..4].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(part[4 + 16..4 + 20].try_into().unwrap()), 300);
+    }
+
+    /// Protocol 10: each image's key follows the grids; without that version, or when a worker supplied no SHA-256, no key is sent (protocol 9's part).
+    #[tokio::test]
+    async fn the_pulled_part_names_each_image_by_key_when_the_engine_takes_them() {
+        let (a, _) = fake_worker(false).await;
+        let p = plan_images(&workers(&[&a]), &std::sync::Arc::new(vec![pimg(544, 544, 1000, 1), pimg(544, 544, 1000, 2), pimg(544, 544, 1000, 3)]), PT, 614_400, None).await.unwrap();
+        assert!(p.iter().all(|x| x.sha.is_some()), "the worker's plan says each image's SHA-256");
+        let plain = pull_part(&p, false);
+        assert!(!plain.keys && plain.data.len() == 4 + 16 * 3 + 16, "no version 10: no keys");
+        let e = pull_part(&p, true);
+        assert!(e.keys && e.pull && e.pixels);
+        assert_eq!(e.data.len(), 4 + 16 * 3 + 16 + 40 * 3, "the keys, 40 bytes an image, after the grids");
+        let at = 4 + 16 * 3 + 16;
+        for (i, tag) in [0x5001u64, 0x5002, 0x5003].iter().enumerate() {
+            let k = &e.data[at + 40 * i..at + 40 * (i + 1)];
+            assert_eq!(&k[..30], &[0u8; 30][..]);
+            assert_eq!(&k[30..32], &(*tag as u16).to_be_bytes(), "the SHA-256 whole, as the worker said it");
+            assert_eq!(&k[32..40], &[0u8; 8], "original detail, reserved zero");
+        }
+        let mut q = p.clone();
+        q[1].sha = None;
+        assert!(!pull_part(&q, true).keys, "one image without its SHA-256: no keys for the request");
+        q = p.clone();
+        q[2].sha = q[2].sha.map(|(h, _)| (h, true));
+        let low = pull_part(&q, true);
+        assert_eq!(u32::from_le_bytes(low.data[at + 80 + 32..at + 80 + 36].try_into().unwrap()), 1, "an image at detail low says so");
     }
 
     /// PIXELS: each image from a worker, checked against its plan (grid and hash); a URL image's bytes are the ones PLAN fetched, sent

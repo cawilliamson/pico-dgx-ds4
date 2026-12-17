@@ -62,6 +62,7 @@ struct StoreGeom {
   // The disk tier keeps this share of its blocks free (percent, and at least `reserve_floor` blocks): a take that would leave fewer first frees the least recently used conversation, so a block
   // freed is not written over soon. It is the same on every rank (the first rank's value). 0 means none.
   int reserve_pct = 0, reserve_floor = 0;
+  bool results = true;                    // stored image results are kept (DSGB10_IMAGE_RESULTS; rank 0's setting applies to every rank): when off, a start recovers no entry and no file side is opened
   bool end_own = false;                   // with the imager: the end bookmark's take may send the conversation's own window bookmarks to their images
                                           // (a store with nothing else to give). A trace recorded before the setting replays without it
 };

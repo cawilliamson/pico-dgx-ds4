@@ -279,6 +279,19 @@ void SpillFile::start_sync(int ms, size_t bytes) {
   sync_th_ = std::thread([this] { syncer(); });
 }
 
+void SpillFile::note_written(size_t bytes) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (sync_ms_ <= 0) return;
+  if (unsynced_bytes_ == 0 && first_unsynced_s_ == 0) first_unsynced_s_ = now_s();
+  unsynced_bytes_ += bytes;
+  if (sync_bytes_ && unsynced_bytes_ >= sync_bytes_) sync_cv_.notify_one();
+}
+
+void SpillFile::set_gate(std::shared_ptr<WriteGate> gate) {
+  std::lock_guard<std::mutex> l(mu_);
+  gate_ = std::move(gate);
+}
+
 void SpillFile::raise_header(const model::fileheader::FileHeader& h) {
   std::string why;
   if (!diskfile::write_header(fd_, h, &why)) die("spill: %s: %s", path_.c_str(), why.c_str());
@@ -381,6 +394,7 @@ void SpillFile::writer() {
       std::shared_ptr<const blockhead::ZoneFill> fill;
     };
     std::vector<Zone> fills;  // the zones of the run's blocks
+    std::shared_ptr<WriteGate> gate;
     {
       std::unique_lock<std::mutex> l(mu_);
       cv_.wait(l, [&] { return stop_ || !q_.empty(); });
@@ -397,6 +411,7 @@ void SpillFile::writer() {
         if (q_[k].fill) fills.push_back({q_[k].at, q_[k].off, q_[k].fill});
       j = q_[run - 1];  // the run's last job: its seq is the one done, and the flush's log and events are its when it is the flush's last
       j.at = first.at, j.off = first.off, j.n = bytes;
+      gate = gate_;
     }
     if (j.ev != waited) {
       CUDA_CHECK(cudaEventSynchronize(j.ev));  // the blocks are in staging (copied there, or made there by the stream's kernels)
@@ -408,6 +423,7 @@ void SpillFile::writer() {
     for (const Zone& z : fills)
       if (!blockhead::fill_zone(stage_ + z.at + blockhead::kHeadOff, *z.fill, wall, (uint32_t)(z.off / blockhead::kBlockBytes)))
         die("spill: the zone of the block at staging %zu does not fit its pages", z.at);
+    if (gate) gate->wait_clear(j.off, j.n);  // waits until a stored result's write on these bytes (its entry was dropped and the blocks handed on) has ended
     io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
     if (!direct_) {
       fdatasync(fd_);

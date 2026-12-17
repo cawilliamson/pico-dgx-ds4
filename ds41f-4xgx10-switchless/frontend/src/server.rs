@@ -2066,7 +2066,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         let planned = crate::vision::plan_images_under(&app.workers, &p.images, PLAN_CALL_TIMEOUT, caps.max_image_rows, p.image_held.as_ref(), lease.as_ref())
             .await
             .map_err(answer)?;
-        let mut enc = crate::vision::pull_part(&planned);
+        let mut enc = crate::vision::pull_part(&planned, app.engine.speaks_keys());
         enc.ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut src = crate::vision::PulledImages::new(app.workers.clone(), p.images.clone(), planned, PIXELS_CALL_TIMEOUT).with_memory(app.image_mem.clone());
         if let Some(l) = &lease {
@@ -2134,6 +2134,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         flags: FLAG_KEEP
             | if enc.pixels { crate::protocol::FLAG_PIXELS } else { crate::protocol::FLAG_IMAGES }
             | if enc.pull { crate::protocol::FLAG_PIXELS_PULL } else { 0 }
+            | if enc.keys { crate::protocol::FLAG_IMAGE_KEYS } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
             | if ablit { FLAG_ABLIT } else { 0 },

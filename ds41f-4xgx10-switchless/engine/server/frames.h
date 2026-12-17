@@ -23,12 +23,14 @@ namespace frames {
 // The versions the engine accepts at HELLO
 inline bool version_ok(uint32_t v) {
   return v == fe::kVersion || v == fe::kVersionPrefix || v == fe::kVersionWait || v == fe::kVersionRefuse || v == fe::kVersionPull ||
-         v == fe::kVersionLease;
+         v == fe::kVersionLease || v == fe::kVersionKeys;
 }
 // Whether a connection of version `v` sends kFlagPrefix and gets the DoneTail
-inline bool has_prefix(uint32_t v) { return v >= fe::kVersionPrefix && v <= fe::kVersionLease; }
+inline bool has_prefix(uint32_t v) { return v >= fe::kVersionPrefix && v <= fe::kVersionKeys; }
 // Whether a connection of version `v` pulls pixels: it may send kFlagPixelsPull and kPixels, and it is sent kCaps and kPull
-inline bool has_pull(uint32_t v) { return v == fe::kVersionPull || v == fe::kVersionLease; }
+inline bool has_pull(uint32_t v) { return v == fe::kVersionPull || v == fe::kVersionLease || v == fe::kVersionKeys; }
+// Whether a connection of version `v` names its images by key (kFlagImageKeys): protocol 10
+inline bool has_keys(uint32_t v) { return v == fe::kVersionKeys; }
 
 // The DONE reason a connection of version `ver` reads for `reason`: kRefused, kTooLong and kUnavailable are kError to a connection older
 // than kVersionRefuse (it knows no other end of a request the engine will not run); every other reason is itself.
@@ -58,6 +60,7 @@ inline bool parse_submit_head(const char* p, size_t n, uint32_t ver, fe::SubmitH
 #ifndef PICO_OLD_RULES
   if ((h->flags & fe::kFlagImages) && (h->flags & fe::kFlagPixels)) return false;
   if ((h->flags & fe::kFlagPixelsPull) && (!(h->flags & fe::kFlagPixels) || !has_pull(ver))) return false;
+  if ((h->flags & fe::kFlagImageKeys) && (!(h->flags & fe::kFlagPixelsPull) || !has_keys(ver))) return false;
   if (!(h->flags & (fe::kFlagImages | fe::kFlagPixels)) ? n != *base : n < *base + 4) return false;
 #else
   if (h->flags & fe::kFlagPixelsPull) return false;  // without the rule: the flag is not known
@@ -151,7 +154,7 @@ inline bool parse_pixels_head(const char* p, size_t n, uint32_t ver, fe::PixelsH
 
 // Whether a connection of version `v` holds image memory by leases: it may send kStage and kPixelsGone, and it is sent kStaged, kWait
 // kWaitLease and the longer Caps. An engine of version 9 refuses every image request of an older connection.
-inline bool has_lease(uint32_t v) { return v == fe::kVersionLease; }
+inline bool has_lease(uint32_t v) { return v == fe::kVersionLease || v == fe::kVersionKeys; }
 // The lease fields of Caps (kVersionLease)
 struct LeaseCaps {
   uint64_t lease_max_bytes = 0, lease_unit_bytes = 0, pull_window_bytes = 0, text_frame_max_bytes = 0;

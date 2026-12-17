@@ -414,6 +414,7 @@ Each Spark's `~/dsgb10/media.env` holds `MEDIA_HOST` and `MEDIA_ALLOW` (where it
 | `DSGB10_FRONT_ARGS` | none | More front-end arguments. |
 | `DSGB10_KEY_FILE` | | The API key file. |
 | `DSGB10_ADDR`, `DSGB10_PORT` | 127.0.0.1, 18893 | The front-end's addresses (never 0.0.0.0) and port. |
+| `DSGB10_IMAGE_RESULTS` | on | `0`: no image's rows are stored in the SSD cache or read back from it, nothing is opened or started for them and a start recovers none (rank 0's value is every rank's; a test control; docs/vision.md "Stored image results"). |
 | `DSGB10_HOLD_S` | 600 | The front-end's `--hold-s`. |
 | `DSGB10_YIELD_IDLE_S` | 600 | Lend the ring to a waiting test job after this long without a request. |
 | `MIN_AVAIL_GIB` | 100 | As in `pico.env`. |

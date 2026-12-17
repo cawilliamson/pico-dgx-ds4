@@ -2,7 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::dashboard::{ReqLive, ReqMeta, Telemetry};
-use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
+use crate::protocol::{pixels_head, read_frame, Caps, Done, DoneReason, Frame, HelloEngine, Stage, Staged, Submit, Tokens, STAGED_CLOSED, STAGED_GRANTED, STAGED_READ_ENDED, STAGED_REFUSED, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE, VERSION_WAIT, CAPS_HELD_FOLLOWS, HELLO_DROPPED};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -110,8 +110,12 @@ struct Inner {
     /// Whether the next connection says `VERSION_PULL`, tried before `VERSION_REFUSE` on the same terms: an engine that closes at it is
     /// asked again with version 7 (if `allow_prefix`).
     try_pull: AtomicBool,
+    /// Whether the next connection says `VERSION_KEYS`, tried before `VERSION_LEASE` on the same terms.
+    try_keys: AtomicBool,
     /// Whether the next connection says `VERSION_LEASE`, tried before `VERSION_PULL` on the same terms.
     try_lease: AtomicBool,
+    /// The open connection speaks `VERSION_KEYS`: a pulling request names its images by key.
+    keys: AtomicBool,
     /// The open connection speaks `VERSION_LEASE`.
     lease: AtomicBool,
     /// The engine's CAPS on a connection of `VERSION_PULL` (None: another version, or none open).
@@ -182,7 +186,9 @@ impl EngineClient {
             try_wait: AtomicBool::new(prefix),
             try_refuse: AtomicBool::new(prefix),
             try_pull: AtomicBool::new(prefix),
+            try_keys: AtomicBool::new(prefix),
             try_lease: AtomicBool::new(prefix),
+            keys: AtomicBool::new(false),
             lease: AtomicBool::new(false),
             caps: Mutex::new(None),
             held: Mutex::new(None),
@@ -302,6 +308,12 @@ impl EngineClient {
     /// Settings to rank 0; false when no engine is connected (the frame went nowhere).
     pub fn configure(&self, c: crate::protocol::ConfigFrame) -> bool {
         self.send(Frame::Config(c))
+    }
+
+    /// Whether the connection speaks `VERSION_KEYS`: a pulling request names each image by the SHA-256 of its bytes, and the engine may read back
+    /// what it stored for the same image.
+    pub fn speaks_keys(&self) -> bool {
+        self.inner.keys.load(Ordering::Relaxed) && self.inner.info.borrow().is_some()
     }
 
     /// Whether the connection speaks `VERSION_LEASE` (and sent its CAPS): image requests then run under a lease.
@@ -431,6 +443,7 @@ async fn run(inner: Arc<Inner>) {
                 *inner.caps.lock().unwrap() = None;
                 *inner.held.lock().unwrap() = None;
                 inner.lease.store(false, Ordering::Relaxed);
+                inner.keys.store(false, Ordering::Relaxed);
                 inner.telemetry.connected(false);
                 let pending = {
                     let mut c = inner.conn.lock().unwrap();
@@ -469,6 +482,7 @@ async fn run(inner: Arc<Inner>) {
                 inner.try_wait.store(inner.allow_prefix, Ordering::Relaxed);
                 inner.try_refuse.store(inner.allow_prefix, Ordering::Relaxed);
                 inner.try_pull.store(inner.allow_prefix, Ordering::Relaxed);
+                inner.try_keys.store(inner.allow_prefix, Ordering::Relaxed);
                 inner.try_lease.store(inner.allow_prefix, Ordering::Relaxed);
                 if !logged_down {
                     eprintln!("engine: cannot connect to {}: {e}; retrying", inner.path.display());
@@ -485,6 +499,8 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     let (mut rd, mut wr) = stream.into_split();
     let say = if !inner.try_prefix.load(Ordering::Relaxed) {
         VERSION
+    } else if inner.try_keys.load(Ordering::Relaxed) {
+        VERSION_KEYS
     } else if inner.try_lease.load(Ordering::Relaxed) {
         VERSION_LEASE
     } else if inner.try_pull.load(Ordering::Relaxed) {
@@ -506,7 +522,7 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         Frame::HelloEngine(h) => h,
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
-    if !(greeting.version == VERSION || (VERSION_PREFIX..=VERSION_LEASE).contains(&greeting.version)) {
+    if !(greeting.version == VERSION || (VERSION_PREFIX..=VERSION_KEYS).contains(&greeting.version)) {
         return Err(format!("engine speaks protocol version {}, we speak {VERSION}", greeting.version));
     }
     eprintln!(
@@ -615,6 +631,10 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 if say >= VERSION_LEASE {
                     eprintln!("engine: version {say}: each image request runs under a lease of its image memory (at most {} MiB)", c.lease_max_bytes >> 20);
                     inner.lease.store(true, Ordering::Relaxed);
+                }
+                if say >= VERSION_KEYS {
+                    eprintln!("engine: version {say}: each image is named by the SHA-256 of its bytes: the engine keeps its rows in the SSD cache and reads them back for the same image");
+                    inner.keys.store(true, Ordering::Relaxed);
                 }
                 *inner.caps.lock().unwrap() = Some(c);
                 if let Some(h) = before_caps.take() {
@@ -797,7 +817,9 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     reconciler.abort();
     if say >= VERSION_PREFIX && !got_second {
         // an engine that closes at the version it does not know: the next connection says the next older one
-        if say == VERSION_LEASE {
+        if say == VERSION_KEYS {
+            inner.try_keys.store(false, Ordering::Relaxed);
+        } else if say == VERSION_LEASE {
             inner.try_lease.store(false, Ordering::Relaxed);
         } else if say == VERSION_PULL {
             inner.try_pull.store(false, Ordering::Relaxed);

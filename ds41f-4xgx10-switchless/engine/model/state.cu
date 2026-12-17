@@ -120,7 +120,7 @@ std::shared_ptr<const blockhead::ZoneFill> zone_for(const BlockHead& head, bool 
 
 static_assert(kSiteDiskRoom == comm::kCallDiskRoom && kSiteUnspill == comm::kCallUnspill &&
                   kSiteJoin == comm::kCallJoin && kSiteScan == comm::kCallScan && kSiteRecoverCount == comm::kCallRecoverCount &&
-                  kSiteRecoverEntries == comm::kCallRecoverEntries && kSiteRecoverMasks == comm::kCallRecoverMasks, "the store's sites are the host all-gather's ids");
+                  kSiteRecoverEntries == comm::kCallRecoverEntries && kSiteRecoverMasks == comm::kCallRecoverMasks && kSiteRecoverResults == comm::kCallRecoverResults, "the store's sites are the host all-gather's ids");
 
 class EngineDev : public StoreDev {
  public:
@@ -1023,12 +1023,13 @@ uint64_t Model::state_version() const { return d_->core->version(); }
 bool Model::state_reused() const { return d_->core->reused(); }
 std::vector<Model::KeptConv> Model::state_take_kept() {
   std::vector<Model::KeptConv> v;
-  for (StoreCore::KeptConv& c : d_->core->take_kept()) v.push_back({c.h, c.saved, c.end_pos, c.conv, std::move(c.part)});
+  for (StoreCore::KeptConv& c : d_->core->take_kept()) v.push_back({c.h, c.saved, c.end_pos, c.conv, c.newest_save, std::move(c.part)});
   return v;
 }
 bool Model::state_read_ids(int h, size_t n, std::vector<int32_t>* out, std::string* why) { return d_->core->read_ids(h, n, out, why); }
 bool Model::state_ids_on_disk(int h, size_t n) const { return d_->core->ids_on_disk(h, n); }
 bool Model::state_encoder_stale() const { return d_->core->encoder_stale(); }
+uint64_t Model::state_image_from_save() const { return d_->core->image_from_save(); }
 std::vector<int> Model::state_sessions() const { return d_->core->sessions(); }
 uint64_t Model::state_next_handle() const { return d_->core->next_handle(); }
 size_t Model::state_disk_capacity() const { return d_->core->disk_capacity(); }
@@ -1109,6 +1110,15 @@ void Model::state_set_zone_sources(ZoneIds ids, ZoneServer server) {
   d.ids_src = std::move(ids), d.server_src = std::move(server);
 }
 void Model::state_set_reserve(int pct) { d_->core->g.reserve_pct = pct; }
+void Model::state_set_results(bool on) { d_->core->g.results = on; }
+void Model::Impl::file_note_written(size_t bytes) {
+  EngineDev& d = static_cast<EngineDev&>(*store_dev);
+  if (d.file) d.file->note_written(bytes);
+}
+void Model::Impl::file_set_gate(std::shared_ptr<WriteGate> gate) {
+  EngineDev& d = static_cast<EngineDev&>(*store_dev);
+  if (d.file) d.file->set_gate(std::move(gate));
+}
 Model::ReserveCounts Model::reserve_counts() const {
   const StoreCore::ReserveCounts& c = d_->core->reserve_counts;
   return {c.takes, c.early_frees, c.early_blocks, c.into_reserve, c.ns, c.ns_max};

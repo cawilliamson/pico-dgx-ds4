@@ -29,6 +29,7 @@
 
 #include "model/block_head.h"
 #include "model/store_core.h"
+#include "model/write_gate.h"
 
 namespace model::detail {
 
@@ -73,6 +74,11 @@ class SpillFile {
   // when `bytes` (0 means no bound) have been written since. It holds no lock while it syncs, so the writer, the stream and every caller go on; a write that lands during a sync waits
   // for the next. It is stopped, with its last sync finished, before the file is closed.
   void start_sync(int ms, size_t bytes);
+  // Counts bytes written to this file by another thread on a descriptor of its own (the stored image results'): they are counted in the sync thread's account as the writer's own are,
+  // with the wake-up when the bound is reached. A call takes the lock for the counters only.
+  void note_written(size_t bytes);
+  // The gate shared with that thread (write_gate.h): the writer waits at it, before each write, until no result write is on its bytes. It must be set before the first write that matters.
+  void set_gate(std::shared_ptr<WriteGate> gate);
   // What the syncs have done since the thread started, and how long the oldest write that is not yet synced has waited (0 means none waits)
   struct SyncStats {
     uint64_t syncs = 0, ns_sum = 0, ns_max = 0, bytes_sum = 0, bytes_max = 0;  // syncs made, their time (sum, longest), the bytes written before each (sum, most)
@@ -169,6 +175,7 @@ class SpillFile {
   std::condition_variable sync_cv_;
   int sync_ms_ = 0;
   size_t sync_bytes_ = 0, unsynced_bytes_ = 0;
+  std::shared_ptr<WriteGate> gate_;  // under mu_
   uint64_t synced_ = 0;
   double first_unsynced_s_ = 0;
   SyncStats sync_stats_;

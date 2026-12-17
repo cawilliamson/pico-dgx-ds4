@@ -1228,13 +1228,18 @@ def is_url(record):
     return isinstance(url, str) and url.startswith(("http://", "https://"))
 
 
-def digest_of(raw, low=False):
-    """The image's hash: its bytes', and at `detail: low` the detail's too (low and original of the same bytes are different images:
-    their rows differ, and a conversation must not reuse one for the other)."""
+def digest_full(raw, low=False):
+    """The image's SHA-256: its bytes', and at `detail: low` the detail's mark too (low and original of the same bytes are different images:
+    their rows differ, and neither a conversation nor the engine's stored results may take one for the other)."""
     h = hashlib.sha256(raw)
     if low:
         h.update(b"\0detail=low")
-    return int.from_bytes(h.digest()[:8], "little")
+    return h.digest()
+
+
+def digest_of(raw, low=False):
+    """The first 64 bits of the image's SHA-256 (digest_full): enough inside one conversation."""
+    return int.from_bytes(digest_full(raw, low)[:8], "little")
 
 
 def plan_call(req, raw=None):
@@ -1253,7 +1258,9 @@ def plan_call(req, raw=None):
     rows, grid = grid_of(*(low_size(width, height) if low else (width, height)))
     ms = 1e3 * (time.time() - t0)
     log(f"plan {fmt} {width}x{height}{' low' if low else ''} {len(raw)} B -> {grid[2]}x{grid[3]} tokens ({rows} rows) in {ms:.0f} ms")
-    hdr = {"rows": rows, "hash": digest_of(raw, low), "grid": grid, "bytes": len(raw), "width": width, "height": height, "ms": round(ms, 1)}
+    full = digest_full(raw, low)
+    hdr = {"rows": rows, "hash": int.from_bytes(full[:8], "little"), "sha": full.hex(), "low": low, "grid": grid, "bytes": len(raw), "width": width,
+           "height": height, "ms": round(ms, 1)}
     return hdr, raw if is_url(record) else b""
 
 

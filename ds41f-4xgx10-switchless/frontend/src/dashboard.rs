@@ -999,6 +999,7 @@ pub fn memory_json(s: &EngineStats) -> Value {
            "engram_cache_bytes": s.engram_cache_bytes, "mem_avail_bytes": s.mem_avail_bytes.to_vec(),
            "owed_groups": s.lent_owed_groups, "tenant_groups": s.tenant_groups.to_vec(), "tenant_models_groups": s.tenant_models_groups,
            "number_bytes": s.number_bytes, "group_numbers": GROUP_NUMBERS, "ranks": s.ranks,
+           "images_from_cache": s.image_results_loaded_total,
            "leases_open": s.leases_open, "lease_bytes": s.lease_bytes, "lease_asks_waiting": s.lease_asks_waiting, "lease_groups": s.lease_groups,
            "ssd_copies": {"at_ends": s.rest_copies_total, "at_ends_units": s.rest_copy_units_total, "at_ends_us": s.rest_copy_us_total, "at_ends_max_us": s.rest_copy_max_us,
                           "for_takes": s.take_copies_total, "for_takes_units": s.take_copy_units_total, "for_takes_us": s.take_copy_us_total, "for_takes_max_us": s.take_copy_max_us}})
@@ -1809,6 +1810,15 @@ mod tests {
         assert_eq!((m["ssd_copies"]["at_ends"].as_u64(), m["ssd_copies"]["at_ends_units"].as_u64(), m["ssd_copies"]["at_ends_us"].as_u64(), m["ssd_copies"]["at_ends_max_us"].as_u64()),
                    (Some(126), Some(127), Some(128), Some(129)), "the SSD copies at requests' ends: fields 125-128");
         assert_eq!((m["ssd_copies"]["for_takes"].as_u64(), m["ssd_copies"]["for_takes_max_us"].as_u64()), (Some(130), Some(133)), "and for consumers that were short: fields 129-132");
+        assert_eq!(m["images_from_cache"].as_u64(), Some(0), "an engine that does not say it has read none back");
+        let mut b = Vec::new();
+        b.extend(2u32.to_le_bytes());
+        b.extend(141u32.to_le_bytes());
+        for i in 0..141u64 {
+            b.extend((i + 1).to_le_bytes());
+        }
+        let crate::protocol::Frame::Stats(s) = crate::protocol::Frame::decode(crate::protocol::T_STATS, &b, |_| 0).unwrap() else { panic!("a STATS frame") };
+        assert_eq!(memory_json(&s)["images_from_cache"].as_u64(), Some(141), "the images read back from the SSD cache, the tile's tip: the last field");
     }
 
     #[test]

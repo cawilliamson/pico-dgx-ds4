@@ -159,6 +159,7 @@ Fixed	prefill buffers	model/prefill.cu	Model::Impl::prefill_alloc	1	dalloc<float
 Fixed	prefill buffers	model/prefill.cu	Model::Impl::prefill_alloc	2	dalloc<float>((size_t)kMix * kHcDim)
 Fixed	prefill buffers	model/prefill.cu	feat_hidden	1	dalloc<uint16_t>((size_t)p.rs->Q * kFeatRow)
 Fixed	prefill buffers	model/prefill.cu	feat_hidden	1	dalloc<uint16_t>((size_t)kRanks * p.rs->Q * kFeatRow)
+Side	stored image results' file buffer (one block, freed at once)	model/result_io.h	Aligned	1	posix_memalign(&q, 4096, bh::kBlockBytes)
 Store regions	tenant 4, the prefill's lent row buffers (device and pinned host memory, whole groups)	model/rows_lend.cu	d	1	cudaMalloc(&p, n * sizeof(T))
 Store regions	tenant 4, the prefill's lent row buffers (device and pinned host memory, whole groups)	model/rows_lend.cu	h	1	cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocMapped)
 Fixed	draft module buffers and graphs	model/spec.cu	RingComm	1	dalloc<uint32_t>(kBlock / 4)

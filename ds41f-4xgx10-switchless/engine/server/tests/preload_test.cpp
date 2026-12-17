@@ -503,7 +503,7 @@ int main() {
     const std::string cp = body_of(cmd, "void Model::Impl::vit_copy(int key, int span) {");
     check(cp.find("cudaMemcpyAsync(") != std::string::npos && cp.find("img_row(") != std::string::npos && cp.find("out_ev[") != std::string::npos,
           "vit_copy: the job's rows from its slot into the store on the engine's stream, the slot's event recorded");
-    check(sv.find("kCmdVitCopy") != std::string::npos && body_of(sv, "  int beside_settle(Flight& f, bool wait) {").find("kCmdVitCopy") != std::string::npos,
+    check(sv.find("kCmdVitCopy") != std::string::npos && body_of(sv, "  int beside_settle(Flight& f, bool wait, bool with_loads = false) {").find("kCmdVitCopy") != std::string::npos,
           "rank 0 issues kCmdVitCopy when a job is done (beside_settle)");
     check(cm2.find("c.op == kCmdVitCopy") != std::string::npos, "ranks 1-3 run kCmdVitCopy in order");
   }
@@ -518,7 +518,7 @@ int main() {
     check(fr != std::string::npos && is != std::string::npos && fr < is, "vit_beside queues a job only when an output slot is free (vision_out_free before its issue)");
     check(member_of(sv, "  bool pull_waits(const Long& X) const {").find("slot_wait") != std::string::npos,
           "a reader waiting for an output slot reads nothing until one is free (pull_waits: slot_wait)");
-    const std::string bs = member_of(sv, "  int beside_settle(Flight& f, bool wait) {");
+    const std::string bs = member_of(sv, "  int beside_settle(Flight& f, bool wait, bool with_loads = false) {");
     const size_t cp1 = bs.find("beside_copy("), dr = bs.find("vision_drain(");
     check(cp1 != std::string::npos && dr != std::string::npos && cp1 < dr, "beside_settle copies the done jobs out before it drains the worker");
     check(member_of(sv, "  void il_pass() {").find("beside_sweep()") != std::string::npos, "every interleaved pass copies out every reader's done jobs (beside_sweep)");
@@ -538,6 +538,34 @@ int main() {
     check(std::regex_search(vb, std::regex(R"(pull::beside_wait\([^;]*no_slot\))")),
           "vit_beside tells beside_wait which image found no slot (the read waits for its own queued images first)");
     check(vc.find("bool Model::vision_out_due() const {") != std::string::npos, "the model says whether a job in an output slot is done (vision_out_due)");
+  }
+  {  // stored image results (model/img_results.h): a load is a job of the worker that every rank votes on whatever its own read said, and nothing on the
+     // engine's loop waits for the SSD: the loop only looks the key up, queues the job and later copies it out
+    const std::string sv = read("server/serve.cpp"), vc = read("model/vit_cmd.cu");
+    const std::string ld = body_of(vc, "int Model::Impl::vit_load_on(const Vit::Job& j) {");
+    const size_t vote = ld.find("allgather_host("), ret = ld.find("return ");
+    check(!ld.empty() && vote != std::string::npos && ret != std::string::npos && vote < ret && ld.find("allgather_host(", vote + 1) == std::string::npos,
+          "a stored image's load votes once, before it returns, on every path: a rank whose rows were not whole still takes part (no hang)");
+    check(ld.find("comm::kCallVit") != std::string::npos && ld.find("all[r] == 1") != std::string::npos, "its vote is the image encoder's site and any rank's no is every rank's");
+    for (const char* head : {"  bool res_try_load(Reader& r, int i) {", "  int res_wait(Reader& r, int R) {"}) {
+      const std::string b = member_of(sv, head);
+      check(!b.empty() && b.find("vision_drain(") == std::string::npos && b.find("sleep") == std::string::npos && b.find("rw->wait") == std::string::npos &&
+                b.find(".read(") == std::string::npos && b.find("wait_for(") == std::string::npos,
+            std::string("the loop waits for no read of the SSD: ") + head);
+    }
+    check(vc.find("vit_drain(0, true);  // the encode jobs queued beside decode end first; a stored image's load is not waited for") != std::string::npos &&
+              vc.find("vit_drain(0, true);  // in place: what was queued beside decode goes first") != std::string::npos,
+          "an encode in place waits for the encode jobs only, never for a stored image's load");
+    const std::string cp2 = body_of(vc, "void Model::Impl::vit_copy(int key, int span) {");
+    check(cp2.find("result_release(oj.rkey, ok)") != std::string::npos && cp2.find("res_save(") != std::string::npos,
+          "the copy of a job releases a load's entry (dropped on every rank when the vote said no) and stores an armed encode's");
+    const std::string rs = body_of(vc, "void Model::Impl::res_save(int key, int span, int row0, int rows, Vit::Keep keep, bool in_place) {");
+    const size_t sy = rs.find("cudaStreamSynchronize"), ip = rs.find("in_place");
+    check(!rs.empty() && rs.find("cudaHostAlloc") == std::string::npos && rs.find("cudaEventSynchronize") == std::string::npos && sy != std::string::npos && ip != std::string::npos &&
+              ip < sy && rs.find("cudaStreamSynchronize", sy + 1) == std::string::npos,
+          "storing an image holds no pinned memory and waits for the GPU only in place (the stream is idle after the vote), never for a job beside decode");
+    check(cp2.find(", false);") != std::string::npos && vc.find("kept[(size_t)i] = res_keep(bytes)") != std::string::npos,
+          "a job beside decode has its rows copied out of its slot by the worker (heap, capped), and vit_copy hands them over without a stream wait");
   }
   {  // the engine's slot count is the tested one (model/vit_slots.h kOutSlots, vit_slots_test: a piece's jobs fit)
     check(read("model/model.h").find("kVitOutSlots = vitslots::kOutSlots;") != std::string::npos,

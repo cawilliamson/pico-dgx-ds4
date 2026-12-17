@@ -77,8 +77,8 @@ MUTS = [
     ("failures outlive their asks", 'server/serve.cpp',
      '    media_fails_ = lendpace::image_fails_kept(media_fails_, table_.book().waiting() > 0), work_fails_ = lendpace::image_fails_kept(work_fails_, !lease_wait_.empty());\n', ''),
     # the encoder's start vote
-    ("a vote in a helper of the encoder's start", 'model/vit_cmd.cu', 'void Model::Impl::vit_drain(int key) {\n',
-     'void Model::Impl::vit_drain(int key) {\n  { uint64_t m = 1, a4[4]; vit.bring->allgather_host(&m, a4, sizeof m, comm::kCallVit); }\n'),
+    ("a vote in a helper of the encoder's start", 'model/vit_cmd.cu', 'void Model::Impl::vit_drain(int key, bool encodes_only) {\n',
+     'void Model::Impl::vit_drain(int key, bool encodes_only) {\n  { uint64_t m = 1, a4[4]; vit.bring->allgather_host(&m, a4, sizeof m, comm::kCallVit); }\n'),
     ("a second rendezvous in main's start vote", 'server/main.cpp', '      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n',
      '      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n      ring.allgather_host(&ok, all, sizeof ok, comm::kCallMain0 + 6);\n'),
     ("a rank that does not call the off vote after a verdict", 'server/main.cpp', '        m.vision_beside_off(ring);\n', ''),

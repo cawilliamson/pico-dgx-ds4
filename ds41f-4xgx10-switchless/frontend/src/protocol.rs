@@ -22,6 +22,9 @@ pub const VERSION_PULL: u32 = 8;
 /// everything `VERSION_PULL` has, STAGE and STAGED, the CAPS fields of the lease, `PIXELS_GONE`.
 /// An engine of this version refuses image requests from an older connection.
 pub const VERSION_LEASE: u32 = 9;
+/// The version of a front-end that names each image of a pulling request by the SHA-256 of its bytes (`FLAG_IMAGE_KEYS`); an engine of an older
+/// version closes at it and the front-end then says `VERSION_LEASE` and sends no keys.
+pub const VERSION_KEYS: u32 = 10;
 /// The text of a `PrefixGone` DONE whose entry the engine does not hold at all (engine/server/prefix.h `gone_text`, `Gone::kNoEntry`).
 /// A request that named it may continue another entry; every other `PrefixGone` names an entry the engine still holds, changed.
 pub const GONE_NO_ENTRY: &str = "no such conversation at the prompt's window";
@@ -127,6 +130,9 @@ pub const FLAG_PREFIX: u32 = 64;
 /// vision, with FLAG_PIXELS (connections of `VERSION_PULL` only): the image part is the spans and the grids, no pixels; the engine asks
 /// for each image with a PULL when it is about to encode it, and the front-end answers each with a PIXELS frame (`pixels_frame`).
 pub const FLAG_PIXELS_PULL: u32 = 128;
+/// vision, with FLAG_PIXELS_PULL (connections of `VERSION_KEYS` only): after the grids, one 40-byte key per image (`vision::pull_part`): the SHA-256 of the
+/// image's bytes as the media worker took them, the detail setting (u32) and a zero u32.
+pub const FLAG_IMAGE_KEYS: u32 = 256;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -331,7 +337,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 140;
+pub const STATS_FIELDS: usize = 141;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -547,6 +553,8 @@ pub struct EngineStats {
     pub tier_freed_total: u64,
     pub tier_copies_given_total: u64,
     pub tier_none_freed_total: u64,
+    /// The images read back from the SSD cache since the engine started, instead of encoded (stored image results)
+    pub image_results_loaded_total: u64,
 }
 
 impl EngineStats {
@@ -692,6 +700,7 @@ impl EngineStats {
             self.tier_freed_total,
             self.tier_copies_given_total,
             self.tier_none_freed_total,
+            self.image_results_loaded_total,
         ]
     }
 
@@ -826,6 +835,7 @@ impl EngineStats {
             tier_freed_total: f(137),
             tier_copies_given_total: f(138),
             tier_none_freed_total: f(139),
+            image_results_loaded_total: f(140),
         }
     }
 }
@@ -1164,6 +1174,9 @@ impl Frame {
                 if pull && flags & FLAG_PIXELS == 0 {
                     return Err("SUBMIT that pulls pixels without the pixel flag".to_string());
                 }
+                if flags & FLAG_IMAGE_KEYS != 0 && !pull {
+                    return Err("SUBMIT with image keys but no pull flag".to_string());
+                }
                 let images = if flags & (FLAG_IMAGES | FLAG_PIXELS) != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
@@ -1184,6 +1197,9 @@ impl Frame {
                     if pull {
                         // the grids only: the engine asks for each image's bytes
                         r.bytes(crate::vision::pad8(4 * n)).map_err(|_| "SUBMIT: the pixel grids are cut short".to_string())?;
+                        if flags & FLAG_IMAGE_KEYS != 0 {
+                            r.bytes(40 * n).map_err(|_| "SUBMIT: the image keys are cut short".to_string())?;
+                        }
                     } else if flags & FLAG_PIXELS != 0 {
                         // the grids, then each image's bytes, each padded to 8; the count must be exact
                         let grids = r.bytes(crate::vision::pad8(4 * n)).map_err(|_| "SUBMIT: the pixel grids are cut short".to_string())?;
@@ -1583,7 +1599,7 @@ mod tests {
         let n = 7 * IMAGE_DIM * 2;
         let mut data = vec![0u8; 4 + 16 * 2 + n];
         data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
-        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pixels: false, pull: false });
+        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0, pixels: false, pull: false, keys: false });
         let mut prompt = vec![0u32; 10];
         prompt[1..4].fill(IMAGE_TOKEN_ID);
         prompt[5..9].fill(IMAGE_TOKEN_ID);
@@ -1738,9 +1754,9 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 140);
-        assert_eq!(be.len(), 8 + 8 + 8 * 140);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 140, "n_fields 140");
+        assert_eq!(STATS_FIELDS, 141);
+        assert_eq!(be.len(), 8 + 8 + 8 * 141);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 141, "n_fields 141");
         let wr = Frame::Stats(EngineStats { conv_written: 6, conv_partly_written: 2, ..Default::default() }).encode();
         let wat = |i: usize| u64::from_le_bytes(wr[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((wat(133), wat(134)), (6, 2), "written, partly written: fields 133 and 134");
@@ -1749,9 +1765,17 @@ mod tests {
                                conv_written: 6, ..Default::default() };
         let tb = Frame::Stats(tl).encode();
         let tat = |i: usize| u64::from_le_bytes(tb[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
-        assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 140, 6), "140 fields in all");
+        assert_eq!((tb.len(), tat(133)), (8 + 8 + 8 * 141, 6), "141 fields in all");
         assert_eq!((tat(135), tat(136), tat(137), tat(138), tat(139)), (12, 3, 5, 2, 1), "cut pieces, cut bookmarks, freed, copies given up, freed with no tier: fields 135 to 139");
         assert_eq!(Frame::decode(T_STATS, &tb[8..], |_| 0).unwrap(), Frame::Stats(tl));
+        // the images read back from the SSD cache instead of encoded: the last field, 140; a frame from an engine without it has 0 there
+        let ir = Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }).encode();
+        assert_eq!(u64::from_le_bytes(ir[16 + 8 * 140..16 + 8 * 141].try_into().unwrap()), 9, "images read back: field 140");
+        assert_eq!(Frame::decode(T_STATS, &ir[8..], |_| 0).unwrap(), Frame::Stats(EngineStats { image_results_loaded_total: 9, ..Default::default() }));
+        let mut old = ir[8..ir.len() - 8].to_vec();
+        old[4..8].copy_from_slice(&140u32.to_le_bytes());
+        let Frame::Stats(got) = Frame::decode(T_STATS, &old, |_| 0).unwrap() else { panic!("a STATS frame") };
+        assert_eq!(got.image_results_loaded_total, 0, "an engine before the field: 0");
         let mut old_engine = tb.clone();
         old_engine.truncate(8 + 8 + 8 * 135);
         old_engine[12..16].copy_from_slice(&135u32.to_le_bytes());

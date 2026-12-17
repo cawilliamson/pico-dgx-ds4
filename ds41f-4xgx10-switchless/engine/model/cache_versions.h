@@ -10,7 +10,9 @@
 //                 old model's cache. A raised number drops everything.
 //  kImageEncoder  Raise it when what the image encoder makes of an image changes (its kernels, its weights, the resize or the tiling): the
 //                 results stored with a conversation's images are the old encoder's. A raised number drops the stored images and the
-//                 conversations that hold images; text conversations stay.
+//                 conversations that hold images, at that start and at every later one (what was saved before the number counts from stays
+//                 in the file but is not given back); text conversations stay. Raise it too when the media worker's decoding or resizing of an image changes: the
+//                 same bytes then give other rows.
 //
 // A change of the token ids' template, or of the prompt a front end renders, needs no number: prompts are matched by their ids.
 #pragma once
@@ -18,8 +20,13 @@
 
 namespace model::cachever {
 
-// What a start does with a conversation when the file's image-encoder number is not this build's: one that holds images goes, a text conversation stays.
-inline bool survives_encoder(bool encoder_differs, bool holds_images) { return !encoder_differs || !holds_images; }
+// What a start does with a conversation that the file gives back: a text conversation stays. One that holds images stays only when this build's encoder made
+// them: the file's number is this build's and the conversation's newest block was written from the number's first save on (the raise leaves the old encoder's
+// blocks in the file, valid, so every later start sees them again). A conversation continued after the raise holds none of the old rows: the start that raised
+// the number dropped every conversation with images, and a stored result below the number's first save is not given back either.
+inline bool survives_encoder(bool encoder_differs, bool holds_images, uint64_t newest_save, uint64_t from_save) {
+  return !holds_images || (!encoder_differs && newest_save >= from_save);
+}
 
 constexpr uint32_t kCacheFormat = 1;
 constexpr uint32_t kModelResults = 1;

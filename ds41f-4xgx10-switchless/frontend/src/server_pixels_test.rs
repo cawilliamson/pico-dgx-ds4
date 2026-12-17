@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{FLAG_PIXELS, FLAG_PIXELS_PULL, STAGE_FINAL, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
+use crate::protocol::{FLAG_IMAGE_KEYS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGE_FINAL, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::vision::{pad8, rows_of_grid, VisionKind, ENGINE_ENCODER_KIND, IMAGE_DIM, PATCH_BYTES};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -117,7 +117,7 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                     let (hdr, data) = match t {
                         400 => (json!({"ok": false, "error": "image file is truncated (141 bytes not processed)"}), Vec::new()),
                         413 => (json!({"ok": false, "error": "the image is 8193 x 8193 pixels; at most 8192 pixels a side"}), Vec::new()),
-                        _ if req.get("plan").is_some() => (json!({"ok": true, "image": {"rows": rows, "hash": 0x9000 + t, "grid": [h, w, h.div_ceil(3), w.div_ceil(3)],
+                        _ if req.get("plan").is_some() => (json!({"ok": true, "image": {"rows": rows, "hash": 0x9000 + t, "sha": format!("{:064x}", 0x9000 + t), "grid": [h, w, h.div_ceil(3), w.div_ceil(3)],
                             "bytes": raw_big.unwrap_or(1000), "width": 14 * w as u64, "height": 14 * h as u64, "ms": 1.0}}), Vec::new()),
                         _ => (json!({"ok": true, "image": {"rows": rows, "hash": 0x9000 + t, "grid": [h, w, h.div_ceil(3), w.div_ceil(3)], "ms": 1.0, "bytes": 1000}}),
                               vec![t as u8; PATCH_BYTES * h as usize * w as usize]),
@@ -605,6 +605,33 @@ async fn with_a_version_8_engine_the_images_are_pulled() {
     assert_eq!(w.iter().filter(|c| c.get("pixels").is_some()).count(), 3, "one PIXELS an image, as the engine pulled it");
     assert!(w.iter().all(|c| c.get("images").is_none()), "no whole request to the worker");
     assert_eq!(r.app.image_mem.image_bytes(), 0, "the request ended: nothing held");
+}
+
+/// Protocol 10: a pulled SUBMIT carries each image's key after the grids (FLAG_IMAGE_KEYS); an engine of version 9 gets none, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_a_version_10_engine_each_image_is_named_by_its_key() {
+    // a connection of version 9 and 10 holds a lease for its images: the front-end reads the images' real headers first
+    let imgs = [data_url("image/png", &png_header(544, 544))];
+    let r = rig_v("keys", VisionKind::Engine, 0, VERSION_KEYS).await;
+    assert!(r.app.engine.speaks_keys(), "the connection speaks version 10");
+    let (status, a) = chat(r.addr, json!([user("what is this", &imgs)])).await;
+    assert_eq!(status, 200, "{a}");
+    let f = flags_of(&r);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0] & (FLAG_PIXELS | FLAG_PIXELS_PULL | FLAG_IMAGE_KEYS), FLAG_PIXELS | FLAG_PIXELS_PULL | FLAG_IMAGE_KEYS, "pixels, pulled, keyed");
+    let part = &parts(&r)[0].1;
+    let at = 4 + 16 + 8;
+    assert_eq!(part.len(), at + 40, "the span, the grid, then one 40-byte key");
+    let k = &part[at..at + 40];
+    assert_eq!(&k[30..32], &0x9000u16.to_be_bytes(), "the worker's SHA-256, whole (its stand-in's tag is 0)");
+    assert_eq!(&k[..30], &[0u8; 30][..]);
+    assert_eq!(&k[32..40], &[0u8; 8], "original detail, reserved zero");
+    let r9 = rig_v("keys9", VisionKind::Engine, 0, VERSION_LEASE).await;
+    assert!(!r9.app.engine.speaks_keys());
+    let (status, a) = chat(r9.addr, json!([user("what is this", &imgs)])).await;
+    assert_eq!(status, 200, "{a}");
+    assert_eq!(flags_of(&r9)[0] & FLAG_IMAGE_KEYS, 0, "an engine of version 9 is sent no keys");
+    assert_eq!(parts(&r9)[0].1.len(), 4 + 16 + 8, "its part is the one of protocol 9");
 }
 
 /// DeepSeek's 600 images a request, end to end on a version-8 engine; 601 are refused (400) before anything reaches the engine.

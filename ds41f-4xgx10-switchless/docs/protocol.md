@@ -79,6 +79,9 @@ struct DoneHeader {              // 56 bytes
 
 ## Requests
 
+- Stored image results (version 10): a `SUBMIT` that pulls its pixels may carry `FLAG_IMAGE_KEYS` (256) and, after the grids, a 40-byte key an image (`u8 sha256[32]` of the
+  image's bytes, `u32 low` the detail setting, `u32 0`). The engine reads the rows of an image it holds under that key back from the SSD cache instead of asking for its pixels.
+  A front-end of version 9 sends none, and an engine of version 9 refuses the version and is spoken to in 9.
 - Every `SUBMIT` gets exactly one `DONE`, also when it is rejected, cancelled or fails. `TOKENS`
   frames carry the sampled ids in order, as soon as they are accepted (a speculative step may send
   several at once). A sampled stop id is sent as the last token and ends the request with `STOP`.

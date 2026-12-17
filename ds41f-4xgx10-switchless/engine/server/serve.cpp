@@ -93,6 +93,7 @@
 #include <random>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <cuda_profiler_api.h>
@@ -514,7 +515,7 @@ class Io {
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
       if (!frames::version_ok(hi.version)) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kVersion, fe::kVersionLease);
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kVersion, fe::kVersionKeys);
         return false;
       }
       // a HELLO that takes the pull frames away from a connection: its pulling requests' images can no longer come, so each
@@ -586,7 +587,7 @@ class Io {
           r.refuse = std::move(pr.why);
         } else {
           r.pixel = true, r.pulling = (r.h.flags & fe::kFlagPixelsPull) != 0;
-          r.px.grids = std::move(pr.px.grids), r.px.off = std::move(pr.px.off);
+          r.px.grids = std::move(pr.px.grids), r.px.off = std::move(pr.px.off), r.px.keys = std::move(pr.px.keys);
           if (!r.pulling) r.pix = std::move(p);  // a pulled request's frame holds no pixels: nothing of it is kept
         }
       }
@@ -877,6 +878,9 @@ struct Flight {
   std::vector<char> enc;             // a pixel request: which spans' rows are written (the images encoded so far)
   static constexpr int kJobCopied = -2;
   std::vector<int> enc_job;          // beside decode: each image's job, by its first image (-1: none; kJobCopied at the first: copied out); its rows reach the store at kCmdVitCopy, before any read of them
+  // Stored image results (model/img_results.h): each image is looked up, and if the result is not there or the load fails, it is never looked up again; its load is a job of the
+  // worker (not an encode: it needs no pixels and no work area); its rows are to be stored when written (kCmdResArm sent)
+  std::vector<char> res_miss, res_load, res_armed;
   int img_first = 0;                 // its rows hold its spans from this one on: a pulling read's, those its restart reaches (images()); else 0
   // a pulling read in pieces (or its images encoded ahead): its rows are taken image by image as they are encoded and given back behind
   // the read (img_grow, pf_piece's trim), not all at its begin. img_held: its rows numbered from img_first that its
@@ -924,6 +928,8 @@ class Server {
   };
   Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
       : m_(m), ring_(ring), wd_(wd), o_(o), keep_age_s_(o.keep_age_s), extend_(o.extend), io_(io), budget_(budget), slot_(m.slots(), 0), il_(o.interleave) {
+    // A job of the encoder's worker that ends wakes the loop, so a read that waits for a stored image goes on.
+    m_.vision_on_done([this] { io_.wake(); });
     // DSGB10_BURST_GAP and DSGB10_RUN_EDGE are described in docs/options.md; the start prints what runs.
     for (const char* name : {"DSGB10_BURST_GAP", "DSGB10_RUN_EDGE"})
       if (const char* e = std::getenv(name); e && *e && !il::control_taken(name, e))
@@ -1156,6 +1162,7 @@ class Server {
     std::map<uint64_t, Session> kept;
     const std::vector<model::Model::KeptConv> back = gen ? m_.state_take_kept() : std::vector<model::Model::KeptConv>();
     const bool encoder_differs = gen && m_.state_encoder_stale();
+    const uint64_t image_from_save = gen ? m_.state_image_from_save() : 0;
     size_t refused = 0, with_images = 0;
     for (const model::Model::KeptConv& c : back) {  // each conversation's marker carries rank 0's part of its record, which is what the server kept of it
       prefix::KeptRec k;
@@ -1174,7 +1181,7 @@ class Server {
       s.pe_enc = k.pe_enc >= 128 && k.pe_enc % 2 == 0 && k.pe_enc < k.ids_n ? k.pe_enc : -1;  // otherwise nothing is protected
       for (const prefix::KeptImg& m : k.img) s.img.push_back(fe::ImageSpan{m.start, m.rows, m.hash});
       const int nh = k.ids_n;
-      if (!model::cachever::survives_encoder(encoder_differs, !k.img.empty())) {  // its images were made by another image encoder: it goes, a text conversation stays
+      if (!model::cachever::survives_encoder(encoder_differs, !k.img.empty(), c.newest_save, image_from_save)) {  // its images were made by another image encoder, so it goes (a text conversation stays)
         ++with_images;
         continue;
       }
@@ -2945,16 +2952,98 @@ class Server {
     }
     return -1;
   }
+  // ---- stored image results (model/img_results.h, docs/vision.md): an image whose key the SSD cache holds is read back instead of asked for and encoded
+  // with `DSGB10_IMAGE_RESULTS=0` (a test control), none is stored or read
+  const bool res_on_ = [] {
+    const char* e = std::getenv("DSGB10_IMAGE_RESULTS");
+    return !(e && e[0] == '0');
+  }();
+  uint64_t res_loaded_total_ = 0, res_lookups_total_ = 0, res_bad_total_ = 0;  // STATS: images read back, images looked up, and images that read back wrong (encoded instead)
+  // true when a request names its images by key (protocol 10) and the engine can keep and read them
+  bool res_keyed(const Flight& f) const { return res_on_ && f.rq.pulling && !f.rq.px.keys.empty() && f.rq.px.keys.size() == f.rq.spans.size(); }
+  model::imgres::Key res_key(const Flight& f, int i) const {
+    const fe::ImageKey& k = f.rq.px.keys[(size_t)i];
+    model::imgres::Key r;
+    std::memcpy(r.sha.data(), k.sha, 32);
+    r.nh = f.rq.px.grids[(size_t)i].n_h, r.nw = f.rq.px.grids[(size_t)i].n_w, r.low = (uint8_t)k.low, r.rows = f.rq.spans[(size_t)i].rows;
+    return r;
+  }
+  void res_size(Flight& f) {
+    const size_t n = f.rq.spans.size();
+    if (f.res_miss.size() != n) f.res_miss.assign(n, 0), f.res_load.assign(n, 0), f.res_armed.assign(n, 0);
+    if (f.enc_job.size() != f.enc.size()) f.enc_job.assign(f.enc.size(), -1);
+  }
+  // Image i is to be stored under its key when its rows are written. This is armed once, on every rank, before the command that encodes it (kCmdResArm)
+  void res_arm(Flight& f, int i) {
+    if (!res_keyed(f) || !m_.results_on()) return;
+    res_size(f);
+    if (f.res_armed[(size_t)i]) return;
+    f.res_armed[(size_t)i] = 1;
+    model::imgres::Key rk = res_key(f, i);
+    Cmd c{};
+    c.op = kCmdResArm;
+    c.vit_key = f.img.key, c.vit_span = i - f.img_first;
+    issue(c);
+    bcast_payload(ring_, &rk, sizeof rk, 0);
+    m_.result_arm(c.vit_key, c.vit_span, rk);
+  }
+  // Image i of a pulling read, about to be asked for: a stored one is read back as a worker job (no pixels, and the loop waits for nothing). Returns true if loaded,
+  // false if not there or there is no room now, so it is asked for and encoded. A read whole (go()) reads nothing back: it cannot wait for a job.
+  bool res_try_load(Reader& r, int i) {
+    Flight& f = *r.f;
+    if (r.whole || !res_keyed(f) || !m_.results_on() || i < f.img_first || i >= (int)f.enc.size()) return false;
+    res_size(f);
+    if (f.res_miss[(size_t)i] || f.enc[(size_t)i] != 0) return false;
+    model::imgres::Key rk = res_key(f, i);
+    ++res_lookups_total_;
+    if (!m_.result_has(rk)) return f.res_miss[(size_t)i] = 1, false;
+    if (m_.vision_out_free() == 0) return false;
+    if (f.img_grow) {  // its rows are taken as an encode's are (img_grow); if none are free now, the image is asked for as pixels
+      vitsched::Unit u;
+      u.kind = vitsched::Unit::Encode, u.first = i, u.count = 1;
+      if (img_grow(r, u)) return false;
+      if (!m_.result_has(rk)) return f.res_miss[(size_t)i] = 1, false;  // taking the rows may have made room by dropping it (a victim), so look again
+    }
+    size_t row0 = 0;
+    for (int k = f.img_first; k < i; ++k) row0 += f.rq.spans[(size_t)k].rows;
+    Cmd c{};
+    c.op = kCmdVitLoad;
+    c.vit_key = f.img.key, c.vit_span = i - f.img_first, c.vit_row0 = (int32_t)row0, c.vit_nh = f.rq.px.grids[(size_t)i].n_h, c.vit_nw = f.rq.px.grids[(size_t)i].n_w, c.vit_beside = 1;
+    issue(c);
+    bcast_payload(ring_, &rk, sizeof rk, 0);
+    m_.vision_load(c.vit_key, c.vit_span, (int)row0, rk);
+    f.enc[(size_t)i] = 2, f.enc_job[(size_t)i] = i, f.res_load[(size_t)i] = 1;
+    if (g_log_detail) std::printf("serve: req %llu image %d of %zu is stored: read back, not asked for\n", (unsigned long long)f.rq.h.req_id, i + 1, f.rq.spans.size());
+    return true;
+  }
+  // The piece [r.pos, r.pos + R) of a read in pieces with no decoders (no vit_beside) reaches an image whose load is still running: nothing runs, so the read waits
+  // for the job (r.enc_wait; the worker's end wakes the loop), never the loop for the SSD. Returns 0 if there is no such image and 2 to wait.
+  int res_wait(Reader& r, int R) {
+    Flight& f = *r.f;
+    if (r.whole || f.res_load.empty()) return 0;
+    bool any = false;
+    for (size_t i = 0; i < f.enc.size(); ++i) any = any || (f.enc[i] == 2 && f.res_load[i]);
+    if (!any) return 0;
+    std::vector<int> st0(f.enc.size()), ln0(f.enc.size());
+    for (size_t i = 0; i < f.enc.size(); ++i) st0[i] = (int)f.rq.spans[i].start, ln0[i] = (int)f.rq.spans[i].rows;
+    const pull::BesideWait w = pull::beside_wait(f.enc, st0, ln0, f.img_first, r.pos, R, -1);
+    if (w.image < 0 || !w.queued) return 0;
+    r.pending = w.image, r.enc_wait = true;
+    return 2;
+  }
+
   // The pulling window (pull::window): the next images the read from r.pos needs, asked for ahead of the pieces that reach them. 0, or -1
-  // when an ask could not go (ask_failed).
+  // when an ask could not go (ask_failed). An image whose result is stored is read back (res_try_load) and not asked for.
   int pull_window(Reader& r) {
     Flight& f = *r.f;
     const uint64_t req = f.rq.h.req_id;
     const pull::Slots& sl = f.rq.conn->pulls;
     const std::vector<int> ask = pull::window(vit_imgs(f), r.pos, pull::kWindowBytes, [&](int k) { return sl.has(req, (uint32_t)k); },
                                               [&](int k) { return enc_mark_.active() && enc_mark_.req == req && enc_mark_.image == k; });
-    for (const int i : ask)
+    for (const int i : ask) {
+      if (res_try_load(r, i)) continue;
       if (!ask_image(f, i)) return ask_failed(r, i);
+    }
     return 0;
   }
   // A pulling read's unit whose first image i is not here (pull::ready_step; the engine never waits for it): 2 while it is
@@ -3090,6 +3179,7 @@ class Server {
     // Checked before the command goes to the other ranks: a stop here leaves no rank inside an image command
     const uint8_t* px = f.rq.pulling && b0 > 0 ? nullptr : pixels_of(f, i);
     if (f.rq.pulling && b0 == 0 && !px) die("serve: BUG: request %llu image %d's first block with its pixels not here", (unsigned long long)req, i + 1);
+    if (b0 == 0) res_arm(f, i);  // stored when its last block is written
     issue(c);
     const double t0 = now_s();
     wd_.started = t0;
@@ -3145,6 +3235,7 @@ class Server {
       if (!px[(size_t)k]) die("serve: BUG: request %llu image %d's unit with its pixels not here", (unsigned long long)req, i + 1);
       fit += enc_cost_.image_ms(pg.n_h * pg.n_w), patches += pg.n_h * pg.n_w;
     }
+    for (int k = 0; k < count; ++k) res_arm(f, first + k);  // stored when its rows are written
     Cmd c{};
     c.op = kCmdVitUnit;
     c.vit_key = f.img.key, c.n = count;
@@ -3195,11 +3286,12 @@ class Server {
     // encoder's own SMs and reads its rows once they are written; the decoders never stop for it. Otherwise the images queued beside
     // decode end first and the encode runs in place, in units
     const bool beside = m_.vision_beside_sms() > 0 && il_.on && !rot_.empty() && !r.whole && !enc_mark_.active();
-    if (beside_settle(f, !beside) < 0) {
+    if (beside_settle(f, !beside, r.whole) < 0) {  // a read whole waits for every job, including a stored image's load (it never queued one: res_try_load)
       r.fail = true;
       return -1;
     }
     if (beside) return vit_beside(r, R);
+    if (const int w = res_wait(r, R)) return w;  // in place: a stored image's load is a job, waited for by the read, not by the loop
     double budget = std::numeric_limits<double>::max();
     if (!r.whole && il_.on && !rot_.empty()) budget = std::max(1.0, (double)il_.gap_ms - edge_ms(step_ms()));
 #ifdef DSGB10_TEST_FAULTS
@@ -3208,6 +3300,7 @@ class Server {
     vitsched::Unit u;
     if (f.rq.pulling) {
       if (pull_window(r) < 0) return -1;
+      if (const int w = res_wait(r, R)) return w;  // the window just queued the load of an image this piece reaches, so the read waits for it
       const uint64_t req = f.rq.h.req_id;
       const pull::Slots& sl = f.rq.conn->pulls;
       const pull::Next nx = pull::pulled_unit(vit_imgs(f), r.pos, R, budget, enc_cost_, enc_mark_, req, [&](int k) { return sl.ready(req, (uint32_t)k); });
@@ -3271,12 +3364,12 @@ class Server {
   // request ends in an error). `wait`: the ones still running are waited for (the encode is about to run in place, or the read whole),
   // after the done ones were copied out; the worker never waits for a copy (a job is queued only into a free slot: model/vit_slots.h), so
   // the drain ends. -1: one failed.
-  int beside_settle(Flight& f, bool wait) {
+  int beside_settle(Flight& f, bool wait, bool with_loads = false) {
     if (beside_copy(f, false) < 0) return -1;
     bool any = false;
-    for (const char e : f.enc) any = any || e == 2;
+    for (size_t i = 0; i < f.enc.size(); ++i) any = any || (f.enc[i] == 2 && (with_loads || i >= f.res_load.size() || !f.res_load[i]));  // a stored image's load is not waited for (res_wait)
     if (!wait || !any) return 0;
-    m_.vision_drain(f.img.key);
+    m_.vision_drain(f.img.key, !with_loads);
     return beside_copy(f, false);
   }
   // Every reader's done jobs copied out of their slots at every interleaved pass: a slot is free again only
@@ -3304,12 +3397,23 @@ class Server {
         m_.vision_copy(c.vit_key, c.vit_span);
         f.enc_job[i] = Flight::kJobCopied;
       }
+      if (st == 2) {  // a stored image whose rows were not whole on every rank: its entry is gone (the copy released it), so the image is encoded and its pixels are asked for next
+        std::printf("serve: req %llu image %zu of %zu: its stored result was not whole: encoded instead\n", (unsigned long long)req, i + 1, f.rq.spans.size());
+        f.enc[i] = 0, f.res_miss[i] = 1, f.res_load[i] = 0, ++res_bad_total_;
+        continue;
+      }
       if (st < 0) {
         if (sweep) continue;
         f.err = "the image encoder's four ranks disagree on image " + std::to_string(i + 1) + " of this request (its merger's output)";
         return -1;
       }
       f.enc[i] = 1;
+      if (i < f.res_load.size() && f.res_load[i]) {  // read back, not encoded, and counted separately
+        ++res_loaded_total_;
+        if (f.rq.pulling) f.rq.conn->pulls.done(req, (uint32_t)i);
+        if (g_log_detail) std::printf("serve: req %llu image %zu of %zu read back from the SSD cache in %.1f ms\n", (unsigned long long)req, i + 1, f.rq.spans.size(), ms);
+        continue;
+      }
       encode_beside_us_total_ += (uint64_t)(1e3 * ms), ++encode_images_total_;  // STATS: beside decode, apart from the in-place time
       // ... and what the same image costs in place, by the encoder's cost model (learned from the in-place encodes: vitsched::EncCost)
       encode_equiv_us_total_ += (uint64_t)(1e3 * enc_cost_.image_ms((int)f.rq.px.grids[i].n_h * (int)f.rq.px.grids[i].n_w));
@@ -3361,6 +3465,7 @@ class Server {
 #endif
       size_t row0 = 0;
       for (int k = f.img_first; k < i; ++k) row0 += f.rq.spans[(size_t)k].rows;
+      for (int k = 0; k < u.count; ++k) res_arm(f, i + k);  // stored when its job's rows are copied into the store
       if (u.count >= 2) {  // a unit (kCmdVitUnit beside decode): the records as the payload, as vit_encode_unit sends them
         std::vector<model::Model::VitUnitImage> im((size_t)u.count);
         std::vector<const uint8_t*> px((size_t)u.count);
@@ -5399,6 +5504,7 @@ class Server {
       const model::Model::TierLoss tl = m_.tier_loss();
       sf.tier_cut_pieces_total = tl.cut_pieces, sf.tier_cut_bookmarks_total = tl.cut_bookmarks, sf.tier_freed_total = tl.freed_for_room;
       sf.tier_copies_given_total = tl.copies_for_room, sf.tier_none_freed_total = tl.freed_no_tier;
+      sf.image_results_loaded_total = res_loaded_total_;
     }
     sf.lines = (uint64_t)m_.slots();
     sf.disk_cap_bytes = ts.disk_cap, sf.disk_used_bytes = ts.disk_used;
@@ -5533,8 +5639,9 @@ class Server {
     for (const int h : split_pending_) {
       uint64_t key = 0;
       const Session* x = session_of(h, &key);
-      if (!x || in_flight(key, *x) || m_.image_todo(x->h) == 0) continue;
-      oldest = std::max(oldest, t - std::max(x->t_fin, split_start_));
+      if (!x || in_flight(key, *x)) continue;
+      const double age = t - std::max(x->t_fin, split_start_);
+      if (age > oldest && m_.image_todo(x->h) > 0) oldest = age;  // the walk of a conversation's pieces is made only for one that would be the oldest
     }
     rest_wait_now_ = oldest, rest_wait_max_ = std::max(rest_wait_max_, oldest);
   }
@@ -6049,11 +6156,29 @@ class Server {
   void split_forget(int h) {
     split_pending_.erase(std::remove(split_pending_.begin(), split_pending_.end(), h), split_pending_.end());
   }
+  // The session with store handle h and its key. One lookup of a handle index that is rebuilt when sess_gen_ has moved (a session was added or removed), so a pass over
+  // the pending list costs one walk of sess_ at most, not one for every handle. A handle names one session; a handle that is not positive is looked up by the walk.
   Session* session_of(int h, uint64_t* key) {
+    if (h > 0) {
+      if (h_gen_ != sess_gen_ || h_key_.size() != sess_.size()) {  // handles start at 1: every session is in the index
+        h_key_.clear();
+        for (const auto& [k, x] : sess_)
+          if (x.h > 0) h_key_.emplace(x.h, k);
+        h_gen_ = sess_gen_;
+      }
+      const auto it = h_key_.find(h);
+      if (it != h_key_.end()) {
+        const auto s = sess_.find(it->second);
+        if (s != sess_.end() && s->second.h == h) return *key = s->first, &s->second;
+      }
+      return nullptr;
+    }
     for (auto& [k, x] : sess_)
       if (x.h == h) return *key = k, &x;
     return nullptr;
   }
+  std::unordered_map<int, uint64_t> h_key_;
+  uint64_t h_gen_ = 0;
   // The marks: --kv-split-high (default the room `off` keeps between requests, in numbers) and --kv-split-low (default half of it).
   void init_split_marks(int64_t room_numbers) {
     split_marks_.high = o_.kv_split_high > 0 ? o_.kv_split_high : room_numbers;

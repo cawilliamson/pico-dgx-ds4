@@ -24,6 +24,9 @@ constexpr uint32_t kVersionPull = kVersionRefuse + 1;
 // longer Caps and kPixelsGone. It gets everything kVersionPull gets. An engine of this version refuses every image request of an older
 // connection (DONE kRefused) and still serves its text requests.
 constexpr uint32_t kVersionLease = kVersionPull + 1;
+// The version of a front-end that names each image of a pulling request by the SHA-256 of its bytes (kFlagImageKeys), so the
+// engine may keep an image's rows in the SSD cache and read them back. It gets everything kVersionLease gets.
+constexpr uint32_t kVersionKeys = kVersionLease + 1;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -94,6 +97,9 @@ enum SubmitFlags : uint32_t {
   // of kVersionPull (older: malformed), never without kFlagPixels (malformed). Up to kMaxImages images; a whole pixel or rows frame
   // carries at most kMaxFrameImages.
   kFlagPixelsPull = 128,
+  // vision, stored results (server/pixels.h): with kFlagPixelsPull, after the grids, one ImageKey for each image: what the image is, by its bytes. The engine looks
+  // the key up in its stored results before it asks for the pixels; a hit needs none. Only on a connection of kVersionKeys (on an older connection it is malformed).
+  kFlagImageKeys = 256,
 };
 
 // With kFlagPrefix, directly after the SubmitHeader: the history entry's epoch (the DONE that taught it) and how many of its ids
@@ -112,6 +118,14 @@ struct ImageSpan {
   uint32_t rows;
   uint64_t hash;  // of the image's bytes: a session's rows of an image are reused only for the same hash at the same place
 };
+// An image's key (kFlagImageKeys): the SHA-256 of the image's bytes as the front end took them (for an image at detail low, of the bytes and the detail's mark, so
+// the two differ), and the detail setting. The grid and the rows come from the span and the grid beside it.
+struct ImageKey {
+  uint8_t sha[32];
+  uint32_t low;       // 0 original, 1 low
+  uint32_t reserved;  // 0
+};
+static_assert(sizeof(ImageKey) == 40, "an image's key: 8-byte aligned");
 constexpr int kImageDim = 5120;
 // DeepSeek's API limit (api-docs.deepseek.com/guides/vision): the images one request may carry (a kFlagPixelsPull request)
 constexpr uint32_t kMaxImages = 600;
@@ -332,7 +346,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 140;
+constexpr uint32_t kStatsFields = 141;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -482,6 +496,8 @@ struct StatsFrame {
   // what the disk tier's lack cost since the start (model/store_core.h TierLoss): cache entries cut,
   // bookmarks dropped, conversations freed or giving their copies up.
   uint64_t tier_cut_pieces_total, tier_cut_bookmarks_total, tier_freed_total, tier_copies_given_total, tier_none_freed_total;
+  // the images read back from the SSD cache since the start, instead of encoded (stored image results)
+  uint64_t image_results_loaded_total;
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -539,7 +555,8 @@ static_assert(offsetof(StatsFrame, leases_open) == 8 + 8 * 121);
 static_assert(offsetof(StatsFrame, lease_groups) == 8 + 8 * 124);
 static_assert(offsetof(StatsFrame, rest_copies_total) == 8 + 8 * 125);
 static_assert(offsetof(StatsFrame, conv_written) == 8 + 8 * 133);
-static_assert(offsetof(StatsFrame, tier_none_freed_total) + sizeof(StatsFrame::tier_none_freed_total) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, tier_none_freed_total) == 8 + 8 * 139);
+static_assert(offsetof(StatsFrame, image_results_loaded_total) + sizeof(StatsFrame::image_results_loaded_total) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

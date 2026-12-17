@@ -21,7 +21,7 @@
 //! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
+use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -263,7 +263,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions, mut
             Frame::Hello { version, flags } => {
                 note(&cfg, Seen::Hello(version));
                 HELLO_FLAGS.lock().unwrap().entry(cfg.socket.clone()).or_default().push(flags);
-                if version != VERSION && !((VERSION_PREFIX..=VERSION_LEASE).contains(&version) && cfg.version >= version) {
+                if version != VERSION && !((VERSION_PREFIX..=VERSION_KEYS).contains(&version) && cfg.version >= version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
                 }
@@ -526,6 +526,7 @@ fn stats(cfg: &MockConfig, sessions: &Sessions, il: &MockIl) -> EngineStats {
         tier_freed_total: 0,
         tier_copies_given_total: 0,
         tier_none_freed_total: 0,
+        image_results_loaded_total: 0,
         conv_sharing: (n - n / 2) / 4,
         lines: 32,
         disk_cap_bytes: il.ssd_gib << 30,

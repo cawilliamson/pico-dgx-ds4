@@ -155,6 +155,13 @@ not all at the request's begin, and the numbers wholly behind the read go back a
   - In the same store with no disk tier, a text prompt ends in the long-standing standstill of decoders that wait for each
     other, so this is no worse in the end.
 
+### Stored image results (protocol version 10)
+
+The rows the encoder makes of an image depend only on the image, its detail setting and the encoder, so the engine keeps them in the SSD cache file (whole 768 KiB blocks, each Spark its
+quarter of every row) under the SHA-256 of the image's bytes, the detail and the grid, and reads them back for the same image from any conversation or user: no pixels are asked for, no
+decode, no encode. They are found at a start by the scan of the file's heads, are as old as their last read until the next start (a read moves the age in memory only) and as old as their write after it, and go with the oldest conversations when the file is full. A read is checked on every
+Spark (head, key, sum of the data) and decided by one vote; any no drops the entry and the image is encoded as before. `DSGB10_IMAGE_RESULTS=0` (rank 0's setting, which every rank takes at the start) turns it off: nothing is stored or read, no file side or thread is made, and a start recovers none.
+
 ## Running it
 
 Each chat-completions request accepts up to **100 images across all messages**, including prior

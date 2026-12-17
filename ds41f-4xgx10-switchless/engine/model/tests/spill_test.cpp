@@ -26,6 +26,7 @@
 #include "model/block_head.h"
 #include "model/disk_file.h"
 #include "model/spill.h"
+#include "model/write_gate.h"
 #include "model/tests/tmp_dirs.h"
 
 using namespace model::detail;
@@ -312,6 +313,49 @@ int main() {
     release = true;
     killer.join();
     check(dtor_done && !gp, "released, the destructor finishes");
+  }
+  // ---- the stored image results' thread: its writes are counted by the sync thread, and a conversation's write waits for a result write on its block
+  {
+    const std::string d4 = tmpdirs::make("/tmp/spill_test.XXXXXX");
+    const auto wait_until = [&](const std::function<bool()>& ok, int ms) {
+      for (int t = 0; t < ms / 5 && !ok(); ++t) usleep(5000);
+      return ok();
+    };
+    SpillFile n(d4 + "/n", 12 * kBlk, 0, false, model::fileheader::fresh(1, 2916352, 2906112, 6074368, 0x5E7, 0));
+    n.start_sync(600000, 3 * kBlk);
+    n.note_written(kBlk), n.note_written(kBlk);
+    usleep(150 * 1000);
+    check(n.sync_stats().syncs == 0, "two blocks written by the results' thread: no sync yet (the bound is three blocks, the interval ten minutes)");
+    n.note_written(kBlk);
+    check(wait_until([&] { return n.sync_stats().syncs >= 1; }, 2000) && n.sync_stats().bytes_max >= 3 * kBlk, "the third reaches the bound: a sync at once, with the bytes it covers");
+    SpillFile o(d4 + "/o", 12 * kBlk, 0, false, model::fileheader::fresh(1, 2916352, 2906112, 6074368, 0x5E7, 0));
+    o.start_sync(60, 0);
+    o.note_written(kBlk);
+    check(wait_until([&] { return o.sync_stats().syncs >= 1; }, 2000), "results written and nothing else: the interval sync makes them durable");
+    auto gate = std::make_shared<model::WriteGate>();
+    o.set_gate(gate);
+    cudaStream_t sto = nullptr;
+    const auto put = [&](size_t block) {
+      std::vector<uint8_t> dev(kBlk, (uint8_t)block);
+      const uint64_t seq = o.write(dev.data(), kBlk, block * kBlk, sto);
+      o.flush(sto);
+      cuda_stub::run_stream();
+      o.wait(seq);
+    };
+    gate->running(7);
+    check(gate->begin(5 * kBlk), "a result write begins on block 5");
+    put(7);  // another block: not held
+    std::atomic<bool> wrote{false};
+    std::thread t([&] {
+      put(5);
+      wrote = true;
+    });
+    usleep(150 * 1000);
+    check(!wrote, "a conversation's write on block 5 waits while a result write is on it");
+    gate->end();
+    t.join();
+    check(wrote, "and goes on when that write has ended");
+    gate->finished();
   }
   // ---- read_many: eight blocks, four reads in flight; each block's bytes are the file's, in order
   {

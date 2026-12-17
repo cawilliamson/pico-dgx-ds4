@@ -1319,7 +1319,7 @@ function tierTiles() {
       const capGib = Number(t.cap_bytes) / 2 ** 30, capAll = SPARKS * capGib, saved = Number((ss.conversations || {}).written) || 0;
       ssd.set(gib(SPARKS * Number(t.stored_bytes)), capAll >= 1024 ? `GiB of ${one.format(capAll / 1024)} TiB` : `of ${whole.format(capAll)} GiB`, ssdQual(saved) + (lost > 0 ? ` · ${whole.format(lost)} lost` : ''),
         `${pl(saved, 'conversation')} ${saved === 1 ? 'has its' : 'have their'} whole cache on the SSDs, in memory or not; a restart keeps them. Saved conversations take ${gib(Number(t.stored_bytes))} GiB of the ${whole.format(capGib)} GiB this cache may use on each Spark's SSD; the cache is ${state}. Each Spark keeps its own quarter of every saved piece, so the ${SPARKS} together hold ${gib(SPARKS * Number(t.stored_bytes))} of ${whole.format(SPARKS * capGib)} GiB. ` +
-        `Written since the engine started: ${written} a Spark (${writtenAll} on the ${SPARKS} Sparks), ${pl(t.writes_committed, 'piece')} on each Spark (cache pieces of ${mib2.format(nb / 2 ** 20)} MiB, split-cache quarters and bookmarks of any size); that is what wears the drives.${tierLossText(pc.losses)}`);
+        `Written since the engine started: ${written} a Spark (${writtenAll} on the ${SPARKS} Sparks), ${pl(t.writes_committed, 'piece')} on each Spark (cache pieces of ${mib2.format(nb / 2 ** 20)} MiB, split-cache quarters and bookmarks of any size); that is what wears the drives. ${pl(Number(ss.images_from_cache) || 0, 'image')} read back from this cache instead of encoded since the engine started.${tierLossText(pc.losses)}`);
     },
   };
 }
