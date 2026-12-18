@@ -228,6 +228,10 @@ int wide_rs_mode() {
     if (x == 2)
       std::fprintf(stderr, "exact shared steps: the slice-serial kernel by site and rows (DSGB10_WIDE_EXACT_RS=2: wq_a + wkv up to 80 rows "
                    "and wq_b with the indexer up to 32 on the row-group kernel)\n");
+    else if (x == 1)
+      std::fprintf(stderr, "exact shared steps: the slice-serial kernel at every row count (DSGB10_WIDE_EXACT_RS=1)\n");
+    else
+      std::fprintf(stderr, "exact shared steps: the row-group kernel at every row count (DSGB10_WIDE_EXACT_RS=0)\n");
     return x;
   }();
   return v;
