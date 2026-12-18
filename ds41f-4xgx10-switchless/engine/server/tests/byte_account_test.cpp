@@ -1,6 +1,6 @@
-// common/byte_account.h on the host: the parse of /proc/meminfo and /proc/PID/status texts, the account's arithmetic, the bound on
-// the unexplained remainder (a memory that no listed line accounts for raises it and breaks the bound; one that a line accounts for
-// does not), and the table's shape. Reads this machine's /proc once, for a sanity check of the reader only.
+// common/byte_account.h on the host: the parse of /proc/meminfo and /proc/PID/status texts, the account's parts (GPU, processes,
+// kernel, held: each byte in use is counted once; an allocation moves its own line only), the remainder (CUDA's in-use figure minus the system's)
+// and its bound, a GB10 sample placed exactly once, and the table's shape. Reads this machine's /proc once, for a sanity check of the reader only.
 #include <cstdio>
 #include <string>
 
@@ -26,29 +26,51 @@ int main() {
   check(ba::parse_vmrss("Name:\tx\nVmPeak:\t 99 kB\nVmRSS:\t  1234 kB\nVmSwap:\t0 kB\n") == 1234ull << 10, "VmRSS is read");
   check(ba::parse_vmrss("Name:\tx\n") == 0, "a status with no VmRSS reads 0");
 
-  s.device_used = 60ull << 30, s.own_rss = 3ull << 30, s.others_rss = 4ull << 30;
-  const int64_t used = ba::used_of(s), expl = ba::explained_of(s);
-  check(used == (int64_t)(s.total - s.avail) && expl == (int64_t)(s.device_used + s.own_rss + s.others_rss + s.slab + s.kernel_stack + s.page_tables + s.shmem),
-        "used = MemTotal - MemAvailable; explained = the listed parts");
-  check(ba::unexplained_of(s) == used - expl, "the remainder is used less explained");
-  // a memory nothing accounts for: MemAvailable falls by 2 GiB, no listed line moves
+  s.device_used = (uint64_t)ba::used_of(s), s.own_rss = 3ull << 30, s.others_rss = 4ull << 30;  // as on a GB10: CUDA's in-use figure equals the system's
+  const int64_t used = ba::used_of(s);
+  check(used == (int64_t)(s.total - s.avail) && ba::explained_of(s) == used,
+        "used = MemTotal - MemAvailable; GPU + processes + kernel + held place every byte of it once");
+  check(ba::unexplained_of(s) == (int64_t)s.device_used - used, "the remainder is CUDA's in use less the system's");
+  // a GPU allocation: free memory falls by 2 GiB and so does MemAvailable; no meminfo field holds it
   ba::Sample t = s;
-  t.avail -= 2ull << 30;
-  check(ba::unexplained_of(t) == ba::unexplained_of(s) + (2ll << 30), "memory that no line accounts for raises the remainder by exactly its size");
-  // memory a line accounts for: the other processes grow by 2 GiB and MemAvailable falls by the same
+  t.free -= 2ull << 30, t.avail -= 2ull << 30;
+  check(ba::gpu_of(t) == ba::gpu_of(s) + (2ll << 30) && t.anon == s.anon && ba::held_of(t) == ba::held_of(s),
+        "a GPU allocation raises the GPU line by exactly its size and no other");
+  // a process's allocation: AnonPages grows by 2 GiB from free memory
   ba::Sample u = s;
-  u.avail -= 2ull << 30, u.others_rss += 2ull << 30;
-  check(ba::unexplained_of(u) == ba::unexplained_of(s), "memory a line accounts for leaves the remainder where it was");
+  u.free -= 2ull << 30, u.avail -= 2ull << 30, u.anon += 2ull << 30;
+  check(ba::gpu_of(u) == ba::gpu_of(s) && u.anon == s.anon + (2ull << 30) && ba::explained_of(u) == ba::used_of(u),
+        "a process's allocation raises the processes' line, not the GPU's");
+  // page cache that can be given back: Cached grows from free memory, MemAvailable stays
+  ba::Sample c = s;
+  c.free -= 1ull << 30, c.cached += 1ull << 30;
+  check(ba::gpu_of(c) == ba::gpu_of(s) && ba::held_of(c) == ba::held_of(s) && ba::used_of(c) == ba::used_of(s),
+        "page cache the kernel can give back is in no line");
+  // CUDA counts 2 GiB that the system does not: the remainder moves by exactly that
+  ba::Sample w = s;
+  w.device_used += 2ull << 30;
+  check(ba::unexplained_of(w) == ba::unexplained_of(s) + (2ll << 30), "a gap between CUDA's counter and the system's raises the remainder by its size");
   const uint64_t bound = (uint64_t)(ba::unexplained_of(s) < 0 ? -ba::unexplained_of(s) : ba::unexplained_of(s)) + (1ull << 30);
-  check(ba::within(s, bound) && !ba::within(t, bound), "the bound holds for the account and breaks for a remainder that grew past it");
-  check(ba::within(t, 0), "an unset bound (0) bounds nothing");
+  check(ba::within(s, bound) && !ba::within(w, bound - (1ull << 29)), "the bound holds for the account and breaks for a remainder that grew past it");
+  check(ba::within(w, 0), "an unset bound (0) bounds nothing");
   ba::Sample v = s;
-  v.avail += 8ull << 30;
-  check(ba::unexplained_of(v) < ba::unexplained_of(s) && !ba::within(v, 1ull << 20), "the bound is two-sided: an account over-explained fails it too");
+  v.device_used -= 8ull << 30;
+  check(ba::unexplained_of(v) < ba::unexplained_of(s) && !ba::within(v, 1ull << 20), "the bound is two-sided: CUDA counting less fails it too");
+
+  // GB10 (unified memory): CUDA's in-use figure is the system's own counter, every process's (main.cpp reads dtotal - dfree). A sample
+  // as a Spark gives it must be placed exactly once: nothing left over, nothing counted twice.
+  const char* gb =
+      "MemTotal:       127617024 kB\nMemFree:          4300000 kB\nMemAvailable:    5650000 kB\nBuffers:            9000 kB\n"
+      "Cached:          2100000 kB\nSwapCached:            0 kB\nAnonPages:       1900000 kB\nShmem:           1450000 kB\n"
+      "Slab:              700000 kB\nKernelStack:        40000 kB\nPageTables:         30000 kB\n";
+  ba::Sample g;
+  ba::parse_meminfo(gb, &g);
+  g.device_used = (uint64_t)ba::used_of(g), g.own_rss = 2600000ull << 10, g.others_rss = 900000ull << 10;
+  check(ba::unexplained_of(g) == 0, "GB10: CUDA's in use is the system's; the account places it once, the remainder is 0");
 
   ba::Sample all[4] = {s, t, u, v};
   const std::string tab = ba::table(all, 4);
-  check(tab.find("unexplained remainder") != std::string::npos && tab.find("MemAvailable") != std::string::npos &&
+  check(tab.find("unexplained remainder") != std::string::npos && tab.find("GPU memory") != std::string::npos && tab.find("MemAvailable") != std::string::npos &&
             tab.find("byte account") != std::string::npos,
         "the table has the remainder as its own row");
 

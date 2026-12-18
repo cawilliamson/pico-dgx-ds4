@@ -33,7 +33,7 @@ Many tests carry a control: a deliberately wrong rule, build or input that must 
 | `admit_test` | The admission count for a request whose conversation is partly on the SSD tier, and the read-back's budget. |
 | `alloc_seal_test` | Allocation scopes before and after the sizing read; an outside allocation is printed once a site. |
 | `bounds_test` | The output queue's cap and the prompts' byte budget. |
-| `byte_account_test` | The byte account at ready: meminfo and status texts, the remainder, its bound. |
+| `byte_account_test` | The byte account once the engine is ready: the meminfo and status texts, the parts that count each byte in use once (GPU, processes, kernel, held), a GB10 sample, and the remainder (CUDA's in-use figure minus the system's) with its bound. |
 | `cancel_test` | A client that left: every queue is swept for its request. |
 | `ctl_word_test` | Rank 0's 64-bit control word: an entry's cancel bit at 32 + k, the low half unchanged. |
 | `drift_test` | What keeps rank 0's host memory from growing with the conversations served under steady traffic. Controls: `-DPICO_OLD_DRIFT`, `-DPICO_OLD_ENDWORK`. |
