@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "dspark/draft_rule.h"
+#include "kernels/deepselect_rule.h"
 
 namespace model::exact {
 
@@ -135,8 +136,10 @@ inline int narrow_moe(const char* e) {
 // The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
 // line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
 // choices part). DSGB10_PF_OVL_FFN is one of them: a rank without it issues the FFN's all-gather as one collective of four segments where
-// the others issue two, and the ring waits for the missing one. Compared by their texts as each rank sees them, one hash a name; the
-// confidence network's file by its content.
+// the others issue two, and the ring waits for the missing one.
+// Not in it: DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h). It changes how a rank's own rows are selected, but the picks are
+// the same bit for bit and no collective depends on it, so ranks that differ still agree on every byte they exchange.
+// Compared by their texts as each rank sees them, one hash per name; the confidence network's file by its content.
 inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
                                             "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
@@ -235,6 +238,8 @@ inline int env_error(char* msg, size_t n) {
                          std::getenv("DSGB10_DRAFT_HEAD4_BATCH"), dspark::rule::kMaxPassRows), 1;
   if (pf_ovl_ffn(std::getenv("DSGB10_PF_OVL_FFN")) < 0)
     return std::snprintf(msg, n, "DSGB10_PF_OVL_FFN=%s: 0 or 1", std::getenv("DSGB10_PF_OVL_FFN")), 1;
+  if (dsk::deepselect::mode(std::getenv("DSGB10_PF_DEEPSELECT")) < 0)
+    return std::snprintf(msg, n, "DSGB10_PF_DEEPSELECT=%s: 0, 1 or 2", std::getenv("DSGB10_PF_DEEPSELECT")), 1;
   if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;

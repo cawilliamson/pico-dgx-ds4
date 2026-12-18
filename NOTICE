@@ -38,6 +38,8 @@ with its licence:
 - `ds41f-4xgx10-switchless/engine/model/prefill.cu` (`ffn_p`'s all-gather under the shared expert) and
   `engine/kernels/prefill.cu` (`moe_shared_rows`): adapted from the repository tu95/tu95-dgx-ds4.1 (MIT, the same LICENSE
   as this tree).
+- `ds41f-4xgx10-switchless/engine/kernels/prefill_index.cu` (the DeepSelect kernels: the waves, the candidate compaction): adapted from
+  the repository tu95/tu95-dgx-ds4.1 (MIT, the same LICENSE as this tree).
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.

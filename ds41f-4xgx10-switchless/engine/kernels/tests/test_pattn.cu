@@ -484,6 +484,91 @@ void test_index_synth(int R, int ctx, int ratio, bool pool, int batch) {
   if (pool) report_rows(std::string(nm) + " pool", rows_equal(pgot.host(), pref.host(), R, KB, &bad), R);
 }
 
+// DeepSelect (DSGB10_PF_DEEPSELECT, kernels/prefill_index.cu) against the scores written and selected (mode 0): the same positions and
+// keys for every row, bit for bit, on random queries and
+//   kind 0  random keys;
+//   kind 1  every position's key the same (all scores of a row equal: only the position tells them apart);
+//   kind 2  the 70 blocks of 256 positions that the last wave scores first (the steps from the last wave's start; DeepSelect's visiting
+//           order is mirrored below) with the same key and a large scale, and positive head weights: in that wave 17,920 positions hold
+//           the row's maxima, all equal, more than a row's candidate room (the rows must overflow into the exact kernel);
+//   kind 3  the same key everywhere and 8 scales: a few hundred different scores, many equal, ties at the threshold by the thousand.
+// R rows ending at 2 n positions' context (ratio 2), the pool through a shuffled chunk list (the picks are pool entries).
+__global__ void fill_const_f32(float* p, size_t n, float v) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = v;
+}
+// the blocks visited at steps [s0, s0 + cnt) of a scan of nblk blocks in steps of `perm` (kernels/prefill_index.cu ds_coprime): their
+// 256 positions' keys, 64 bytes kb and 4 scale bytes sb each, wherever the list puts them
+__global__ void fill_positions(uint8_t* kk, uint8_t* ksc, const uint32_t* list, int s0, int cnt, int nblk, int perm, uint8_t kb, uint8_t sb) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < (size_t)cnt * 256; i += (size_t)gridDim.x * blockDim.x) {
+    const uint64_t step = (uint64_t)s0 + i / 256;
+    const uint32_t p = (uint32_t)((step * (uint32_t)perm) % (uint32_t)nblk) * 256u + (uint32_t)(i % 256);
+    const size_t e = ((size_t)list[p >> attn::kChunkShift] << attn::kChunkShift) | (p & (attn::kChunkEntries - 1));
+    for (int b = 0; b < 64; ++b) kk[e * 64 + b] = kb;
+    for (int b = 0; b < 4; ++b) ksc[e * 4 + b] = sb;
+  }
+}
+void test_index_deepselect_case(int n, int kind, int R, int batch) {
+  const int ratio = 2, ctx = n * ratio, K = 512, stride = (n + 255) / 256 * 256;
+  const int nch = attn_test::whole_chunks(n + 64);
+  const size_t cap = (size_t)nch * attn::kChunkEntries;
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = ctx - R + r;
+  Dev<int> pos(ph.data(), R);
+  Dev<uint8_t> qq((size_t)R * 32 * 64), kk(cap * 64), ksc(cap * 4), qsc8((size_t)R * 32 * 4);
+  Dev<float> qw((size_t)R * 32);
+  rnd_u8(qq, 0xFF, 0);
+  rnd_u8(qsc8, 7, 122);
+  if (kind == 1) rnd_u8(kk, 0, 0x5a), rnd_u8(ksc, 0, 122);
+  else if (kind == 3) rnd_u8(kk, 0, 0x5a), rnd_u8(ksc, 7, 120);
+  else rnd_u8(kk, 0xFF, 0), rnd_u8(ksc, 7, 120);
+  if (kind == 2) fill_const_f32<<<64, 256>>>(qw.p, qw.n, 0x1p-6f);
+  else fill_w<<<512, 256>>>(qw.p, qw.n, g_seed++);
+  std::vector<uint32_t> perm(nch);  // a shuffled chunk list: position p's entry is not p
+  for (int i = 0; i < nch; ++i) perm[i] = (uint32_t)i;
+  std::shuffle(perm.begin(), perm.end(), std::mt19937(1234u + n + kind));
+  Dev<uint32_t> list(perm.data(), perm.size());
+  if (kind == 2) {  // the blocks of steps [s0, s0 + 70): s0 is where the last wave starts (8, then x4 while below nblk: 8, 32, 128, ...)
+    const int nblk = (n + 255) / 256;
+    int s0 = 8, perm = std::max(1, (int)(nblk * 0.6180339887498949));  // kernels/prefill_index.cu: ds_gcd / ds_coprime
+    for (int w = 8; w < nblk; w *= 4) s0 = w;
+    while (std::__gcd(perm, nblk) != 1) ++perm;
+    if (nblk <= 16) s0 = 0;
+    fill_positions<<<256, 256>>>(kk.p, ksc.p, list.p, s0, 70, nblk, perm, 0x5a, 0x82);
+  }
+  attn::IndexQ q{qq.p, reinterpret_cast<uint32_t*>(qsc8.p), qw.p};
+  attn::IndexKeys ik{kk.p, ksc.p, (int)cap};
+  ik.list = list.p, ik.list_stride = nch;
+  Dev<uint16_t> scratch((size_t)batch * stride);
+  Dev<int> top0((size_t)R * K), top1((size_t)R * K);
+  Dev<uint16_t> key0((size_t)R * K), key1((size_t)R * K);
+  dsk::index_deepselect(0);
+  dsk::index_topk_p(q, pos.p, R, ratio, ik, n, batch, scratch.p, stride, K, top0.p, key0.p, nullptr, 0, nullptr, nullptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  dsk::index_deepselect(2);
+  CUDA_CHECK(cudaMemset(scratch.p, 0xAB, scratch.n * 2));  // the room: nothing of the scores may be read
+  dsk::index_topk_p(q, pos.p, R, ratio, ik, n, batch, scratch.p, stride, K, top1.p, key1.p, nullptr, 0, nullptr, nullptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const int ovf = dsk::index_deepselect_overflow_rows(scratch.p, R, batch, stride, 0);
+  dsk::index_deepselect(0);
+  char nm[96];
+  std::snprintf(nm, sizeof nm, "deepselect n=%d %s R=%d", n, kind == 0 ? "random" : kind == 1 ? "all equal" : kind == 2 ? "equal maxima" : "ties", R);
+  int bad;
+  const int okp = rows_equal(top1.host(), top0.host(), R, K, &bad);
+  auto k1 = key1.host(), k0 = key0.host();
+  int okk = 0;
+  for (int r = 0; r < R; ++r) okk += std::equal(k1.begin() + (size_t)r * K, k1.begin() + (size_t)(r + 1) * K, k0.begin() + (size_t)r * K);
+  report_rows(std::string(nm) + " positions", okp, R);
+  report_rows(std::string(nm) + " keys", okk, R);
+  const bool must = kind == 2;  // the third kind must reach the exact kernel
+  const bool ok = ovf >= 0 && (!must || ovf > 0);
+  if (!ok) ++g_failures;
+  std::printf("%-44s rows that overflowed their room into the exact kernel: %d %s\n", nm, ovf, ok ? "ok" : "FAIL");
+}
+void test_index_deepselect() {
+  for (int n : {32768, 131072, 524288, 1048576, 2097152})
+    for (int kind = 0; kind < 4; ++kind) test_index_deepselect_case(n, kind, 256, 128);
+}
+
 // The prefill call of the case's index-source layers: keys against attn's, top-k against model.py's
 // (and layer 20's pool against its candidate mask)
 void test_index_case(const std::string& dir) {
@@ -942,6 +1027,7 @@ int main(int argc, char** argv) {
     for (const char* c : {"l2", "l20"})
       if (npy_exists(g_root + "/" + c + "/manifest.json")) test_index_case(g_root + "/" + c);
   }
+  if (want("index") || want("deepselect")) test_index_deepselect();
   if (want("comp")) {
     test_comp_synth(300, 2, 0);
     test_comp_synth(1001, 2, 4097);  // odd start: row 0 completes the carry's group

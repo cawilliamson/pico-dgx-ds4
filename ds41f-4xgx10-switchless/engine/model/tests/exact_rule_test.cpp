@@ -19,6 +19,8 @@
 //  H12 DSGB10_DRAFT_FP4: unset, empty and 0 are none; 1..15 are values (a sum of 1, 2, 4 and 8); 16 and up, signs and text are refused;
 //      env_error names a value outside them with its text
 //  H13 DSGB10_PF_OVL_FFN: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
+//  H14 DSGB10_PF_DEEPSELECT (kernels/deepselect_rule.h): unset, empty, 0, 1 and 2 are values; 3, signs, spaces and text are refused;
+//      env_error names it
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -320,6 +322,22 @@ int main() {
     check(env_error(msg, sizeof msg) == 0, "H13 env_error: 1 is good");
     if (old) setenv("DSGB10_PF_OVL_FFN", keep.c_str(), 1);
     else unsetenv("DSGB10_PF_OVL_FFN");
+  }
+
+  // H14 DSGB10_PF_DEEPSELECT
+  {
+    using dsk::deepselect::mode;
+    check(mode(nullptr) == 0 && mode("") == 0 && mode("0") == 0 && mode("1") == 1 && mode("2") == 2, "H14 unset, empty, 0, 1, 2");
+    for (const char* t : {"3", "10", "01", "-1", "+1", " 1", "1 ", "on", "true"}) check(mode(t) == -1, t);
+    const char* old = std::getenv("DSGB10_PF_DEEPSELECT");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_PF_DEEPSELECT", "3", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_PF_DEEPSELECT=3"), "H14 env_error names it");
+    setenv("DSGB10_PF_DEEPSELECT", "2", 1);
+    check(env_error(msg, sizeof msg) == 0, "H14 env_error: 2 is good");
+    if (old) setenv("DSGB10_PF_DEEPSELECT", keep.c_str(), 1);
+    else unsetenv("DSGB10_PF_DEEPSELECT");
   }
 
   // the controls: the wrong rules must fail the checks above

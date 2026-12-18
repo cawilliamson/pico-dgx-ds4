@@ -70,6 +70,8 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_DRAFT_HEAD4_BATCH", "160"}, {"DSGB10_DRAFT_SPLITS", "1"},
     // prompt passes of 1,024 rows or more: the FFN's all-gather overlaps the shared expert (the same bits)
     {"DSGB10_PF_OVL_FFN", "1"},
+    // long prompts: the indexer's top 512 without writing the scores (the same picks)
+    {"DSGB10_PF_DEEPSELECT", "1"},
 };
 #else
 inline constexpr Flag kFlags[1] = {{nullptr, nullptr, false}};

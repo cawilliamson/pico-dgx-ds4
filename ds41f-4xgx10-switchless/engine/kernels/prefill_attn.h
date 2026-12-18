@@ -35,6 +35,14 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
+// DeepSelect (DSGB10_PF_DEEPSELECT, kernels/deepselect_rule.h; once at the start, default 0): index_topk_p without bkeys, with kmax 512
+// and a scan of 98,304 positions or more (mode 2: 4,096 or more) scores the rows in waves and keeps only the positions that can
+// still reach the top 512, in the caller's score buffer, as many rows at a time as it holds (the same picks, bit for bit). A row
+// whose survivors outgrow its room (ties, a block of equal maxima) is selected exactly by a kernel of its own.
+void index_deepselect(int mode);
+// Test hook: after an index_topk_p call (the same rows, batch and keys_stride) that DeepSelect took, how many rows of its first chunk
+// overflowed their room (the whole call when the buffer holds all its rows); 0 when none, -1 when DeepSelect would not take that call.
+int index_deepselect_overflow_rows(const uint16_t* keys, int rows, int batch, int keys_stride, cudaStream_t s);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];

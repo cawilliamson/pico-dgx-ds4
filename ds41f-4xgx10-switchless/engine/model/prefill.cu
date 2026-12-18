@@ -31,6 +31,7 @@
 #include "model/prefill.h"
 
 #include "model/exact_rule.h"
+#include "kernels/deepselect_rule.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -62,6 +63,13 @@ struct StandingAlloc {
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
+  {  // DSGB10_PF_DEEPSELECT: a value outside 0 to 2 stops the start (exact::env_error)
+    const int ds = std::max(0, dsk::deepselect::mode(std::getenv("DSGB10_PF_DEEPSELECT")));
+    dsk::index_deepselect(ds);
+    if (ds)
+      std::printf("rank %d: the indexer's top 512 by DeepSelect (DSGB10_PF_DEEPSELECT=%d): scans of %d positions or more\n", rank, ds,
+                  ds == 2 ? dsk::deepselect::kMinPositionsAny : dsk::deepselect::kMinPositions);
+  }
   size_t free0 = 0, free1 = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   pf = std::make_unique<Prefill>();

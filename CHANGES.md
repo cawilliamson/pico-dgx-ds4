@@ -179,6 +179,11 @@ under the gate, the router and the shared expert. Adapted from tu95/tu95-dgx-ds4
 - Setting: `DSGB10_PF_OVL_FFN` (`1`; `0` turns it off; every rank).
 - Measured: a 117K-token prompt 1.2 % faster. Bit-equal.
 
+**DeepSelect.** A long prompt's indexer keeps each row's top 512 without writing the scores: blocks of positions are scored in waves
+and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dgx-ds4.1.
+- Setting: `DSGB10_PF_DEEPSELECT` (`1`, from scans of 98,304 positions; `0` turns it off).
+- Measured: a 1.16M-token prompt 4.0 % faster. Bit-equal.
+
 ## Weights and kernels
 
 All of these are bit-equal. [`docs/kernel-trims.md`](docs/kernel-trims.md), [`docs/batching.md`](docs/batching.md)

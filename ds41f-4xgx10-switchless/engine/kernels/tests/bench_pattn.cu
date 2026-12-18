@@ -2,7 +2,8 @@
 // decode-shaped kernels, on synthetic state: a chunk of R rows ending at a context of ctx tokens, 16 heads
 // (TP=4). Every timed replay is a CUDA graph launched after an L2 flush (median of N), as attn's bench.
 //   bench_pattn [--rows R] [--iters N] [--only attn|index|comp|mhc|mhcr|mhcs|dec|layer] [--ref] [--kmax 0,512]
-//               [--batch 64,128] [--gemm-ms G] ctx...
+//               [--batch 64,128] [--gemm-ms G] [--deepselect] ctx...
+// --deepselect also times the Full layer's top-512 with DeepSelect (index_deepselect(2): at any length) beside each batch's time.
 // --ref also times engine/attn's kernels on the same state. Without --only (or with layer) it ends with the
 // per-layer sums by layer type for each context and the chunk's projected prefill rate with G ms of GEMMs
 // per layer (default 15.22, kernels/README.md at M = 4096), then CED's decoder replay (docs/ced.md: the
@@ -26,6 +27,7 @@ using namespace attn_test;
 
 namespace {
 
+bool g_ds = false;                 // --deepselect
 std::map<std::string, float> g_t;  // results by name, for the per-layer sums
 std::string key(const char* what, int a, int b = -1) {
   return std::string(what) + "/" + std::to_string(a) + (b >= 0 ? "/" + std::to_string(b) : "");
@@ -209,6 +211,14 @@ void bench_index(Timer& T, int R, int ctx, bool ref, const std::vector<int>& bat
                           pl.p, pk.p, T.s);
       });
       std::printf("index ctx %6d %-34s       scores + top-k in batches of %4d rows: %8.1f us\n", ctx, nm, b, tb);
+      if (g_ds && !pool && b <= rows) {  // DeepSelect: the same picks from the same buffer, no scores written
+        dsk::index_deepselect(2);
+        const float td = T.us([&] {
+          dsk::index_topk_p(q, pos.p, rows, ratio, ik, n, b, keys.p, stride, K, top.p, ky.p, nullptr, KB, pl.p, pk.p, T.s);
+        });
+        dsk::index_deepselect(0);
+        std::printf("index ctx %6d %-34s       DeepSelect, room of batches of %4d rows:  %8.1f us (x%.2f)\n", ctx, nm, b, td, tb / td);
+      }
       const std::string k = key(which ? "pool" : "index", ctx);
       if (!g_t.count(k) || tb < g_t[k]) g_t[k] = tb;
     }
@@ -567,6 +577,7 @@ int main(int argc, char** argv) {
     else if (a == "--iters") iters = std::atoi(argv[++i]);
     else if (a == "--only") only = argv[++i];
     else if (a == "--ref") ref = true;
+    else if (a == "--deepselect") g_ds = true;
     else if (a == "--gemm-ms") gemm_ms = std::atof(argv[++i]);
     else if (a == "--batch") {
       batches.clear();
