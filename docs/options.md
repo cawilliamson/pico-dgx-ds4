@@ -261,6 +261,7 @@ Retired flags (`--slot-gib`, `--session-gib`, `--session-margin-gib`, `--no-vmm`
 | `DSGB10_NARROW_MOE=N` | 0 | Steps of N to 16 rows through the router and the wide experts' kernels (same bits). It bypasses `DSK_DOWN16`'s kernel; the two do not stack. |
 | `DSGB10_GATE_SEP=1[,LO,HI]` | off | In steps of LO to HI rows (2 to 4), an empty kernel between the router gate and the MoE. Same bits. |
 | `DSGB10_PF_DP_ROWS=N` | 1024 | The fewest tokens a PP pass needs for `DSGB10_PF_DP`. |
+| `DSGB10_PF_OVL_FFN=1` | served: 1 (0: off) | In a prefill pass of 1,024 rows or more the FFN's all-gather travels on the comm stream under the gate, the router and the shared expert of the rank's own rows, then the routes' under the shared expert of the other rows, in place of the main stream standing at one gather. The same bits: each row's shared expert is the same kernel's, and the MoE then runs without its shared-expert phase. Every rank (a difference is refused at the start). |
 | `DSGB10_PF_DWS=N` | 4096 | The prefill down kernel with a mover warp from N rows (0: never). Not used when `DSGB10_PF_TUNE` has `down`. |
 | `DSGB10_PF_DOWN_CS=1` | off | The prefill down kernel reads the coded scales (same bits). |
 | `DSGB10_DRAFT1_GEMM=0` | on | In the one-pass batch draft, wq_b, wo_a and wo_b as GEMV calls too. |

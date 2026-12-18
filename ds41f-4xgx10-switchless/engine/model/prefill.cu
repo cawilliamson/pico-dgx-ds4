@@ -30,6 +30,8 @@
 // [P - 128, P) as a chunk of 128 rows whose window starts at P - 128 (ced_replay), and the head reads it.
 #include "model/prefill.h"
 
+#include "model/exact_rule.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +87,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&p.cs, cudaStreamNonBlocking, hi));
     for (auto& e : p.ev_grp) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_cs, cudaEventDisableTiming));
+    p.ovl_ffn = exact::pf_ovl_ffn(std::getenv("DSGB10_PF_OVL_FFN")) == 1;  // a value outside 0 and 1 stops the start (exact::env_error)
+    if (p.ovl_ffn)
+      std::printf("rank %d: the FFN's all-gather under the shared expert (DSGB10_PF_OVL_FFN): passes of %d rows or more\n", rank, kOvlFfnRows);
     const char* ps = std::getenv("DSGB10_PF_STALL");
     p.stall = ps && std::atoi(ps) != 0;
     if (p.stall) {
@@ -558,12 +563,24 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
 // ---- FFN ---------------------------------------------------------------------------------------------
 
 // On entry y / yq / ys hold this rank's rows' normed input and f_post / f_comb their mixes.
+//
+// DSGB10_PF_OVL_FFN, passes of kOvlFfnRows rows or more (Adapted from tu95/tu95-dgx-ds4.1, MIT): the main stream waits at the
+// all-gather of every row's act_quant and routes before the MoE, and the shared expert needs only the act_quant. So the gather goes
+// out in two parts on the comm stream (the same bytes, in the same order within each), and the main stream works while each is in flight:
+//   1. yq / ys travel while it runs the gate, the router and the shared expert for this rank's own rows;
+//   2. ridx / rwts travel while it runs the shared expert for the other rows (those before this rank's and those after),
+// and the MoE then runs without its shared-expert phase. A row of the shared expert is the same 576 columns through the same
+// kernel whichever rows it is launched with (moe_shared_rows), and what follows it (bucketing, up, down, the combine, the
+// abliteration's dots of the shared expert's output) finds the workspace whole: the bits of one launch of all the rows.
+// Every rank issues the same two collectives (the switch is compared across the ranks at the start; a pass's rows are the same).
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
-  if (n > 0) {
+  const bool ovl = p.ovl_ffn && M >= kOvlFfnRows;
+  auto route = [&] {  // the gate and routes of this rank's rows
+    if (n == 0) return;
     dsk::gemm_bf16_p(p.rs->y, n, w.gate, kExperts, kDim, p.rs->gl, st);
     dsk::router_topk(p.rs->gl, w.gate_bias, n, kExperts, p.rs->ridx + (size_t)r0 * kTopK, p.rs->rwts + (size_t)r0 * kTopK,
                      kRouteScale, st);
@@ -572,13 +589,31 @@ void Model::Impl::ffn_p(int L, int M) {
         dsk::router_topk(p.rs->gl + (size_t)i0 * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
                          p.rs->ridx + (size_t)(r0 + i0) * kTopK, p.rs->rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
+  };
+  if (ovl) {
+    const comm::AgSeg agy[2] = {{p.rs->yq + (size_t)r0 * kDim, p.rs->yq, (size_t)Q * kDim},
+                                {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)}};
+    cs_after(p, st, 0);  // the comm stream continues after the boundary that produced yq / ys
+    comm::allgather_multi(ch, agy, 2, p.cs, dsk::prefill_rs_blocks());
+    route();
+    if (n > 0) dsk::moe_shared_rows(p.rs->yq, p.rs->ys, r0, n, M, kExperts, w.moe, p.rs->moe_ws, st);
+    rs_join(p, st, 2);  // every row's yq / ys are here
+    const comm::AgSeg agr[2] = {{p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
+                                {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
+    cs_after(p, st, 1);  // after the router
+    comm::allgather_multi(ch, agr, 2, p.cs, dsk::prefill_rs_blocks());
+    if (r0 > 0) dsk::moe_shared_rows(p.rs->yq, p.rs->ys, 0, std::min(r0, M), M, kExperts, w.moe, p.rs->moe_ws, st);
+    if (r0 + n < M) dsk::moe_shared_rows(p.rs->yq, p.rs->ys, r0 + n, M - (r0 + n), M, kExperts, w.moe, p.rs->moe_ws, st);
+    rs_join(p, st, 2);  // every row's routes are here
+  } else {
+    route();
+    // every row's act_quant and routes for the MoE
+    const comm::AgSeg ag[4] = {{p.rs->yq + (size_t)r0 * kDim, p.rs->yq, (size_t)Q * kDim},
+                               {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)},
+                               {p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
+                               {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag, 4, st);
   }
-  // every row's act_quant and routes for the MoE
-  const comm::AgSeg ag[4] = {{p.rs->yq + (size_t)r0 * kDim, p.rs->yq, (size_t)Q * kDim},
-                             {p.rs->ys + (size_t)r0 * (kDim / 32), p.rs->ys, (size_t)Q * (kDim / 32)},
-                             {p.rs->ridx + (size_t)r0 * kTopK, p.rs->ridx, (size_t)Q * kTopK * 4},
-                             {p.rs->rwts + (size_t)r0 * kTopK, p.rs->rwts, (size_t)Q * kTopK * 4}};
-  comm::allgather_multi(ch, ag, 4, st);
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
 #endif
@@ -587,7 +622,7 @@ void Model::Impl::ffn_p(int L, int M) {
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
   dsk::MoePCfg mc;
-  mc.phases = 1 | 2 | 4;
+  mc.phases = ovl ? 1 | 4 : 1 | 2 | 4;  // the shared expert is done when the gather was overlapped
   dsk::moe_prefill(p.rs->yq, p.rs->ys, M, p.rs->ridx, p.rs->rwts, kExperts, w.moe, p.rs->moe_ws, p.ymoe, st, mc);
   const bool fuses = dsk::moe_prefill_fuses(M);
   for (int c = 0; c < kColGroups; ++c) {

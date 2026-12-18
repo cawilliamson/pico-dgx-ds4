@@ -35,6 +35,9 @@ with its licence:
   (the shared expert's 4-bit copy in the 9..16-row kernels) and `engine/dspark/dspark.cu` (the splits rule `pass_splits`,
   the 4-bit body of a batch pass): the work of bonellisystems (author michaeldeblok), adapted from the repository
   shan-krish/pico-dgx-ds4 that carries it, commits ae83a334 and 7ab9b68 (MIT, the same LICENSE as this tree).
+- `ds41f-4xgx10-switchless/engine/model/prefill.cu` (`ffn_p`'s all-gather under the shared expert) and
+  `engine/kernels/prefill.cu` (`moe_shared_rows`): adapted from the repository tu95/tu95-dgx-ds4.1 (MIT, the same LICENSE
+  as this tree).
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.

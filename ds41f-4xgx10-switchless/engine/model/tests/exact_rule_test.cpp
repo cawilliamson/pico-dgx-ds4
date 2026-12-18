@@ -18,6 +18,7 @@
 //  H11 DSGB10_DRAFT_SPLITS: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
 //  H12 DSGB10_DRAFT_FP4: unset, empty and 0 are none; 1..15 are values (a sum of 1, 2, 4 and 8); 16 and up, signs and text are refused;
 //      env_error names a value outside them with its text
+//  H13 DSGB10_PF_OVL_FFN: unset, empty and 0 are off, 1 is on; 2, signs, spaces and text are refused; env_error names it
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -230,8 +231,8 @@ int main() {
               std::strstr(msg, "a different or damaged file") && std::strstr(msg, "hash"),
           "H9 env red: a rank whose confidence network file differs is named");
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
-    static_assert(kAgreeEnvN == 17, "the agreement's names: each one needs its case below");
-    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL"}) {  // each one is compared
+    static_assert(kAgreeEnvN == 18, "the agreement's names: each one needs its case below");
+    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN"}) {  // each one is compared
       int i = 0;
       while (i < kAgreeEnvN && std::strcmp(kAgreeEnv[i], name) != 0) ++i;
       check(i < kAgreeEnvN, "H9 env: the name is in the agreement");
@@ -239,7 +240,7 @@ int main() {
       const uint32_t keep = a[2].env[i];
       a[2].env[i] = env_text_hash("7");
       check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, kAgreeEnv[i]) && std::strstr(msg, "rank 2") &&
-                std::strstr(msg, a[0].env[i] ? "another value" : "unset on rank 0"), "H9 env red: a rank's own DSGB10_CF_TAIL / _WIDE_AR / _RING_RSBAL is named");
+                std::strstr(msg, a[0].env[i] ? "another value" : "unset on rank 0"), "H9 env red: a rank's own DSGB10_CF_TAIL / _WIDE_AR / _RING_RSBAL / _PF_OVL_FFN is named");
       a[2].env[i] = keep;
     }
     a[1].env[2] = 0, a[0].env[2] = env_text_hash("1");  // set on rank 0, unset on rank 1
@@ -304,6 +305,21 @@ int main() {
     check(env_error(msg, sizeof msg) == 0, "H12 env_error: 15 is good");
     if (old) setenv("DSGB10_DRAFT_FP4", keep.c_str(), 1);
     else unsetenv("DSGB10_DRAFT_FP4");
+  }
+
+  // H13 DSGB10_PF_OVL_FFN
+  {
+    check(pf_ovl_ffn(nullptr) == 0 && pf_ovl_ffn("") == 0 && pf_ovl_ffn("0") == 0 && pf_ovl_ffn("1") == 1, "H13 unset, empty, 0 and 1");
+    for (const char* t : {"2", "10", "01", "-1", "+1", " 1", "1 ", "on", "true"}) check(pf_ovl_ffn(t) == -1, t);
+    const char* old = std::getenv("DSGB10_PF_OVL_FFN");
+    const std::string keep = old ? old : "";
+    char msg[200];
+    setenv("DSGB10_PF_OVL_FFN", "2", 1);
+    check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_PF_OVL_FFN=2"), "H13 env_error names it");
+    setenv("DSGB10_PF_OVL_FFN", "1", 1);
+    check(env_error(msg, sizeof msg) == 0, "H13 env_error: 1 is good");
+    if (old) setenv("DSGB10_PF_OVL_FFN", keep.c_str(), 1);
+    else unsetenv("DSGB10_PF_OVL_FFN");
   }
 
   // the controls: the wrong rules must fail the checks above

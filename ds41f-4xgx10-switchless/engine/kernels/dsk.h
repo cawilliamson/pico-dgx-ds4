@@ -542,6 +542,15 @@ bool moe_prefill_fuses(int M);
 // The shared expert's activations that a moe_prefill call of M rows left in ws: hq [M][576] e4m3, hs [M][18] ue8m0
 // (read by model/ablit.h).
 void moe_prefill_shared(void* ws, int M, int E, const uint8_t** hq, const uint8_t** hs);
+// The shared expert (this rank's 576 intermediate columns) for rows [row0, row0 + nrows) of a chunk of M rows: moe_prefill's phase 2
+// on those rows, written to the rows' places in the workspace (what moe_prefill_shared returns, and the output below). A row's
+// result does not depend on the rows launched with it (k_gemm_fp8: each output is one chain of block-scaled MMAs over K in order,
+// with no split of K and nothing shared between rows; the tile shape only says which warp holds which outputs), so launches that
+// cover [0, M) between them leave the workspace as one launch of all M rows (cfg.phases & 2) does, bit for bit.
+void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E, const MoeWeights& w, void* ws,
+                     cudaStream_t st);
+// The shared expert's output rows [M][5120] (bf16) in the workspace (the combine adds them last; tests read them).
+const __nv_bfloat16* moe_prefill_shared_out(void* ws, int M, int E);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
 // down done for them) fused into their reduce-scatter by rows over the ring. Rank k gets rows
 // [k rq, (k + 1) rq) (rows past M count as zeros): the four ranks' sums added in rank order and

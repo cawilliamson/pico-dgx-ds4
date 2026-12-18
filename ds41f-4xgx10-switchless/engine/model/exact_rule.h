@@ -13,6 +13,9 @@
 //   DSGB10_WIDE_EXACT_GQ    0 | 2 | 4 (+16)   moe_rows' groups of 16 row slots a pass; + 16: the raw scales are read
 //   DSGB10_WIDE_EXACT_SH    0 | 1       with the row-group MoE (bits 8 and 64): the shared expert's tasks on the side stream, beside the gate and the
 //                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
+//   DSGB10_PF_OVL_FFN       0 | 1       the FFN of a prefill pass of 1,024 rows or more: its all-gather runs on the comm stream, the inputs
+//                                       overlapping the gate, the router and the shared expert for the rank's own rows, then the routes
+//                                       overlapping the shared expert for the other rows (bits unchanged; model/prefill.cu ffn_p)
 //   DSGB10_R16_EXACT        0..63       test only: the 9..16-row families run as two groups of 8 rows (bits as WIDE_EXACT, 32 the head)
 #pragma once
 #include <cstdint>
@@ -103,6 +106,11 @@ inline int wide_exact_sh(const char* e, bool follow) {
   int v;
   return parse_uint(e, &v) && v <= 1 && e[1] == 0 ? v : -1;
 }
+inline int pf_ovl_ffn(const char* e) {
+  if (!e || !*e) return 0;
+  int v;
+  return parse_uint(e, &v) && v <= 1 && e[1] == 0 ? v : -1;
+}
 inline int r16_exact(const char* e) {
   if (!e || !*e) return 0;
   int v;
@@ -126,11 +134,13 @@ inline int narrow_moe(const char* e) {
 // and DSGB10_BATCH_TRIM_COST (tc): each rank fills its own StepIn / gate graph from them, and the gate chooses the rows from them.
 // The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
 // line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
-// choices part). Compared by their texts as each rank sees them, one hash a name; the confidence network's file by its content.
+// choices part). DSGB10_PF_OVL_FFN is one of them: a rank without it issues the FFN's all-gather as one collective of four segments where
+// the others issue two, and the ring waits for the missing one. Compared by their texts as each rank sees them, one hash a name; the
+// confidence network's file by its content.
 inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
                                             "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
                                             "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
-                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL"};
+                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL", "DSGB10_PF_OVL_FFN"};
 inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
 // Not in it: the drafter's DSGB10_DRAFT_HEAD4_BATCH, DSGB10_DRAFT_FP4 and DSGB10_DRAFT_SPLITS (dspark/draft_rule.h). They change only the numbers a
 // rank computes for its own share (its vocabulary slice's logits, its heads' attention, its share of the weights), and every rank takes the drafts and the
@@ -223,6 +233,8 @@ inline int env_error(char* msg, size_t n) {
   if (dspark::rule::head4_batch(std::getenv("DSGB10_DRAFT_HEAD4_BATCH")) < 0)
     return std::snprintf(msg, n, "DSGB10_DRAFT_HEAD4_BATCH=%s: 0, or 1..%d (the most rows of a draft pass)",
                          std::getenv("DSGB10_DRAFT_HEAD4_BATCH"), dspark::rule::kMaxPassRows), 1;
+  if (pf_ovl_ffn(std::getenv("DSGB10_PF_OVL_FFN")) < 0)
+    return std::snprintf(msg, n, "DSGB10_PF_OVL_FFN=%s: 0 or 1", std::getenv("DSGB10_PF_OVL_FFN")), 1;
   if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;

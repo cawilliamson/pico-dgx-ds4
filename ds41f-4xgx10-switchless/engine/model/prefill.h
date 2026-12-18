@@ -36,6 +36,7 @@ constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY +
 // The MoE's down and combine run in column groups, and each group's reduce-scatter goes out on the
 // comm stream while the next group computes.
 constexpr int kColGroups = 4, kGroupCols = kDim / kColGroups;
+constexpr int kOvlFfnRows = 1024;  // DSGB10_PF_OVL_FFN: it applies to passes of at least this many rows
 
 // Weights the sequence-parallel parts need whole: every rank's slices, gathered on the first prefill.
 struct PLayer {
@@ -105,9 +106,12 @@ struct Prefill {
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
   // The join clock (DSGB10_PF_STALL, off: nothing below is created or recorded): a timing-event pair around the main
-  // stream's wait at each rs_join of the encoder layers, the join's kind (0 the attention's, 1 the MoE's) and the
-  // joins of the chunk in progress; one pair recorded back to back at the chunk's start reads what a pair costs by itself.
-  static constexpr int kJoinMax = 2 * kLayers;
+  // stream's wait at each rs_join of the encoder layers, the join's kind (0 is the attention's, 1 the MoE's, 2 the FFN's
+  // all-gather's: DSGB10_PF_OVL_FFN, two per layer) and the joins of the chunk in progress; one pair recorded back to back
+  // at the chunk's start reads what a pair costs by itself.
+  static constexpr int kJoinMax = 4 * kLayers;
+  // DSGB10_PF_OVL_FFN, read once at the allocation: the FFN of a pass of kOvlFfnRows rows or more gathers while its own work runs
+  bool ovl_ffn = false;
   bool stall = false;  // the switch, read once at allocation
   bool jn_on = false;  // the chunk's encoder layers are running: rs_join records its pair
   int jn_n = 0;        // pairs recorded in the chunk in progress (reset at its start)

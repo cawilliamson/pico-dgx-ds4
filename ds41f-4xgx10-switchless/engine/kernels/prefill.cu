@@ -2415,6 +2415,20 @@ void moe_prefill_shared(void* ws, int M, int E, const uint8_t** hq, const uint8_
   *hs = b.shs;
 }
 
+const __nv_bfloat16* moe_prefill_shared_out(void* ws, int M, int E) { return carve(ws, M, E).shout; }
+
+// Adapted from tu95/tu95-dgx-ds4.1 (MIT): the shared expert on a range of rows, to run while the FFN's all-gather travels.
+void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E, const MoeWeights& w, void* ws,
+                     cudaStream_t st) {
+  if (nrows <= 0) return;
+  if (row0 < 0 || row0 + nrows > M) die("moe_shared_rows: rows %d +%d of %d", row0, nrows, M);
+  const MoePWs b = carve(ws, M, E);
+  gemm_fp8_swiglu_p(xq + (size_t)row0 * kDimP, xs + (size_t)row0 * kKB1P, nrows, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP,
+                    kDimP, b.shq + (size_t)row0 * kInterP, b.shs + (size_t)row0 * kKB2P, st);
+  const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout + (size_t)row0 * kDimP, kDimP};
+  gemm_fp8_p(b.shq + (size_t)row0 * kInterP, b.shs + (size_t)row0 * kKB2P, nrows, &sh2, 1, kInterP, st);
+}
+
 bool moe_prefill_fuses(int M) {
   const size_t P = (size_t)M * kTopK;
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;

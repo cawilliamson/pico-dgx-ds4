@@ -837,17 +837,17 @@ struct Turn {
   bool pending = false;  // the last chunk's split, read once the first token is out
   // the join clock (DSGB10_PF_STALL): the chunks' joins summed; jn_on says the switch is on
   bool jn_on = false;
-  float jn[3] = {};  // attention joins, MoE joins, the pairs' own cost summed over the chunks
+  float jn[4] = {};  // attention joins, MoE joins, the FFN all-gather's joins, and the pairs' own cost, summed over the chunks
   int jn_pairs = 0, jn_chunks = 0;
   void add_split(const model::Model& m) {
     float f[4];
     m.prefill_split(f);
     for (int i = 0; i < 4; ++i) pf[i] += f[i];
-    float j[3];
+    float j[4];
     int np = 0;
     if (m.prefill_joins(j, &np)) {
       jn_on = true;
-      for (int i = 0; i < 3; ++i) jn[i] += j[i];
+      for (int i = 0; i < 4; ++i) jn[i] += j[i];
       jn_pairs += np, ++jn_chunks;
     }
   }
@@ -5869,9 +5869,9 @@ class Server {
                 (unsigned long long)h.req_id, u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf[0], u.pf[1], u.pf[2], u.pf[3],
                 u.rows_ms, u.tail_ms, u.dec1_ms);
     if (g_log_detail && u.jn_on)
-      std::printf("serve: req %llu joins: %d chunks: attention %.1f ms, MoE %.1f ms (%d pairs), floor %.3f ms a pair\n",
-                  (unsigned long long)h.req_id, u.jn_chunks, u.jn[0], u.jn[1], u.jn_pairs,
-                  u.jn[2] / std::max(1, u.jn_chunks));
+      std::printf("serve: req %llu joins: %d chunks: attention %.1f ms, MoE %.1f ms, FFN gather %.1f ms (%d pairs), floor %.3f ms a pair\n",
+                  (unsigned long long)h.req_id, u.jn_chunks, u.jn[0], u.jn[1], u.jn[2], u.jn_pairs,
+                  u.jn[3] / std::max(1, u.jn_chunks));
     if (g_log_detail) {  // the chunk pool: the conversations no line holds, and what the lines hold and have reserved
       const model::Model::StoreChunks c = m_.state_chunks();
       int lines = 0;

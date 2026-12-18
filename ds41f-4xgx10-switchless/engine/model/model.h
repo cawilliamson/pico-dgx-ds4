@@ -589,9 +589,10 @@ class Model {
   // draft module's windows.
   void prefill_split(float ms[4]) const;
   // The last prefill chunk's join clock (DSGB10_PF_STALL; waits for the chunk): [0] the ms the main stream stood at the
-  // attention's joins of layers 0-19 (every layer without ced), [1] at the MoE's, [2] one pair's own cost; *pairs the
-  // joins timed. False, and nothing set, when the switch is off.
-  bool prefill_joins(float ms[3], int* pairs) const;
+  // attention's joins of layers 0-19 (every layer without ced), [1] at the MoE's, [2] at the FFN all-gather's (the two per
+  // layer of DSGB10_PF_OVL_FFN; 0 without it), [3] one pair's own cost; *pairs is the number of joins timed. Returns false, and sets nothing, when
+  // the switch is off.
+  bool prefill_joins(float ms[4], int* pairs) const;
   // Marks on the model's stream (i < 4), and the GPU time from mark i to mark j (waits for j).
   void mark(int i);
   float mark_ms(int i, int j) const;

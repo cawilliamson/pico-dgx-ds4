@@ -174,6 +174,11 @@ conversation stops. Based on pico-dgx-ds4's `0580fe6` by Pico.
 
 **Timing the prompt exchanges.** `DSGB10_PF_STALL=1` logs how long each prompt waits for the network. Off by default.
 
+**The FFN's exchange under the shared expert.** In a prompt pass of 1,024 rows or more the FFN's all-gather travels on the comm stream
+under the gate, the router and the shared expert. Adapted from tu95/tu95-dgx-ds4.1.
+- Setting: `DSGB10_PF_OVL_FFN` (`1`; `0` turns it off; every rank).
+- Measured: a 117K-token prompt 1.2 % faster. Bit-equal.
+
 ## Weights and kernels
 
 All of these are bit-equal. [`docs/kernel-trims.md`](docs/kernel-trims.md), [`docs/batching.md`](docs/batching.md)

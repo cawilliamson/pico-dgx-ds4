@@ -1,6 +1,6 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|moe_sh4|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe|moe_shrows]
 // moe_sh4 builds random inputs (with a derived bound) when the folder has no moe_x.npy.
 #include <algorithm>
 #include <chrono>
@@ -1159,6 +1159,60 @@ static void test_pf_tune_env() {
   expect("small=100", false, "prefill tuning hc 0 gate 100 sh 100 down 0");
   expect("bogus", true, "DSGB10_PF_TUNE: unknown item 'bogus' (hc, gate, sh, small, down)");
   expect("hc=513", true, "DSGB10_PF_TUNE: hc=513 (at most 512 rows a rank)");
+}
+
+// The shared expert on ranges of rows (dsk::moe_shared_rows, DSGB10_PF_OVL_FFN): the launches of one rank's FFN (its own rows, then the
+// rows before them and the rows after them) leave the workspace's shared-expert rows (h, its scales, the output) as one launch of all
+// the rows does, bit for bit. Random weights and activations (e4m3 without NaN codes); M = 1,024, 4,096 and 16,384, and each with 37 more
+// rows, so that the last quarter is shorter than the others (q_rows' quarters: the last ranks have fewer rows); every rank's split;
+// with the default tiles and with the served tuning's small tiles for the shared expert's w1/w3 up to 256 rows (PF_TUNE sh=256: a
+// range of 256 rows or fewer takes another tile than one of all the rows does).
+static void test_moe_shared_rows() {
+  constexpr int E = 256, I = 576, D = 5120;
+  printf("the shared expert on ranges of rows against one launch of all (random weights; the quarters of a pass of 1,024 to 16,421 rows)\n");
+  dsk::MoeWeights mw{};
+  mw.sh_w1 = small_gemms::fp8_dev((size_t)I * D, 31), mw.sh_s1 = small_gemms::scale_dev((size_t)I * D / 32, 32);
+  mw.sh_w3 = small_gemms::fp8_dev((size_t)I * D, 33), mw.sh_s3 = small_gemms::scale_dev((size_t)I * D / 32, 34);
+  mw.sh_w2 = small_gemms::fp8_dev((size_t)D * I, 35), mw.sh_s2 = small_gemms::scale_dev((size_t)D * I / 32, 36);
+  for (const int sh_m : {0, 256})
+  for (const int M : {1024, 1061, 4096, 4133, 16384, 16421}) {
+    dsk::PrefillTuning tune;
+    tune.sh_m = sh_m;
+    dsk::prefill_tuning(tune);
+    const int Q = ((M + 3) / 4 + 7) & ~7;  // model::q_rows
+    uint8_t* xq = small_gemms::fp8_dev((size_t)M * D, 40 + M);
+    uint8_t* xs = small_gemms::scale_dev((size_t)M * D / 32, 41 + M);
+    uint8_t* ws = dev_alloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, E));
+    const uint8_t *hq, *hs;
+    dsk::moe_prefill_shared(ws, M, E, &hq, &hs);
+    const __nv_bfloat16* out = dsk::moe_prefill_shared_out(ws, M, E);
+    const size_t nq = (size_t)M * I, ns = (size_t)M * (I / 32), no = (size_t)M * D;
+    dsk::MoePCfg one;
+    one.phases = 2;  // the shared expert only
+    dsk::moe_prefill(xq, xs, M, nullptr, nullptr, E, mw, ws, nullptr, 0, one);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::vector<uint8_t> rq = host(hq, nq), rs = host(hs, ns);
+    const std::vector<__nv_bfloat16> ro = host(out, no);
+    size_t nz = 0;
+    for (const auto& v : ro) nz += *reinterpret_cast<const uint16_t*>(&v) != 0;
+    for (int rank = 0; rank < 4; ++rank) {
+      const int r0 = rank * Q, n = std::max(0, std::min(Q, M - r0));
+      CUDA_CHECK(cudaMemset(const_cast<uint8_t*>(hq), 0xFF, nq));
+      CUDA_CHECK(cudaMemset(const_cast<uint8_t*>(hs), 0xFF, ns));
+      CUDA_CHECK(cudaMemset(const_cast<__nv_bfloat16*>(out), 0xFF, no * 2));
+      // ffn_p's order: this rank's rows, then the rows before them, then the rows after them
+      if (n > 0) dsk::moe_shared_rows(xq, xs, r0, n, M, E, mw, ws, 0);
+      if (r0 > 0) dsk::moe_shared_rows(xq, xs, 0, std::min(r0, M), M, E, mw, ws, 0);
+      if (r0 + n < M) dsk::moe_shared_rows(xq, xs, r0 + n, M - (r0 + n), M, E, mw, ws, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const bool ok = host(hq, nq) == rq && host(hs, ns) == rs && memcmp(host(out, no).data(), ro.data(), no * 2) == 0;
+      g_fail += !ok || nz == 0;
+      printf("  sh_m %3d M=%5d quarters of %d, rank %d: rows %5d +%5d  %s\n", sh_m, M, Q, rank, r0, n, ok && nz ? "ok  " : "FAIL");
+    }
+    cudaFree(xq), cudaFree(xs), cudaFree(ws);
+  }
+  dsk::prefill_tuning(dsk::PrefillTuning{});
+  for (const uint8_t* p : {mw.sh_w1, mw.sh_s1, mw.sh_w3, mw.sh_s3, mw.sh_w2, mw.sh_s2}) cudaFree((void*)p);
 }
 
 static void test_prefill_moe() {
@@ -4534,6 +4588,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "prefill" || only == "p_fp8" || only == "p_small") g_fail += small_gemms::run(false);
   if (only.empty() || only == "prefill" || only == "p_16") test_prefill_16();
   if (only.empty() || only == "prefill" || only == "p_moe") test_prefill_moe();
+  if (only.empty() || only == "prefill" || only == "p_moe" || only == "moe_shrows") test_moe_shared_rows();
   if (only.empty() || only == "prefill" || only == "p_tune") test_pf_tune_env();
   if (only == "bulk") test_bulk();  // the bulk-copy pilot (not in the full run)
   if (only.empty() || only == "upx" || only == "rg") test_upx();

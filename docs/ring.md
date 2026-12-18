@@ -27,12 +27,12 @@ traffic. `ring_test` takes both as `--rs-bal` and `--comm-stats`.
 ## The prefill's join clock (`DSGB10_PF_STALL`)
 
 `DSGB10_PF_STALL=1` (an engine setting, off by default: no event is created or recorded) times how long a prompt chunk's main
-stream stands at its two joins with the comm stream (`rs_join`: after the attention's all-to-all, and after the MoE's last
-column group) on layers 0 to 19: two timing events bracket each wait, and one pair recorded back to back at the chunk's start
+stream stands at its joins with the comm stream (`rs_join`: after the attention's all-to-all, after the MoE's last
+column group, and with `DSGB10_PF_OVL_FFN=1` twice after the FFN's all-gather) on layers 0 to 19: two timing events bracket each wait, and one pair recorded back to back at the chunk's start
 reads what a pair costs by itself. Rank 0 prints one line after a request's `turn:` line:
 
 ```
-serve: req N joins: C chunks: attention X ms, MoE Y ms (P pairs), floor Z ms a pair
+serve: req N joins: C chunks: attention X ms, MoE Y ms, FFN gather G ms (P pairs), floor Z ms a pair
 ```
 
 (printed with `DSGB10_LOG_DETAIL=1`)
