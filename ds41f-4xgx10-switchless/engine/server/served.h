@@ -72,6 +72,8 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_PF_OVL_FFN", "1"},
     // long prompts: the indexer's top 512 without writing the scores (the same picks)
     {"DSGB10_PF_DEEPSELECT", "1"},
+    // the prompt passes' down kernel reads w2's scales from their 1-bit code (the same bits)
+    {"DSGB10_PF_DOWN_CS", "1"},
 };
 #else
 inline constexpr Flag kFlags[1] = {{nullptr, nullptr, false}};

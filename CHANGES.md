@@ -184,6 +184,10 @@ and dropped once they can no longer reach the top 512. Adapted from tu95/tu95-dg
 - Setting: `DSGB10_PF_DEEPSELECT` (`1`, from scans of 98,304 positions; `0` turns it off).
 - Measured: a 1.16M-token prompt 4.0 % faster. Bit-equal.
 
+**The down kernel reads the coded scales.** A prompt pass's expert down kernel reads w2's scales from their 1-bit code.
+- Setting: `DSGB10_PF_DOWN_CS` (`1`; `0` turns it off).
+- Measured: PP +0.3 % on a 131K-token prompt. Bit-equal.
+
 ## Weights and kernels
 
 All of these are bit-equal. [`docs/kernel-trims.md`](docs/kernel-trims.md), [`docs/batching.md`](docs/batching.md)
